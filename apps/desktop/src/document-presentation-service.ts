@@ -316,7 +316,17 @@ export function createDesktopDocumentPresentationService(
         request.to,
         request.source,
         request.width,
-        request.selection,
+        // Authenticated fence-only renderers are selection-independent. A
+        // caret move must not reset progressive admission and start another
+        // pass, even when the surrounding view asks for a fresh paint. Keep
+        // selection in the scope for ordinary renderers that may use it.
+        declarations.every(
+          (declaration) =>
+            !declaration.contexts.includes('text') &&
+            options.cacheableFence?.(declaration.pluginId, declaration.id) === true,
+        )
+          ? undefined
+          : request.selection,
         window.visibleFrom,
         window.visibleTo,
       ])

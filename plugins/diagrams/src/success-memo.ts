@@ -68,7 +68,11 @@ export function beginSuccessMemo(request: SdkDocumentPresentationRequest): Ticke
   const snapshot = synchronize()
   if (!snapshot) return undefined
   try {
-    const key = JSON.stringify(request)
+    // Selection only controls whether the host temporarily exposes a fence's
+    // source while editing. Mermaid's typed image is independent of the caret,
+    // so moving the cursor must reuse the completed diagram instead of invoking
+    // the engine again.
+    const key = JSON.stringify({ ...request, selection: undefined })
     if (key.length * 2 > MAX_RETAINED_BYTES) return undefined
     return { key, environment: snapshot, generation }
   } catch {

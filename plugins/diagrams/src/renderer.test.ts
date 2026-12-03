@@ -333,13 +333,6 @@ describe('private exact-request successful-result memo (prepared contract)', () 
     ['width', (r: SdkDocumentPresentationRequest) => ({ ...r, width: 801 })],
     ['version', (r: SdkDocumentPresentationRequest) => ({ ...r, version: r.version + 1 })],
     ['documentId', (r: SdkDocumentPresentationRequest) => ({ ...r, documentId: 'doc-b' })],
-    [
-      'selection',
-      (r: SdkDocumentPresentationRequest) => ({
-        ...r,
-        selection: { anchor: r.from + 1, head: r.from + 1 },
-      }),
-    ],
     ['target', (r: SdkDocumentPresentationRequest) => ({ ...r, target: 'export' as const })],
     [
       'line range',
@@ -361,6 +354,16 @@ describe('private exact-request successful-result memo (prepared contract)', () 
     await renderDocuments(input, options())
     await renderDocuments(change(input), options())
     expect(mocked.render).toHaveBeenCalledTimes(2)
+  })
+  it('reuses a completed diagram when only the caret moves', async () => {
+    const input = staticRequest()
+    await renderDocuments(input, options())
+    await renderDocuments(
+      { ...input, selection: { anchor: input.from + 1, head: input.from + 1 } },
+      options(),
+    )
+    expect(mocked.render).toHaveBeenCalledTimes(1)
+    expect(mocked.convert).toHaveBeenCalledTimes(1)
   })
   it('isolates mutations of both initial and memo-hit result trees', async () => {
     const input = staticRequest()
