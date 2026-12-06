@@ -1,0 +1,53 @@
+name: Linux guest runtime prerequisites (no release)
+run-name: Map verified SDK ELF prerequisites to exact Ubuntu package archives
+'on':
+  push:
+    branches: [v2]
+    paths: [.github/workflows/webkit-guest-package-plan.yml]
+permissions:
+  contents: read
+concurrency:
+  group: webkit-guest-package-preflight-once
+  cancel-in-progress: false
+jobs:
+  map:
+    if: >-
+      github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
+      github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
+      !github.event.deleted && !github.event.forced &&
+      github.event.before == 'ada6590941ade94070e8f9695e0da91bc2ca04ab' &&
+      startsWith(github.event.head_commit.message, '[webkit-guest-package-plan-once]')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify static-only six-file delta and input receipt
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = 'ada6590941ade94070e8f9695e0da91bc2ca04ab'
+          test -z "$(git status --porcelain)"
+          diff -u <(printf '%s\n' \
+            $'A\t.github/workflows/webkit-guest-package-plan.yml' \
+            $'A\tscripts/release/webkit-ubuntu-configure/exact-sdk-direct-dso-47637274452.json' \
+            $'A\tscripts/release/webkit-ubuntu-configure/guest_runtime_package_preflight.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/sdk_dso_closure.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/sdk_dso_package_owners.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/test_sdk_dso_package_owners.py') \
+            <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
+      - name: Check owner evidence and existing trace contracts
+        working-directory: scripts/release/webkit-ubuntu-configure
+        run: python3 -B -m unittest -v test_sdk_dso_package_owners test_trace_423
+      - name: Verify SDK and inspect ELF/package metadata, no WebKit build or guest boot
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/milk-guest-package-home"
+          env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+            HOME="$RUNNER_TEMP/milk-guest-package-home" TMPDIR="$RUNNER_TEMP" \
+            python3 -B scripts/release/webkit-ubuntu-configure/guest_runtime_package_preflight.py \
+            "$RUNNER_TEMP/milk-guest-package-sdk"
