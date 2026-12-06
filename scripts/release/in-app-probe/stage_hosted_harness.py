@@ -106,6 +106,15 @@ alter('test-support/in-app-update-server.mjs',[
   assert((await stat(installer)).size < 32 * 1024 * 1024)"""),
 (f"  assert.equal(hash(artifact), '{targdigest}')","  assert.equal(hash(artifact), expectedTargetSha256)"),
 ])
+
+# Preserve the last driving request before the existing catch-side state probe overwrites it.
+# This adds evidence only: no changed wait, input, restart, failure or cleanup behavior.
+alter('in-app-update-ui.mjs',[
+    ("  record.error = String(error)\n  try {\n    record.finalState = await updateState()",
+     "  record.error = String(error)\n  const pending = record.lastRequest\n"
+     "  record.diagnosticBeforeFailureProbe = pending ? { method: pending.method, route: pending.route } : null\n"
+     "  try {\n    record.finalState = await updateState()"),
+])
 alter('in-app-update-contract.mjs',[
 (f"export const targetHash = '{targdigest}'\nconst imageHash = '{imagedigest}'",
  f"""const baseSha = '{BASE}'
