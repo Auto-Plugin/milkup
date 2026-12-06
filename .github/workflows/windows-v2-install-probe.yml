@@ -1,13 +1,13 @@
 name: Exact Windows v2 install probe (no release)
-run-name: Hosted Windows install smoke for f356161a
+run-name: Hosted Windows PowerShell-preflight install smoke for f356161a
 'on':
   push:
     branches: [v2]
-    paths: [release/windows-install-probe-request.json]
+    paths: [release/windows-install-probe-powershell-request.json]
 permissions:
   contents: read
 concurrency:
-  group: windows-v2-install-probe-once
+  group: windows-v2-install-probe-powershell-once
   cancel-in-progress: false
 jobs:
   smoke:
@@ -15,7 +15,7 @@ jobs:
       github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
       github.event_name == 'push' && github.run_attempt == 1 && !github.event.forced &&
       !github.event.created && !github.event.deleted &&
-      startsWith(github.event.head_commit.message, '[windows-v2-install-smoke-once]')
+      startsWith(github.event.head_commit.message, '[windows-v2-install-smoke-powershell-once]')
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -58,6 +58,18 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.19.0
+      - name: Legacy PowerShell PE inspector preflight before compilation
+        run: |
+          $ErrorActionPreference='Stop'
+          $versionedPe=Join-Path $env:SystemRoot 'System32/kernel32.dll'
+          $expectedVersion=[Diagnostics.FileVersionInfo]::GetVersionInfo($versionedPe).ProductVersion
+          # Only this step and candidate build need a legacy Windows PowerShell child.
+          # Do not give that child the module list from the parent PowerShell 7 shell.
+          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+          $proof=& node ../probe/scripts/release/windows-install-probe.mjs legacy-preflight $expectedVersion
+          if ($LASTEXITCODE) { throw 'Legacy Windows PowerShell PE inspector preflight failed' }
+          Write-Host $proof
+          $proof | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - name: Restore pinned build tools and inputs
         shell: bash
         run: |
@@ -79,8 +91,11 @@ jobs:
           ./scripts/ci/prepare-windows-nsis-tools.ps1 -EvidenceDirectory $evidence
       - name: Build unsigned candidate from exact product checkout
         run: |
+          # The unchanged build invokes the same Node -> Windows PowerShell inspector.
+          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
           node scripts/release/build-candidate.mjs $env:VARIANT (Join-Path $env:RUNNER_TEMP 'candidate') $env:SOURCE_SHA
           if ($LASTEXITCODE) { throw 'Candidate build failed' }
+      # Preserve the current PowerShell 7 environment for the independent install harness.
       - name: Verify same installer, test visible window, normal close and uninstall
         timeout-minutes: 15
         run: |
