@@ -1,0 +1,50 @@
+name: Linux WebKit nested sandbox prerequisites (no release)
+run-name: Ordinary user SDK nested bubblewrap and private readonly mount control
+'on':
+  push:
+    branches: [v2]
+    paths: [.github/workflows/webkit-nested-sandbox-preflight.yml]
+permissions:
+  contents: read
+concurrency:
+  group: webkit-nested-sandbox-preflight-once
+  cancel-in-progress: false
+jobs:
+  sandbox:
+    if: >-
+      github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
+      github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
+      !github.event.deleted && !github.event.forced &&
+      github.event.before == 'd05445978d3cbb3807ac3a2ec0d11119c38ede99' &&
+      startsWith(github.event.head_commit.message, '[webkit-nested-sandbox-preflight-once]')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact one-time diagnostic scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = 'd05445978d3cbb3807ac3a2ec0d11119c38ede99'
+          test -z "$(git status --porcelain)"
+          diff -u <(printf '%s\n' \
+            $'A\t.github/workflows/webkit-nested-sandbox-preflight.yml' \
+            $'A\tscripts/release/webkit-ubuntu-configure/nested_namespace_contract.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/test_nested_namespace_contract.py') \
+            <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
+      - name: Check nested mount contract and negative inputs
+        working-directory: scripts/release/webkit-ubuntu-configure
+        run: python3 -B -m unittest -v test_nested_namespace_contract test_trace_423
+      - name: Authenticate SDK and verify nested ordinary-user isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/milkup-nested-home"
+          env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+            HOME="$RUNNER_TEMP/milkup-nested-home" TMPDIR="$RUNNER_TEMP" \
+            python3 -B scripts/release/webkit-ubuntu-configure/nested_namespace_contract.py \
+            "$RUNNER_TEMP/milkup-nested-sdk"
