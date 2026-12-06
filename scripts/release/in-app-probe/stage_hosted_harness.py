@@ -105,6 +105,14 @@ alter('in-app-update-native.ps1',[
 (f"'verify-candidate.mjs'),$InAppUpdateDirectory,'{oldtarget}'", "'verify-candidate.mjs'),$InAppUpdateDirectory,$binding.targetSha"),
 (f"$target.installer.sha256 -cne '{targdigest}'", "$target.installer.sha256 -cne $binding.targetInstallerSha256"),
 ("$EvidenceDirectory,$target.installer.path,$pwsh)","$EvidenceDirectory,$target.installer.path,$pwsh,$binding.targetInstallerSha256)"),
+("  try { $null=Invoke-RestMethod -Uri", "  Phase 'in-app-restart-detach-start' @{}\n  try { $null=Invoke-RestMethod -Uri"),
+("  $restart=$null;$until=[DateTime]::UtcNow.AddSeconds(120)", "  Phase 'in-app-restart-discovery-start' @{}\n  $restart=$null;$until=[DateTime]::UtcNow.AddSeconds(120)"),
+("  $restartIdentity=[WindowsMermaidStandardUser]::ObserveProcesses", "  Phase 'in-app-restart-candidate-found' @{}\n  $restartIdentity=[WindowsMermaidStandardUser]::ObserveProcesses"),
+("  if ($restartIdentity.token.sid -cne", "  Phase 'in-app-restart-identity-observed' @{}\n  if ($restartIdentity.token.sid -cne"),
+("  $newHash=(Get-FileHash -LiteralPath $binary", "  Phase 'in-app-restart-token-verified' @{}\n  $newHash=(Get-FileHash -LiteralPath $binary"),
+("  if ($newHash -cne '"+imagedigest+"')", "  Phase 'in-app-restart-hash-observed' @{sameAsBoundTarget=$newHash -ceq $binding.targetBinarySha256;sameAsOldFixture=$newHash -ceq $binding.clientBinarySha256}\n"+"  if ($newHash -cne '"+imagedigest+"')"),
+("  & (Join-Path $PSScriptRoot 'cross-version-state.ps1') -InstallDirectory $install -Binary $binary -Version '2.0.0-beta.11' -Document $document -EvidenceDirectory $EvidenceDirectory -Label 'after-upgrade'", "  Phase 'in-app-restart-state-inspection' @{}\n  & (Join-Path $PSScriptRoot 'cross-version-state.ps1') -InstallDirectory $install -Binary $binary -Version '2.0.0-beta.11' -Document $document -EvidenceDirectory $EvidenceDirectory -Label 'after-upgrade'"),
+("  VerifyOwnedStartupAndClose 'in-app-restarted-' 'inAppRestartWindows' 'upgrade' $restart", "  Phase 'in-app-restart-native-health-start' @{}\n  VerifyOwnedStartupAndClose 'in-app-restarted-' 'inAppRestartWindows' 'upgrade' $restart"),
 (f"$newHash -cne '{imagedigest}'", "$newHash -cne $binding.targetBinarySha256"),
 ])
 # The old exact certificate generator is a transport regression input only.

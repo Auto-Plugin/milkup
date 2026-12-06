@@ -1,13 +1,13 @@
 name: Isolated Windows v2 in-app upgrade (no release)
-run-name: Test-only Windows upgrade, native TLS leaf and bounded diagnostics
+run-name: Test-only Windows upgrade, bounded automatic-restart diagnostics
 'on':
   push:
     branches: [v2]
-    paths: [release/windows-in-app-upgrade-tls-leaf-request.json]
+    paths: [release/windows-in-app-upgrade-restart-trace-request.json]
 permissions:
   contents: read
 concurrency:
-  group: windows-v2-in-app-upgrade-tls-leaf-once
+  group: windows-v2-in-app-upgrade-restart-trace-once
   cancel-in-progress: false
 jobs:
   upgrade:
@@ -15,7 +15,7 @@ jobs:
       github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
       github.event_name == 'push' && github.run_attempt == 1 && !github.event.forced &&
       !github.event.created && !github.event.deleted &&
-      startsWith(github.event.head_commit.message, '[windows-v2-in-app-upgrade-tls-leaf-once]')
+      startsWith(github.event.head_commit.message, '[windows-v2-in-app-upgrade-restart-trace-once]')
     runs-on: windows-2025
     timeout-minutes: 120
     defaults:
@@ -24,8 +24,8 @@ jobs:
     env:
       BASE_SHA: f356161af80534cb6ca8f2c18bcbc98d484757d5
       HISTORY_SHA: c1bbaf64ca33cde740818be0684d74ece2d9c02d
-      EXPECTED_SETUP_PREDECESSOR: d0929f242aa9cdf57484a5db5ac42a0e08c220a4
-      RETIRED_REQUEST: 8177834c963a33dafc3621020edd9d9a54b1b703
+      EXPECTED_SETUP_PREDECESSOR: 3ab7bb1c190a842bde3639ff059303ad66b906ff
+      RETIRED_REQUEST_SETUP: a25deaf280824ff292aa3dce42a7b7fc34c3cf06
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
@@ -51,29 +51,26 @@ jobs:
               $event.repository.full_name -cne 'Auto-Plugin/milkup' -or $event.ref -cne 'refs/heads/v2' -or
               $event.created -ne $false -or $event.deleted -ne $false -or $event.forced -ne $false -or
               $event.head_commit.id -cne $env:GITHUB_SHA -or $event.after -cne $env:GITHUB_SHA -or
-              ($event.head_commit.message -split '\r?\n',2)[0] -cne '[windows-v2-in-app-upgrade-tls-leaf-once]') {throw 'Unexpected event context'}
+              ($event.head_commit.message -split '\r?\n',2)[0] -cne '[windows-v2-in-app-upgrade-restart-trace-once]') {throw 'Unexpected event context'}
           if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or (git status --porcelain)) {throw 'Expected a clean exact probe checkout'}
           if ((git show -s --format=%P HEAD).Trim() -cne $event.before -or
               (git show -s --format=%P 'HEAD^').Trim() -cne $env:EXPECTED_SETUP_PREDECESSOR) {throw 'Expected only the pinned predecessor, setup and request chain'}
-          if ((git show -s --format=%P $env:EXPECTED_SETUP_PREDECESSOR).Trim() -cne $env:RETIRED_REQUEST) {throw 'Previous exact request must remain immutable history'}
-          $req='release/windows-in-app-upgrade-tls-leaf-request.json'
+          if ((git show -s --format=%P $env:EXPECTED_SETUP_PREDECESSOR).Trim() -cne $env:RETIRED_REQUEST_SETUP) {throw 'Previous exact request must remain immutable history'}
+          $req='release/windows-in-app-upgrade-restart-trace-request.json'
           $delta=@(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
           if ($delta.Count -ne 1 -or $delta[0] -cne ("A" + [char]9 + $req)) {throw 'Requested change not isolated'}
           $setup=@(git diff-tree --no-commit-id --name-status --no-renames -r 'HEAD^')
           $expected=@(("M" + [char]9 + '.github/workflows/windows-v2-in-app-upgrade-probe.yml'),
-            ("A" + [char]9 + 'scripts/release/in-app-probe/native-tls-preflight/Cargo.lock'),
-            ("A" + [char]9 + 'scripts/release/in-app-probe/native-tls-preflight/Cargo.toml'),
-            ("A" + [char]9 + 'scripts/release/in-app-probe/native-tls-preflight/run.mjs'),
-            ("A" + [char]9 + 'scripts/release/in-app-probe/native-tls-preflight/src/main.rs'),
             ("M" + [char]9 + 'scripts/release/in-app-probe/stage_hosted_harness.py'),
-            ("A" + [char]9 + 'scripts/release/in-app-probe/windows-loopback-certificate.mjs'))
+            ("M" + [char]9 + 'scripts/release/in-app-probe/safe-upgrade-diagnostics.mjs'),
+            ("M" + [char]9 + 'scripts/release/in-app-probe/safe-upgrade-diagnostics.test.mjs'))
           if ($setup.Count -ne $expected.Count -or @(Compare-Object -ReferenceObject $expected -DifferenceObject $setup -CaseSensitive).Count) {throw 'Exact setup file scope required'}
           if ((Get-Item -LiteralPath $req).Length -gt 4096) {throw 'Request must be bounded'}
           $request=Get-Content -LiteralPath $req -Raw | ConvertFrom-Json -AsHashtable
           $keys=@('schema','expectedParent','productBaseSha','historySha','supersedesRun','mode','upload','publish')
           if ($request.Keys.Count -ne $keys.Count -or @(Compare-Object -ReferenceObject $keys -DifferenceObject @($request.Keys) -CaseSensitive).Count -or
-              $request.schema -ne 4 -or $request.supersedesRun -ne 47619669342 -or $request.expectedParent -cne $event.before -or $request.productBaseSha -cne $env:BASE_SHA -or
-              $request.historySha -cne $env:HISTORY_SHA -or $request.mode -cne 'isolated-loopback-tls-minisign-windows-upgrade-verified-leaf' -or
+              $request.schema -ne 5 -or $request.supersedesRun -ne 47624771468 -or $request.expectedParent -cne $event.before -or $request.productBaseSha -cne $env:BASE_SHA -or
+              $request.historySha -cne $env:HISTORY_SHA -or $request.mode -cne 'isolated-loopback-tls-minisign-windows-upgrade-restart-trace' -or
               $request.upload -isnot [bool] -or $request.publish -isnot [bool] -or $request.upload -ne $false -or $request.publish -ne $false) {throw 'Wrong or unauthorized probe request'}
           Write-Host "Admitted product=$env:BASE_SHA recipe=$env:HISTORY_SHA run=$env:GITHUB_RUN_ID"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

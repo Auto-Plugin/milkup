@@ -129,3 +129,47 @@ test('a symbolic link is refused rather than reading an external receipt', {skip
     await rmdir(root)
   }
 })
+
+test('post-exit checkpoint publishes no raw process, hash, version, or filesystem fields',()=>{
+  const phases=[
+    {name:'in-app-old-normal-exit',detail:{pid:secret,creationTicks:secret}},
+    {name:'in-app-restart-candidate-found',detail:{image:secret,path:secret}},
+    {name:'in-app-restart-token-verified',detail:{sid:secret}},
+    {name:'in-app-restart-hash-observed',detail:{sameAsBoundTarget:false,sameAsOldFixture:true,sha256:secret,productVersion:secret}},
+  ]
+  const result=projectEvidence({
+    installation:read({status:'failed',sourceSha:src,phases}),
+    child:read({error:'Restarted image is not exact accepted beta.11 target\n'+secret}),
+  })
+  assert.deepEqual(result.native.restart,{
+    checkpoint:'installed-byte-hash-observed',installedBytesMatchTarget:false,installedBytesMatchOldFixture:true,
+  })
+  assert.equal(result.ownership.childErrorCategory,'restarted-image-mismatch')
+  assert.equal(result.scope,'diagnostic-only-not-an-acceptance-result')
+  assert.ok(!JSON.stringify(result).includes(secret))
+})
+test('separates ambiguous process, token rejection and native observation errors',()=>{
+  for (const [phase,error,checkpoint,category] of [
+    ['in-app-restart-discovery-start','Ambiguous restarted application','candidate-discovery-started','automatic-restart-ambiguous'],
+    ['in-app-restart-identity-observed','Restarted token mismatch','token-observation-completed','restarted-token-mismatch'],
+    ['in-app-restart-candidate-found',secret,'unique-new-candidate-observed','other-child-error'],
+  ]) {
+    const result=projectEvidence({installation:read({phases:[{name:phase,detail:{token:secret}}]}),child:read({error})})
+    assert.equal(result.native.restart.checkpoint,checkpoint)
+    assert.equal(result.native.restart.installedBytesMatchTarget,null)
+    assert.equal(result.ownership.childErrorCategory,category)
+    assert.ok(!JSON.stringify(result).includes(secret))
+  }
+})
+test('successful handover stays distinct from native health or cleanup; duplicate hash phases prove nothing',()=>{
+  const hash={name:'in-app-restart-hash-observed',detail:{sameAsBoundTarget:true,sameAsOldFixture:false}}
+  const result=projectEvidence({installation:read({status:'failed',phases:[hash,hash,
+    {name:'in-app-automatic-restart',detail:{process:secret}},
+    {name:'in-app-restart-native-health-start',detail:{image:secret}},
+  ]})})
+  assert.equal(result.native.restart.checkpoint,'after-restart-native-health-started')
+  assert.equal(result.native.restart.installedBytesMatchTarget,null)
+  assert.equal(result.native.restart.installedBytesMatchOldFixture,null)
+  assert.equal(result.native.status,'failed')
+  assert.ok(!JSON.stringify(result).includes(secret))
+})

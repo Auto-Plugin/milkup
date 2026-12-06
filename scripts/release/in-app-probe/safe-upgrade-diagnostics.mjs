@@ -111,9 +111,40 @@ const phaseLabels = [
   'verified-installer','maintenance-start','maintenance-exit','in-app-certificate-tool','application-start',
   'native-window-observed','health-node-exit','real-document-plugin-health','close-exit-observation','normal-close',
   'in-app-old-process','in-app-ui-exit','in-app-old-normal-exit','in-app-old-detach','in-app-automatic-restart',
+  'in-app-restart-detach-start',
+  'in-app-restart-discovery-start',
+  'in-app-restart-candidate-found',
+  'in-app-restart-identity-observed',
+  'in-app-restart-token-verified',
+  'in-app-restart-hash-observed',
+  'in-app-restart-state-inspection',
+  'in-app-restart-native-health-start',
   'in-app-restarted-native-window-observed','in-app-restarted-close-exit-observation','in-app-restarted-normal-close',
 ]
 const lastPhase = phases => phases?.length ? allowed(phases.at(-1)?.name, phaseLabels) : 'not-reported'
+const restartProgress = new Map([
+  ['in-app-old-normal-exit','old-normal-exit-recorded'],
+  ['in-app-old-detach','driver-detach-failure-recorded'],
+  ['in-app-restart-detach-start','driver-detach-started'],
+  ['in-app-restart-discovery-start','candidate-discovery-started'],
+  ['in-app-restart-candidate-found','unique-new-candidate-observed'],
+  ['in-app-restart-identity-observed','token-observation-completed'],
+  ['in-app-restart-token-verified','owned-standard-token-verified'],
+  ['in-app-restart-hash-observed','installed-byte-hash-observed'],
+  ['in-app-restart-state-inspection','after-restart-state-check-started'],
+  ['in-app-restart-native-health-start','after-restart-native-health-started'],
+  ['in-app-automatic-restart','bound-restart-recorded'],
+])
+function restartDiagnostic(phases) {
+  const checkpoint = phases?.findLast(p => restartProgress.has(p?.name))
+  const hashes = phases?.filter(p => p?.name === 'in-app-restart-hash-observed')
+  const detail = hashes?.length === 1 ? object(hashes[0]?.detail) : null
+  return {
+    checkpoint:restartProgress.get(checkpoint?.name) ?? 'not-reported',
+    installedBytesMatchTarget:bool(detail?.sameAsBoundTarget),
+    installedBytesMatchOldFixture:bool(detail?.sameAsOldFixture),
+  }
+}
 const uniqueUiPhase = phases => {
   const rows = phases?.filter(p => p?.name === 'in-app-ui-exit')
   return rows?.length === 1 ? object(rows[0].detail) : null
@@ -159,6 +190,9 @@ function childCategory(value) {
     ['Real in-app update UI failed','ui-stage-failed'],
     ['Scoped HTTPS endpoint unavailable','fixture-endpoint-unavailable'],
     ['No automatic application restart','automatic-restart-not-observed'],
+    ['Ambiguous restarted application','automatic-restart-ambiguous'],
+    ['Restarted token mismatch','restarted-token-mismatch'],
+    ['Restarted image is not exact accepted beta.11 target','restarted-image-mismatch'],
     ['Updater did not normally exit old application','old-app-did-not-normally-exit'],
     ['Endpoint did not stop normally','endpoint-did-not-normally-stop'],
     ['Endpoint process failed','endpoint-process-failed'],
@@ -190,6 +224,7 @@ export function projectEvidence(records) {
       status:allowed(i?.status,['running','failed','passed']),
       sourceMatchesExpected:hasTrueString(i?.sourceSha) ? i.sourceSha === source : null,
       lastPhase:lastPhase(phases),
+      restart:restartDiagnostic(phases),
       forcedProductCleanup:bool(i?.forcedCleanup),
       forcedEndpointCleanup:bool(i?.endpointForcedCleanup),
     },
