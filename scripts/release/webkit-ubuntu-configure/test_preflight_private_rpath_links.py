@@ -1,8 +1,9 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import json
 import unittest
 
-from preflight_private_rpath_links import INSTALL, check_graph, one_link
+from preflight_private_rpath_links import INSTALL, check_graph, exact_large_link, one_link
 from host_link_inputs import TARGETS
 from stage_runtime_contract import INJECTED, LIBRARIES, PROCESSES
 
@@ -12,6 +13,41 @@ def link(rel):
 
 
 class Graph(unittest.TestCase):
+    def test_large_final_link_is_bound_to_exact_generated_response_rule(self):
+        target=TARGETS[0]
+        rule="CXX_SHARED_LIBRARY_LINKER__WebKit_Release"
+        rsp="CMakeFiles/WebKit.rsp"
+        cmd=link(target).replace("fixture.o","@"+rsp).replace(f" -Wl,-rpath,{INSTALL}","")
+        expanded=link(target).strip()
+        flags=f"-Wl,-rpath,{INSTALL}"
+        with TemporaryDirectory() as d:
+            build=Path(d).resolve()
+            (build/"CMakeFiles").mkdir()
+            (build/"build.ninja").write_text("include CMakeFiles/rules.ninja\n")
+            (build/"CMakeFiles/rules.ninja").write_text(
+                f"rule {rule}\n  command = link\n  rspfile = $RSP_FILE\n  rspfile_content = $in $LINK_PATH $LINK_LIBRARIES\n")
+            class Namespace:
+                def call(self,argv,_label,_limit):
+                    if "query" in argv:
+                        return f"{target}:\n  input: {rule}\n    obj.o\n  outputs:\n"
+                    if "-x" in argv:
+                        data=expanded
+                    else:
+                        self_shadow=(build/"milkqa-link-inspect.ninja").read_text()
+                        assert "include CMakeFiles/milkqa-link-rules.ninja" in self_shadow
+                        data=f"MILKUP_QA_LINK_FLAGS {flags} MILKUP_QA_LINK_PATH MILKUP_QA_LINK_LIBRARIES MILKUP_QA_RSP {rsp} MILKUP_QA_END"
+                    return json.dumps([dict(output=target,directory="/work/build",command=data)])
+            result,inputs,witness=exact_large_link(Namespace(),build,target,cmd,4)
+            self.assertEqual(result,expanded)
+            self.assertTrue(witness["outerResponseSpelling"])
+            self.assertEqual(inputs["obj.o"],{"explicit"})
+            self.assertFalse((build/"milkqa-link-inspect.ninja").exists())
+            with self.assertRaisesRegex(ValueError,"Unattested outer"):
+                exact_large_link(Namespace(),build,target,cmd.replace(rsp,"CMakeFiles/other.rsp"),4)
+            with self.assertRaisesRegex(ValueError,"does not bind"):
+                flags="-Wl,-rpath,/wrong"
+                exact_large_link(Namespace(),build,target,cmd,4)
+
     def test_jsc_response_is_pinned_to_exact_generated_objects_and_final_edge(self):
         target=TARGETS[1]
         base="Source/JavaScriptCore/CMakeFiles/JavaScriptCoreJIT.dir/"

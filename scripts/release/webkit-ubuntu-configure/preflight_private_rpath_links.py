@@ -3,7 +3,8 @@ from pathlib import Path, PurePosixPath
 import hashlib
 import re
 
-from host_link_inputs import WEBKIT_OBJECT_RSP, graph_inputs, tokens
+from host_link_inputs import (WEBKIT_OBJECT_RSP, SHADOW_MANIFEST, SHADOW_RULES, TARGETS as SHARED_TARGETS,
+                              binding_args, exact_command, graph_inputs, shadow_files, tokens)
 from stage_runtime_contract import LIBDIR, PREFIX, parse_targets, require
 
 NINJA = ("/usr/bin/ninja", "-C", "/work/build")
@@ -85,6 +86,52 @@ def object_responses(rel, args, build, graph):
     return reports
 
 
+def private_paths(args):
+    paths=[]
+    for i, flag in enumerate(args):
+        match=re.fullmatch(r"-Wl,(?:-rpath|--rpath)[=,]([^,]+)",flag)
+        if match:
+            paths.append(match[1])
+        elif flag in {"-rpath","--rpath"}:
+            require(args[i-1:i]==["-Xlinker"] and args[i+1:i+2]==["-Xlinker"]
+                    and len(args)>i+2, "Unadmitted multi-argument RPATH")
+            paths.append(args[i+2])
+        elif re.match(r"-Wl,(?:-rpath|--rpath)(?:[=,]|$)",flag) or flag.startswith(("-Xlinker=-rpath=", "-Xlinker=--rpath=")):
+            raise ValueError("Unadmitted linker RPATH spelling")
+    return paths
+
+
+def exact_large_link(ns,build,rel,command,i):
+    graph=ns.call([*NINJA,"-t","query",rel],f"private-large-link-dependency-{i}",40)
+    rule,rows=graph_inputs(rel,graph)
+    db=ns.call([*NINJA,"-t","compdb","-x",rule],f"private-large-link-expanded-{i}",40)
+    expanded=exact_command(rel,db)
+    binding=None
+    has_rsp=False
+    for name in (SHADOW_MANIFEST,SHADOW_RULES):
+        require(not (build/name).exists() and not (build/name).is_symlink(),"Link shadow already exists")
+    try:
+        has_rsp=shadow_files(build,rule)
+        shadow=ns.call([*NINJA,"-f",SHADOW_MANIFEST,"-t","compdb",rule],
+                       f"private-large-link-bindings-{i}",40)
+        binding,rsp=binding_args(rel,shadow)
+    finally:
+        for name in (SHADOW_MANIFEST,SHADOW_RULES):
+            (build/name).unlink(missing_ok=True)
+    raw_rsp={t for t in tokens(command) if t.startswith("@") or ",@" in t}
+    exp_rsp={t for t in tokens(expanded) if t.startswith("@") or ",@" in t}
+    envelope=raw_rsp-exp_rsp
+    if envelope:
+        require(has_rsp and rsp and re.fullmatch(r"(?:/work/build/)?CMakeFiles/[A-Za-z0-9_.-]+[.]rsp",rsp)
+                and envelope in ({"@"+rsp},{"-Wl,@"+rsp}),"Unattested outer Ninja response binding")
+    require(private_paths(binding)==[INSTALL],f"{rel}: generated CMake edge does not bind the canonical private RPATH")
+    require({t for t in binding if t.startswith("@") or ",@" in t}<=exp_rsp,
+            f"{rel}: expanded command misses a generated CMake response argument")
+    return expanded,rows,{"mode":"exact-compdb-expansion-and-cmake-edge-bindings",
+                         "outerResponseSpelling":bool(envelope),
+                         "rawNinjaCommandSha256":hashlib.sha256(command.encode()).hexdigest()}
+
+
 def one_link(output, rel, *, build=None, graph=None):
     # Large objects can make a valid command very long, but six per-file checks
     # must not accept the recursive Ninja command graph.
@@ -110,9 +157,9 @@ def one_link(output, rel, *, build=None, graph=None):
     require(dst in (rel, "/work/build/" + rel), "Final command outputs the wrong target")
     require(PurePosixPath(dst).as_posix() == dst and ".." not in PurePosixPath(dst).parts,
             "Unsafe output path")
-    flags = [x for x in tail if re.match(r"-Wl,(?:-rpath|--rpath)(?:[=,]|$)", x)]
-    require(flags in ([f"-Wl,-rpath,{INSTALL}"], [f"-Wl,-rpath={INSTALL}"]),
-            "Only the canonical private SDK rpath is admitted")
+    flags=private_paths(tail)
+    require(flags==[INSTALL],
+            f"{rel}: expected canonical private SDK RPATH (recognized={len(flags)})")
     require(not any(re.fullmatch(r"[;&|<>]+", x) or
                     any(c in x for c in ("\n", "\r", "`", "$"))
                     for x in tail), f"{rel}: unreviewed shell expansion")
@@ -129,6 +176,11 @@ def check_graph(ns, build=None):
     for i, (name, path) in enumerate(sorted(selected.items())):
         command = ns.call([*NINJA, "-t", "commands", "-s", path],
                           f"private-runtime-link-command-{i}", 35)
+        if path==SHARED_TARGETS[0]:
+            require(isinstance(build,Path),"Large WebKit graph requires its actual configured build root")
+            expanded,rows,envelope=exact_large_link(ns,build,path,command,i)
+            out[name]=one_link(expanded,path,build=build,graph=lambda:rows)|envelope
+            continue
         def same_edge():
             report=ns.call([*NINJA,"-t","query",path], f"private-runtime-object-edge-{i}",35)
             return graph_inputs(path,report)[1]

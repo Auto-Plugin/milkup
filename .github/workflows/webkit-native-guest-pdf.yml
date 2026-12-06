@@ -1,0 +1,83 @@
+name: Linux exact WebKit guest native PDF fixture (no release)
+run-name: Build and prove same-run WebKit PDF in a disposable offline guest
+'on':
+  push:
+    branches: [v2]
+    paths: [.github/workflows/webkit-native-guest-pdf.yml]
+permissions:
+  contents: read
+concurrency:
+  group: webkit-native-guest-pdf-once
+  cancel-in-progress: false
+jobs:
+  native-pdf:
+    if: >-
+      github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
+      github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
+      !github.event.deleted && !github.event.forced &&
+      github.event.before == '4ec0979971494317a64751ad11f294e3bd8ab4d0' &&
+      startsWith(github.event.head_commit.message, '[webkit-native-guest-pdf-once]')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 235
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact one-time file scope and hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = 4ec0979971494317a64751ad11f294e3bd8ab4d0
+          test -z "$(git status --porcelain)"
+          diff -u <(printf '%s\n' \
+            $'A\t.github/workflows/webkit-native-guest-pdf.yml' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/augment_engine_guest_seed.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/build-and-stage-private-engine.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/deploy_ephemeral_native_stage.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/deploy_guest_private_runtime.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/engine_pdf_witness.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/guest_engine_loader.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/hosted-same-run-draft/pdf_links.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/run_print_in_guest.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/stage_runtime_contract.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/test_augment_engine_guest_seed.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/test_deploy_ephemeral_native_stage.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/test_deploy_guest_private_runtime.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/test_guest_engine_loader.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/guest/apply_guest_exact_packages.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/guest/exact-sdk-direct-dso-47637274452.json' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/guest/guest_boot_contract.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/guest/make_guest_boot_seed.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/guest/make_guest_package_install_seed.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/guest/materialize_ubuntu_qemu_tools.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/guest/offline_apt_transaction.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/guest/prepare_canonical_guest_image.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/guest/runner_qemu_guest.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/guest/verify_guest_direct_libraries.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/inputs/approved-apt-resolved.json' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/inputs/cloud-canonical-key.asc' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/inputs/ubuntu-qemu-tool-signed-plan.json' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/same_run_aux_archives.py' \
+            $'M\tscripts/release/webkit-ubuntu-configure/preflight_private_rpath_links.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/run-native-guest-pdf.py' \
+            $'M\tscripts/release/webkit-ubuntu-configure/test_preflight_private_rpath_links.py') \
+            <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
+      - name: Validate non-execution controls before downloading runtime inputs
+        shell: bash
+        working-directory: scripts/release/webkit-ubuntu-configure
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest -v test_trace_423 test_preflight_private_rpath_links
+          python3 -B -m unittest discover -s native-pdf/engine -p 'test_*.py' -v
+      - name: Run the signed build and isolated native fixture, no artifact upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/milk-native-pdf-home"
+          env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+            HOME="$RUNNER_TEMP/milk-native-pdf-home" TMPDIR="$RUNNER_TEMP" \
+            python3 -B scripts/release/webkit-ubuntu-configure/run-native-guest-pdf.py \
+            "$RUNNER_TEMP/milk-native-pdf-owned"
