@@ -5,7 +5,27 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { signedFixture } from './test-support/signing-fixture.mjs'
-import { prepareRecoveryKit, verifyRecoveryCandidate } from './prepare-recovery-kit.mjs'
+import {
+  prepareRecoveryKit,
+  verifyRecoveryCandidate,
+  windowsPowerShellEnvironment,
+} from './prepare-recovery-kit.mjs'
+
+test('Windows PowerShell inherits everything except the parent module path', () => {
+  const parent = Object.freeze({
+    PSModulePath: 'PowerShell 7 modules',
+    psmodulepath: 'duplicate Windows environment case',
+    SystemRoot: 'C:\\Windows',
+    Path: 'C:\\Windows\\System32',
+    PSExecutionPolicyPreference: 'RemoteSigned',
+  })
+  assert.deepEqual(windowsPowerShellEnvironment(parent), {
+    SystemRoot: parent.SystemRoot,
+    Path: parent.Path,
+    PSExecutionPolicyPreference: parent.PSExecutionPolicyPreference,
+  })
+  assert.equal(parent.PSModulePath, 'PowerShell 7 modules')
+})
 
 const installed = '2.0.0-beta.10'
 function check(f, from = installed, now = 1500) {

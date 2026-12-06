@@ -143,6 +143,14 @@ export async function prepareRecoveryKit({
   await unlink(incomplete)
   return complete
 }
+// Windows PowerShell must rebuild its own module path. When launched by
+// Node under pwsh, the inherited value can select PowerShell 7 modules.
+export function windowsPowerShellEnvironment(parent = process.env) {
+  return Object.fromEntries(
+    Object.entries(parent).filter(([name]) => name.toLowerCase() !== 'psmodulepath'),
+  )
+}
+
 export function inspectWindowsInstaller(file) {
   assert.equal(process.platform, 'win32', 'PE version inspection requires Windows')
   return JSON.parse(
@@ -156,7 +164,12 @@ export function inspectWindowsInstaller(file) {
         '-InstallerPath',
         file,
       ],
-      { encoding: 'utf8', windowsHide: true, timeout: 30000 },
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 30000,
+        env: windowsPowerShellEnvironment(),
+      },
     ),
   )
 }
