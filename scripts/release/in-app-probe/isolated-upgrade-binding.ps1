@@ -16,15 +16,15 @@ function Read-IsolatedUpdaterBinding([string]$File) {
     throw 'Exact bounded same-run binding file required'
   }
   $binding=Get-Content -LiteralPath $item.FullName -Raw | ConvertFrom-Json
-  $schema=@('schema','scope','runId','probeSha','baseSha','targetSha','clientSha','baseInstallerSha256','targetInstallerSha256','targetBinarySha256','clientBinarySha256')
+  $schema=@('schema','scope','runId','probeSha','baseSha','targetSha','clientSha','baseInstallerSha256','targetInstallerSha256','targetBinarySha256','targetRawBinarySha256','clientBinarySha256')
   if ($binding.PSObject.Properties.Name.Count -ne $schema.Count -or @($schema | Where-Object {$_ -cnotin $binding.PSObject.Properties.Name}).Count) { throw 'Unknown binding shape' }
-  if ($binding.schema -ne 1 -or $binding.scope -cne 'isolated-v2-loopback-win-upgrade' -or $binding.probeSha -cne $env:GITHUB_SHA -or
+  if ($binding.schema -ne 2 -or $binding.scope -cne 'isolated-v2-loopback-win-upgrade' -or $binding.probeSha -cne $env:GITHUB_SHA -or
       $binding.runId -cne $env:GITHUB_RUN_ID -or $binding.baseSha -cne 'f356161af80534cb6ca8f2c18bcbc98d484757d5') { throw 'Binding source or run mismatch' }
   foreach ($name in @('targetSha','clientSha')) {if ($binding.$name -cnotmatch '^[0-9a-f]{40}$' -or $binding.$name -ceq $binding.baseSha) {throw 'Exact overlay commit SHA required'}}
   if ($binding.targetSha -ceq $binding.clientSha) {throw 'Client and target must be different overlays'}
-  foreach ($name in @('baseInstallerSha256','targetInstallerSha256','targetBinarySha256','clientBinarySha256')) {
+  foreach ($name in @('baseInstallerSha256','targetInstallerSha256','targetBinarySha256','targetRawBinarySha256','clientBinarySha256')) {
     if ($binding.$name -cnotmatch '^[0-9a-f]{64}$') {throw 'Suspicious empty artifact identity'}
   }
-  if ($binding.baseInstallerSha256 -ceq $binding.targetInstallerSha256 -or $binding.clientBinarySha256 -ceq $binding.targetBinarySha256) {throw 'Upgrade input identities must differ'}
+  if ($binding.baseInstallerSha256 -ceq $binding.targetInstallerSha256 -or $binding.clientBinarySha256 -ceq $binding.targetBinarySha256 -or $binding.targetRawBinarySha256 -ceq $binding.targetBinarySha256) {throw 'Upgrade input identities must differ'}
   return $binding
 }

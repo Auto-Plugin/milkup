@@ -142,6 +142,7 @@ function restartDiagnostic(phases) {
   return {
     checkpoint:restartProgress.get(checkpoint?.name) ?? 'not-reported',
     installedBytesMatchTarget:bool(detail?.sameAsBoundTarget),
+    installedBytesMatchRawTarget:bool(detail?.sameAsRawTarget),
     installedBytesMatchOldFixture:bool(detail?.sameAsOldFixture),
   }
 }

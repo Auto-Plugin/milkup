@@ -110,7 +110,7 @@ alter('in-app-update-native.ps1',[
 ("  $restartIdentity=[WindowsMermaidStandardUser]::ObserveProcesses", "  Phase 'in-app-restart-candidate-found' @{}\n  $restartIdentity=[WindowsMermaidStandardUser]::ObserveProcesses"),
 ("  if ($restartIdentity.token.sid -cne", "  Phase 'in-app-restart-identity-observed' @{}\n  if ($restartIdentity.token.sid -cne"),
 ("  $newHash=(Get-FileHash -LiteralPath $binary", "  Phase 'in-app-restart-token-verified' @{}\n  $newHash=(Get-FileHash -LiteralPath $binary"),
-("  if ($newHash -cne '"+imagedigest+"')", "  Phase 'in-app-restart-hash-observed' @{sameAsBoundTarget=$newHash -ceq $binding.targetBinarySha256;sameAsOldFixture=$newHash -ceq $binding.clientBinarySha256}\n"+"  if ($newHash -cne '"+imagedigest+"')"),
+("  if ($newHash -cne '"+imagedigest+"')", "  Phase 'in-app-restart-hash-observed' @{sameAsBoundTarget=$newHash -ceq $binding.targetBinarySha256;sameAsRawTarget=$newHash -ceq $binding.targetRawBinarySha256;sameAsOldFixture=$newHash -ceq $binding.clientBinarySha256}\n"+"  if ($newHash -cne '"+imagedigest+"')"),
 ("  & (Join-Path $PSScriptRoot 'cross-version-state.ps1') -InstallDirectory $install -Binary $binary -Version '2.0.0-beta.11' -Document $document -EvidenceDirectory $EvidenceDirectory -Label 'after-upgrade'", "  Phase 'in-app-restart-state-inspection' @{}\n  & (Join-Path $PSScriptRoot 'cross-version-state.ps1') -InstallDirectory $install -Binary $binary -Version '2.0.0-beta.11' -Document $document -EvidenceDirectory $EvidenceDirectory -Label 'after-upgrade'"),
 ("  VerifyOwnedStartupAndClose 'in-app-restarted-' 'inAppRestartWindows' 'upgrade' $restart", "  Phase 'in-app-restart-native-health-start' @{}\n  VerifyOwnedStartupAndClose 'in-app-restarted-' 'inAppRestartWindows' 'upgrade' $restart"),
 (f"$newHash -cne '{imagedigest}'", "$newHash -cne $binding.targetBinarySha256"),
@@ -181,15 +181,16 @@ alter('in-app-update-contract.mjs',[
 (f"export const targetHash = '{targdigest}'\nconst imageHash = '{imagedigest}'",
  f"""const baseSha = '{BASE}'
 export function validateBinding(b) {{
-  assert.equal(b.schema, 1)
+  assert.equal(b.schema, 2)
   assert.equal(b.scope, 'isolated-v2-loopback-win-upgrade')
   assert.equal(b.baseSha, baseSha)
   assert.match(b.runId, /^[1-9][0-9]{{0,19}}$/)
   for (const sha of [b.clientSha, b.targetSha, b.probeSha]) assert.match(sha, /^[0-9a-f]{{40}}$/)
   assert.equal(new Set([b.clientSha, b.targetSha, baseSha]).size, 3)
-  for (const sha of [b.baseInstallerSha256, b.targetInstallerSha256, b.targetBinarySha256, b.clientBinarySha256]) assert.match(sha, /^[0-9a-f]{{64}}$/)
+  for (const sha of [b.baseInstallerSha256, b.targetInstallerSha256, b.targetBinarySha256, b.targetRawBinarySha256, b.clientBinarySha256]) assert.match(sha, /^[0-9a-f]{{64}}$/)
   assert.notEqual(b.baseInstallerSha256, b.targetInstallerSha256)
   assert.notEqual(b.clientBinarySha256, b.targetBinarySha256)
+  assert.notEqual(b.targetRawBinarySha256, b.targetBinarySha256)
 }}"""),
 ("  installation: i,","  binding,\n  installation: i,"),
 ("  assert.equal(i.status, 'passed')",
@@ -209,7 +210,7 @@ export function validateBinding(b) {{
 ])
 alter('in-app-update-contract.test.mjs',[
 ("import { verifyInApp, targetHash }", "import { verifyInApp }"),
-(f"  image = '{imagedigest}'", f"  image = 'b'.repeat(64), targetHash = 'c'.repeat(64)\nconst binding = {{schema:1,scope:'isolated-v2-loopback-win-upgrade',baseSha:'{BASE}',targetSha:'d'.repeat(40),clientSha:'e'.repeat(40),probeSha:'f'.repeat(40),runId:'12345',baseInstallerSha256:'d'.repeat(64),targetInstallerSha256:targetHash,targetBinarySha256:image,clientBinarySha256:h}}"),
+(f"  image = '{imagedigest}'", f"  image = 'b'.repeat(64), targetHash = 'c'.repeat(64)\nconst binding = {{schema:2,scope:'isolated-v2-loopback-win-upgrade',baseSha:'{BASE}',targetSha:'d'.repeat(40),clientSha:'e'.repeat(40),probeSha:'f'.repeat(40),runId:'12345',baseInstallerSha256:'d'.repeat(64),targetInstallerSha256:targetHash,targetBinarySha256:image,targetRawBinarySha256:'a'.repeat(64),clientBinarySha256:h}}"),
 ("    installation: {","    binding: structuredClone(binding),\n    installation: {\n      sourceSha: binding.baseSha,"),
 (f"sourceSha: '{oldclient}'","sourceSha: binding.clientSha"),
 (f"sha256: '{basedigest}'","sha256: binding.baseInstallerSha256"),
@@ -219,6 +220,8 @@ alter('in-app-update-contract.test.mjs',[
   'wrong target commit': (e) => (e.installation.inAppTarget.sourceSha = e.binding.clientSha),
   'different test run checkout': (e) => (e.supervisor.harnessSha = e.binding.targetSha),
   'merged fixture identity': (e) => (e.binding.targetSha = e.binding.clientSha),
+  'raw substituted for packaged image': (e) => (e.binding.targetRawBinarySha256 = e.binding.targetBinarySha256),
+  'missing separately recorded raw image': (e) => (delete e.binding.targetRawBinarySha256),
   'wrong target package':"""),
 ])
 

@@ -142,7 +142,7 @@ test('post-exit checkpoint publishes no raw process, hash, version, or filesyste
     child:read({error:'Restarted image is not exact accepted beta.11 target\n'+secret}),
   })
   assert.deepEqual(result.native.restart,{
-    checkpoint:'installed-byte-hash-observed',installedBytesMatchTarget:false,installedBytesMatchOldFixture:true,
+    checkpoint:'installed-byte-hash-observed',installedBytesMatchTarget:false,installedBytesMatchRawTarget:null,installedBytesMatchOldFixture:true,
   })
   assert.equal(result.ownership.childErrorCategory,'restarted-image-mismatch')
   assert.equal(result.scope,'diagnostic-only-not-an-acceptance-result')
@@ -172,4 +172,21 @@ test('successful handover stays distinct from native health or cleanup; duplicat
   assert.equal(result.native.restart.installedBytesMatchOldFixture,null)
   assert.equal(result.native.status,'failed')
   assert.ok(!JSON.stringify(result).includes(secret))
+})
+
+test('separates archive-member, raw Cargo and old bytes with no digest or path output',()=>{
+  for (const row of [
+    [true,false,false],
+    [false,true,false],
+    [false,false,true],
+    [false,false,false],
+    [false,secret,false],
+  ]) {
+    const result=projectEvidence({installation:read({phases:[{name:'in-app-restart-hash-observed',
+      detail:{sameAsBoundTarget:row[0],sameAsRawTarget:row[1],sameAsOldFixture:row[2],sha256:secret,image:secret}}]})})
+    assert.equal(result.native.restart.installedBytesMatchTarget,row[0])
+    assert.equal(result.native.restart.installedBytesMatchRawTarget,typeof row[1]==='boolean'?row[1]:null)
+    assert.equal(result.native.restart.installedBytesMatchOldFixture,row[2])
+    assert.ok(!JSON.stringify(result).includes(secret))
+  }
 })
