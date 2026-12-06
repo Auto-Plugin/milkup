@@ -26,17 +26,19 @@ def disk_identity(path):
         return hashlib.file_digest(f,'sha256').hexdigest()
 
 def catalog_members(stream,real_paths,seen_paths,owner):
+    basenames={p.rsplit('/',1)[-1] for p in real_paths|seen_paths}
     with tarfile.open(fileobj=stream,mode='r|') as tar:
         for seen,member in enumerate(tar,1):
             require(seen<5_000_000,'Unbounded archive member inventory')
-            if not (member.isreg() or member.issym() or member.isln()):
+            if member.name.rsplit('/',1)[-1] not in basenames:
+                continue
+            if not (member.isreg() or member.issym() or member.islnk()):
                 continue
             name=logical_path(member.name)
             if name in real_paths or name in seen_paths:
-                require(member.isreg() or member.issym(),'Unexpected hardlink for target runtime library')
-                kind='regular' if member.isreg() else 'symlink'
+                kind=('regular' if member.isreg() else 'symlink' if member.issym() else 'hardlink')
                 row={'package':owner,'kind':kind}
-                if kind=='symlink':
+                if kind!='regular':
                     row['linkTarget']=member.linkname
                 yield name,row
 

@@ -15,8 +15,8 @@ jobs:
       github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
       github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
       !github.event.deleted && !github.event.forced &&
-      github.event.before == 'ada6590941ade94070e8f9695e0da91bc2ca04ab' &&
-      startsWith(github.event.head_commit.message, '[webkit-guest-package-plan-once]')
+      github.event.before == '26edab0f81549aad1b8e623405c49dced1112180' &&
+      startsWith(github.event.head_commit.message, '[webkit-guest-package-owner-receipt-once]')
     runs-on: ubuntu-26.04
     timeout-minutes: 35
     steps:
@@ -24,20 +24,17 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Verify static-only six-file delta and input receipt
+      - name: Verify static-only three-file delta and input receipt
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P HEAD)" = 'ada6590941ade94070e8f9695e0da91bc2ca04ab'
+          test "$(git show -s --format=%P HEAD)" = '26edab0f81549aad1b8e623405c49dced1112180'
           test -z "$(git status --porcelain)"
           diff -u <(printf '%s\n' \
-            $'A\t.github/workflows/webkit-guest-package-plan.yml' \
-            $'A\tscripts/release/webkit-ubuntu-configure/exact-sdk-direct-dso-47637274452.json' \
-            $'A\tscripts/release/webkit-ubuntu-configure/guest_runtime_package_preflight.py' \
-            $'A\tscripts/release/webkit-ubuntu-configure/sdk_dso_closure.py' \
-            $'A\tscripts/release/webkit-ubuntu-configure/sdk_dso_package_owners.py' \
-            $'A\tscripts/release/webkit-ubuntu-configure/test_sdk_dso_package_owners.py') \
+            $'M\t.github/workflows/webkit-guest-package-plan.yml' \
+            $'M\tscripts/release/webkit-ubuntu-configure/sdk_dso_package_owners.py' \
+            $'M\tscripts/release/webkit-ubuntu-configure/test_sdk_dso_package_owners.py') \
             <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
       - name: Check owner evidence and existing trace contracts
         working-directory: scripts/release/webkit-ubuntu-configure
