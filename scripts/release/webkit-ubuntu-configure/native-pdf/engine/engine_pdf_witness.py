@@ -122,7 +122,8 @@ def run(sample,directory,expected):
     maps=directory/(sample+'-main.maps')
     require(inputfile.is_file() and not inputfile.is_symlink() and not output.exists() and not maps.exists(),
             'Owned fresh test files expected')
-    with (directory/(sample+'-print.log')).open('xb') as log:
+    log_file=directory/(sample+'-print.log')
+    with log_file.open('xb') as log:
         helper=subprocess.Popen(['/work/print-probe',str(inputfile),str(output),str(maps)],
                                 stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
         observed=None
@@ -138,7 +139,13 @@ def run(sample,directory,expected):
                         except (FileNotFoundError,ProcessLookupError):
                             pass
                 time.sleep(.04)
-            require(helper.poll()==0,'Actual WebKit print failed or timed out')
+            if helper.poll()!=0:
+                # Owned synthetic fixture log only; never expose the unbounded
+                # guest serial log or user data. Keep subprocess failure fatal.
+                with log_file.open('rb') as witness_log:
+                    witness_log.seek(max(0,log_file.stat().st_size-630))
+                    snippet=witness_log.read(630).decode(errors='replace')
+                raise ValueError(f'{sample}: actual WebKit print failed or timed out (status={helper.poll()}): {snippet}')
         finally:
             if helper.poll() is None:
                 helper.terminate()

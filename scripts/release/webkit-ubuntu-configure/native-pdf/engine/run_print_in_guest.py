@@ -17,6 +17,12 @@ FOLDER=Path("/opt/milkup-print-proof")
 UID=1000
 GID=1000
 
+phase="entry"
+
+def mark(value):
+    global phase
+    phase=value
+
 
 def run(argv, *, env=None, limit=120, capture=True):
     return subprocess.run(argv, env=env, timeout=limit, check=True, text=True,
@@ -24,6 +30,7 @@ def run(argv, *, env=None, limit=120, capture=True):
 
 
 def seed_fixture(hash_expected):
+    mark("admit-print-executable")
     guest_guard()
     source=MEDIA/"print-probe"
     require(re.fullmatch("[a-f0-9]{64}",hash_expected) and source.resolve()==source and
@@ -32,6 +39,7 @@ def seed_fixture(hash_expected):
     with source.open("rb") as f:
         require(f.read(6)==b"\x7fELF\x02\x01","Expected native Linux print fixture")
     require(not WORK.exists() and not WORK.is_symlink(),"Duplicate or pre-existing guest workspace")
+    mark("stage-print-executable")
     WORK.mkdir(mode=0o755)
     dest=WORK/"print-probe"
     with source.open("rb") as src, dest.open("xb") as dst:
@@ -44,6 +52,7 @@ def seed_fixture(hash_expected):
 
 
 def ordinary_work():
+    mark("admit-ordinary-print-process")
     require(os.getuid()==UID and os.getgid()==GID and os.geteuid()==UID,
             "Native print must run as the fresh ordinary test account")
     require(set(p.name for p in Path("/sys/class/net").iterdir())=={"lo"},
@@ -56,19 +65,24 @@ def ordinary_work():
             and next(test.iterdir(),None) is None, "An owned empty fixture workspace is required")
     env={"PATH":"/usr/bin:/bin","LANG":"C.UTF-8","LC_ALL":"C.UTF-8","HOME":"/home/milkqa"}
     pdf_probe=FOLDER/"pdf_links.py"
+    mark("generate-fixture-pair")
     run(["/usr/bin/python3","-I",str(pdf_probe),"fixtures",str(test)],env=env)
+    mark("run-native-print-and-observe-mappings")
     with tempfile.TemporaryDirectory(prefix="milk-webkit-xdg.",dir="/tmp") as directory:
         env["XDG_RUNTIME_DIR"]=directory
         raw=run(["/usr/bin/dbus-run-session","--","/usr/bin/xvfb-run","-n","93",
                  "--server-args=-screen 0 1280x900x24 -nolisten tcp",
                  "/usr/bin/python3","-B",str(FOLDER/"engine_pdf_witness.py"),
                  str(MEDIA/"webkit-stage-manifest.json"),str(test)],env=env,limit=160)
+    mark("verify-mappings-and-sandbox")
     evidence=json.loads(raw)
     require(set(evidence)=={"links","no-links"} and all(
         r["webProcessInOwnPidAndNetwork"] is True and r["matchedMappedLibraries"] is True
         and r["exactMainProcessLibraries"] is True for r in evidence.values()),
         "No native exact-process witness for both test cases")
+    mark("verify-pdf-unicode-links-and-pages")
     run(["/usr/bin/python3","-I",str(pdf_probe),"verify",str(test)],env=env,limit=45)
+    mark("bind-independently-verified-pdf-hashes")
     result=json.loads((test/"result.json").read_text())
     require(result=={"status":"passed","scope":"verify",
                      "pdfSha256":{k:r["outputSha256"] for k,r in evidence.items()}},
@@ -80,10 +94,27 @@ def ordinary_work():
     }),flush=True)
 
 
+def failure_evidence(error, step):
+    # Bounded, owned synthetic fixture diagnostics only; never arbitrary
+    # guest console output. Failure still exits nonzero.
+    evidence={"phase":step,"errorType":type(error).__name__,
+              "message":str(error)[:380]}
+    if isinstance(error,(subprocess.CalledProcessError,subprocess.TimeoutExpired)):
+        evidence["returnCode"]=getattr(error,"returncode",None)
+        stderr=error.stderr or b""
+        if isinstance(stderr,bytes): stderr=stderr.decode(errors="replace")
+        evidence["stderrTail"]=stderr[-870:]
+    return evidence
+
+
 if __name__=="__main__":
-    if len(sys.argv)==3 and sys.argv[1]=="stage":
-        seed_fixture(sys.argv[2])
-    elif sys.argv[1:]==["verify"]:
-        ordinary_work()
-    else:
-        raise SystemExit("Expected stage SHA or verify")
+    try:
+        if len(sys.argv)==3 and sys.argv[1]=="stage":
+            seed_fixture(sys.argv[2])
+        elif sys.argv[1:]==["verify"]:
+            ordinary_work()
+        else:
+            raise SystemExit("Expected stage SHA or verify")
+    except Exception as error:
+        print("MILKUP_GUEST_NATIVE_PRINT_FAILURE "+json.dumps(failure_evidence(error,phase)),flush=True)
+        raise

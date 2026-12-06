@@ -106,12 +106,15 @@ def run_engine(root,work,base,seal):
         line=line.strip().removeprefix("milkqa login: ")
         label, _, rest=line.partition(" ")
         if label in {"MILKUP_GUEST_PACKAGE_INSTALL","MILKUP_GUEST_DIRECT_LIBRARIES","MILKUP_GUEST_PRIVATE_WEBKIT",
-                     "MILKUP_GUEST_ENGINE_LOADER","MILKUP_GUEST_NATIVE_WEBKIT_PDF","MILKUP_GUEST_APT_FAILURE"}:
+                     "MILKUP_GUEST_ENGINE_LOADER","MILKUP_GUEST_NATIVE_WEBKIT_PDF","MILKUP_GUEST_APT_FAILURE",
+                     "MILKUP_GUEST_NATIVE_PRINT_FAILURE"}:
             assert label not in markers
+            assert len(rest)<=8192, "Guest typed marker exceeded log budget"
             markers[label]=json.loads(rest)
         if label=="MILKUP_GUEST_APT_COMPLETED":
             completion.append(rest)
-    proof={"actualGuestPoweredOff":True,"serialSha256":digest,"markers":markers,"productInstalled":False}
+    completion_codes=[part.split(" ",1)[1] for part in completion if part.startswith(nonce+" ")]
+    proof={"guestExitCodes":completion_codes,"actualGuestPoweredOff":True,"serialSha256":digest,"markers":markers,"productInstalled":False}
     (work/"engine-guest-evidence.json").write_text(json.dumps(proof,indent=2)+"\n")
     print(json.dumps(proof),flush=True)
     assert completion==[nonce+" 0"],"Native engine fixture guest did not complete: see typed markers"
