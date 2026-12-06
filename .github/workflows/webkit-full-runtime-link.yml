@@ -1,0 +1,51 @@
+name: Linux WebKit v2 full runtime link diagnostic (no release)
+run-name: Isolated pinned WebKitGTK runtime link and ELF load
+'on':
+  push:
+    branches: [v2]
+    paths: [.github/workflows/webkit-full-runtime-link.yml]
+permissions:
+  contents: read
+concurrency:
+  group: webkit-full-runtime-link-once
+  cancel-in-progress: false
+jobs:
+  link:
+    if: >-
+      github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
+      github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
+      !github.event.deleted && !github.event.forced &&
+      github.event.before == 'a39feacdf002a1203518b71be2ec6b0ab86221db' &&
+      startsWith(github.event.head_commit.message, '[webkit-full-runtime-link-once]')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the one-time diagnostic commit and file scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = 'a39feacdf002a1203518b71be2ec6b0ab86221db'
+          test -z "$(git status --porcelain)"
+          diff -u <(printf '%s\n' \
+            $'A\t.github/workflows/webkit-full-runtime-link.yml' \
+            $'A\tscripts/release/webkit-ubuntu-configure/runtime_link_probe.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/test_runtime_link_probe.py') \
+            <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
+      - name: Check diagnostic routing and failure cases
+        working-directory: scripts/release/webkit-ubuntu-configure
+        run: python3 -B -m unittest -v test_trace_423 test_runtime_link_probe
+      - name: Authenticate SDK, link full runtime, and verify actual ELF load
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/milkup-rebased-home"
+          env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+            HOME="$RUNNER_TEMP/milkup-rebased-home" TMPDIR="$RUNNER_TEMP" \
+            python3 -B scripts/release/webkit-ubuntu-configure/runtime_link_probe.py \
+            "$RUNNER_TEMP/milkup-rebased-sdk"
+
