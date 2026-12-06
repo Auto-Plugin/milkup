@@ -37,6 +37,12 @@ def exact_resource_commands(text):
   require(not any(x in (';','||','|','&','<','>>') or any(c in x for c in ['`','$','\n','\r']) for x in row),'Unadmitted shell expansion')
  return {'commands':4,'sha256':hashlib.sha256(text.encode()).hexdigest(),'interpreters':['/usr/bin/cmake','/usr/bin/perl'],'fullEngine':False}
 
+def verify_ninja_execution(output, admitted):
+ lines=output.splitlines()
+ expected=admitted.splitlines()
+ require(len(expected)==4 and lines==["ninja: Entering directory `/work/build'"]+[f'[{i}/4] {line}' for i,line in enumerate(expected,1)],'Ninja execution differs from the admitted four resource commands')
+
+
 PROBE=r'''import os,sys,json,subprocess,hashlib,ctypes
 from pathlib import Path
 assert os.getuid()!=0
@@ -115,7 +121,7 @@ def run_pipeline(m,sdk,source):
  m.emit(compilerFixtureSha256=digest(execution/'smoke'))
  m.PHASE='actual-isolated-webkit-configure'
  common='--gcc-toolchain=/usr -g1 -O2 -ffile-prefix-map=/workspace=. -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection -Wdate-time -D_FORTIFY_SOURCE=2'
- cmd=['/usr/bin/cmake','-G','Ninja','-S','/source','-B','/work/build','--debug-trycompile','--trace-expand','--trace-format=json-v1','--trace-redirect=/work/cmake-trace.fifo','-DPORT=GTK','-DCMAKE_BUILD_TYPE=Release','-DDEVELOPER_MODE=OFF','-DENABLE_BUBBLEWRAP_SANDBOX=ON','-DUSE_GTK4=OFF','-DENABLE_MINIBROWSER=OFF','-DCMAKE_INSTALL_PREFIX='+PREFIX,'-DLIB_INSTALL_DIR='+PREFIX+'/lib/x86_64-linux-gnu','-DLIBEXEC_INSTALL_DIR='+PREFIX+'/lib/x86_64-linux-gnu/webkit2gtk-4.1','-DCMAKE_INSTALL_RPATH='+PREFIX+'/lib/x86_64-linux-gnu','-DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF','-DCMAKE_SKIP_INSTALL_RPATH=OFF','-DCMAKE_EXPORT_COMPILE_COMMANDS=ON','-DCMAKE_C_COMPILER=/usr/bin/clang-19','-DCMAKE_CXX_COMPILER=/usr/bin/clang++-19','-DCMAKE_FIND_ROOT_PATH=/','-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=ONLY','-DCMAKE_PREFIX_PATH=/usr','-DCMAKE_SYSROOT=/','-DCMAKE_C_FLAGS_RELEASE=','-DCMAKE_CXX_FLAGS_RELEASE=','-DCMAKE_C_FLAGS='+common+' -Werror=implicit-function-declaration','-DCMAKE_CXX_FLAGS='+common,'-DCMAKE_EXE_LINKER_FLAGS=-Wl,-z,relro -Wl,-z,now','-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,relro -Wl,-z,now']
+ cmd=['/usr/bin/cmake','-G','Ninja','-S','/source','-B','/work/build','--debug-trycompile','--trace-expand','--trace-format=json-v1','--trace-redirect=/work/cmake-trace.fifo','-DPORT=GTK','-DCMAKE_BUILD_TYPE=Release','-DDEVELOPER_MODE:BOOL=OFF','-DENABLE_BUBBLEWRAP_SANDBOX=ON','-DUSE_GTK4=OFF','-DENABLE_MINIBROWSER=OFF','-DCMAKE_INSTALL_PREFIX='+PREFIX,'-DLIB_INSTALL_DIR='+PREFIX+'/lib/x86_64-linux-gnu','-DLIBEXEC_INSTALL_DIR='+PREFIX+'/lib/x86_64-linux-gnu/webkit2gtk-4.1','-DCMAKE_INSTALL_RPATH='+PREFIX+'/lib/x86_64-linux-gnu','-DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF','-DCMAKE_SKIP_INSTALL_RPATH=OFF','-DCMAKE_EXPORT_COMPILE_COMMANDS=ON','-DCMAKE_SUPPRESS_REGENERATION:BOOL=ON','-DCMAKE_C_COMPILER=/usr/bin/clang-19','-DCMAKE_CXX_COMPILER=/usr/bin/clang++-19','-DCMAKE_FIND_ROOT_PATH=/','-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=ONLY','-DCMAKE_PREFIX_PATH=/usr','-DCMAKE_SYSROOT=/','-DCMAKE_C_FLAGS_RELEASE=','-DCMAKE_CXX_FLAGS_RELEASE=','-DCMAKE_C_FLAGS='+common+' -Werror=implicit-function-declaration','-DCMAKE_CXX_FLAGS='+common,'-DCMAKE_EXE_LINKER_FLAGS=-Wl,-z,relro -Wl,-z,now','-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,relro -Wl,-z,now']
  from stream_trace import run_traced,require_complete
  from trace_fixture import exercise
  m.PHASE='exact-sdk-cmake-trace-regression'
@@ -137,7 +143,11 @@ def run_pipeline(m,sdk,source):
  m.PHASE='bounded-isolated-generated-resource'
  commands=ns.call(['/usr/bin/ninja','-C','/work/build','-t','commands',TARGET],'isolated-resource-command-closure',30)
  contract=admit_resource(summary,certificate,build,commands);m.emit(admittedResourceCommands=commands.splitlines());graph_hash=digest(build/'build.ninja')
- ns.call(['/usr/bin/ninja','-C','/work/build','-j2','-v',TARGET],'isolated-generate-actual-resource',300)
+ ninja=['/usr/bin/ninja','-C','/work/build','-j1','-v']
+ dry=ns.call([*ninja,'-n',TARGET],'isolated-resource-ninja-dry-run',30)
+ verify_ninja_execution(dry,commands)
+ executed=ns.call([*ninja,TARGET],'isolated-generate-actual-resource',300)
+ verify_ninja_execution(executed,commands)
  require(digest(build/'build.ninja')==graph_hash,'Graph changed during resource execution')
  resource=build/TARGET;require(resource.is_file() and resource.stat().st_size>1000,'Real generated resource required')
  m.emit(status='passed-isolated-Ubuntu-configure-and-four-resource-commands-only',resourceBytes=resource.stat().st_size,resourceSha256=digest(resource),commandCount=contract['commands'],commandSha256=contract['sha256'],fullEngine=False,installed=False,nativeAcceptance=False,releaseReady=False)
@@ -151,7 +161,7 @@ def verify_generated_configure(summary,build,log):
   name=token.split()[1];definitions=[line for line in cfg.splitlines() if re.match(r'^#define\s+'+re.escape(name)+r'(?:\s|$)',line)]
   require(definitions==[token],'Missing/ambiguous generated feature: '+token)
  for token in ['DEVELOPER_MODE:BOOL=OFF','USE_GTK4:BOOL=OFF']:
-  name=token.split(':')[0];entries=[line for line in cache.splitlines() if line.startswith(name+':')];require(entries==[token],'Feature cache mismatch/ambiguity')
+  name=token.split(':')[0];entries=[line for line in cache.splitlines() if line.startswith(name+':')];require(entries==[token],'Feature cache mismatch/ambiguity: '+name)
  require('Manually-specified variables were not used' not in log.read_text(),'Unused required CMake option')
  commands=json.loads((build/'compile_commands.json').read_text());require(isinstance(commands,list) and commands,'Actual compile database required')
  graph=build/'build.ninja';require(graph.is_file() and graph.stat().st_size>0,'Generated Ninja graph required')

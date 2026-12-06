@@ -21,12 +21,21 @@ class Trace:
   self.mounts=sorted([(str(k).rstrip('/'),Path(v).resolve()) for k,v in mounts.items()],key=lambda x:-len(x[0]));self.items=obligations['items'];self.sites={};self.files={};self.groups={};self.header=False;self.events=0;self.unmatched=0;self.bytes=0;self.sha=hashlib.sha256();self.pending=b'';self.evidence=0;self.finished=False;self.metadata=0;self.path_cache={}
   self.rows=[];self.rejected=None
   for item in self.items:
+   need(type(item['line']) is int and item['line']>0 and ':EVAL' not in item['file'],'Obligation requires a positive physical source location')
    key=(item['file'],item['line'],item['command']);need(key not in self.sites,'Duplicate obligation');self.sites[key]=len(self.rows)
    logical,p=self.path(item['file']);need(not self.generated(logical),'Generated file cannot be an immutable obligation');need(digest(p)==item['sourceSha256'],'Obligation source changed');self.rows.append({'id':item['id'],'file':logical,'line':item['line'],'command':item['command'],'sourceSha256':item['sourceSha256'],'count':0,'variants':{},'hash':hashlib.sha256()})
  def path(self,raw):
   need(len(self.path_cache)<=self.MAX_FILES*2,'Source alias catalog bound')
   if raw in self.path_cache:return self.path_cache[raw]
   need(isinstance(raw,str) and len(raw)<=4096 and raw.startswith('/') and str(Path(raw))==raw and '..' not in Path(raw).parts and '\x00' not in raw,'Invalid source path')
+  if ':EVAL' in raw:
+   match=re.fullmatch(r'([^:]+)((?::[1-9][0-9]{0,7}:EVAL){1,4})',raw);need(match,'Invalid CMake EVAL source')
+   path,suffix=match.groups();logical,p=self.path(path)
+   need(not self.generated(logical) and logical.startswith(('/source/','/usr/')),'EVAL requires immutable backing source')
+   for n in re.findall(r':([0-9]+):EVAL',suffix):
+    need(self.groups.get((logical,int(n),'cmake_language'),{}).get('evalInvocations',0)>0,'CMake EVAL source lacks an observed parent invocation')
+    logical+=f':{n}:EVAL'
+   return logical,p
   for logical,root in self.mounts:
    if raw==logical or raw.startswith(logical+'/'):
     p=root/raw[len(logical):].lstrip('/');resolved=p.resolve();need(resolved.is_relative_to(root),'Source escaped bound root');need(resolved.is_file() and stat.S_ISREG(resolved.stat().st_mode),'Missing/nonregular trace source');need(resolved.stat().st_size<=32*1024**2,'Source file evidence bound');self.path_cache[raw]=(raw,resolved);return raw,resolved
@@ -69,14 +78,15 @@ class Trace:
   need(set(r)<= {'args','cmd','file','frame','global_frame','line','line_end','time','defer'} and {'args','cmd','file','line'}<=set(r),'Unknown/missing trace event fields')
   need(isinstance(r['args'],list) and all(isinstance(a,str) for a in r['args']),'Invalid arguments')
   need(isinstance(r['cmd'],str) and re.fullmatch('[A-Za-z_][A-Za-z_0-9]*',r['cmd']) and len(r['cmd'])<=256,'Invalid command')
-  synthetic=r['cmd']=='project' and r['args']==['Project'] and 'defer' not in r and r.get('line_end',0)==0
-  need(type(r['line']) is int and (r['line']>0 or (r['line']==0 and synthetic)),'Invalid line')
+  # The pinned CMake also constructs validator calls without a source line.
+  # Keep these events, but never treat them as evidence of a source-line obligation.
+  need(type(r['line']) is int and r['line']>=0,'Invalid line')
+  if r['line']==0:need({'frame','global_frame'}<=set(r) and r.get('line_end',0)==0,'Invalid synthetic location')
   if 'defer' in r:need(isinstance(r['defer'],str) and 0<len(r['defer'])<=256 and '\x00' not in r['defer'],'Invalid deferred call ID')
   for field in ['frame','global_frame','line_end']:
    if field in r:need(type(r[field]) is int and (r[field]>0 or (field=='line_end' and r['line']==0 and r[field]==0)),'Invalid numeric field')
   if 'time' in r:need(type(r['time']) in (int,float) and math.isfinite(r['time']),'Invalid timestamp')
   logical,p=self.path(r['file']);cmd=r['cmd'].lower()
-  need(r['line']!=0 or Path(logical).name=='CMakeLists.txt','Synthetic project source is not CMakeLists.txt')
   generated=self.generated(logical)
   if generated:
    # Refresh mapping rather than trusting a cached path in this writable tree.
@@ -87,6 +97,7 @@ class Trace:
   if logical not in self.files:
    need(len(self.files)<self.MAX_FILES,'Source catalog bound');self.metadata+=len(logical.encode())+128;need(self.metadata<=self.MAX_METADATA,'Metadata evidence bound');self.files[logical]={'path':p,'sha256':digest(p),'events':0}
    if generated:self.files[logical]['generatedDigests']={}
+   if ':EVAL' in logical:self.files[logical]['backingSource']=logical.split(':',1)[0]
   f=self.files[logical]
   if generated:
    h=digest(p)
@@ -100,12 +111,16 @@ class Trace:
    need(len(self.groups)<self.MAX_GROUPS,'Command catalog bound');self.metadata+=len(logical.encode())+len(cmd)+256;need(self.metadata<=self.MAX_METADATA,'Metadata evidence bound')
    self.groups[group]={'count':0,'hash':hashlib.sha256(),'dependency':dependency,'variants':{},'firstArgumentSha256':argument_hash,'firstArgumentBytes':len(argument_bytes)}
   g=self.groups[group];g['count']+=1;g['hash'].update(len(argument_bytes).to_bytes(8,'big')+argument_bytes);g['lastArgumentSha256']=argument_hash;g['lastArgumentBytes']=len(argument_bytes)
+  if cmd=='cmake_language' and r['args'][:2]==['EVAL','CODE']:g['evalInvocations']=g.get('evalInvocations',0)+1
   if 'defer' in r:
    if 'deferHash' not in g:g['deferHash']=hashlib.sha256();g['deferredEvents']=0
    g['deferredEvents']+=1;g['deferHash'].update(encode([g['count'],r['defer']])+b'\n')
   if dependency:
    if argument_hash not in g['variants']:
-    need(len(g['variants'])<self.MAX_VARIANTS,'Dependency-site variant bound');self.evidence+=len(argument_bytes);need(self.evidence<=self.MAX_EVIDENCE,'Dependency argument evidence bound');g['variants'][argument_hash]={'args':r['args'],'count':0}
+    # This pinned stock module uses the same call site for many packages/flags.
+    # Keep all arguments, under the same aggregate evidence budget.
+    variant_limit=2048 if logical=='/usr/share/cmake-4.2/Modules/FindPkgConfig.cmake' else self.MAX_VARIANTS
+    need(len(g['variants'])<variant_limit,'Dependency-site variant bound');self.evidence+=len(argument_bytes);need(self.evidence<=self.MAX_EVIDENCE,'Dependency argument evidence bound');g['variants'][argument_hash]={'args':r['args'],'count':0}
    g['variants'][argument_hash]['count']+=1
   self.events+=1;need(self.events<=self.MAX_EVENTS,'Event processing budget')
   key=(logical,r['line'],cmd)
@@ -143,7 +158,7 @@ class Trace:
   complete=not errors;rows=[]
   for r in self.rows:
    rows.append({**{k:v for k,v in r.items() if k not in ('hash','variants')},'argumentsSha256':r['hash'].hexdigest(),'argumentVariants':list(r['variants'].values()),'status':'observed' if r['count'] else ('not-executed-in-complete-trace' if complete else 'unresolved')})
-  return {'schema':1,'complete':complete,'errors':errors,'exitCode':exit_code,'eof':eof,'processExited':process_exited,'rawBytes':self.bytes,'rawSha256':self.sha.hexdigest(),'events':self.events,'unmatchedEvents':self.unmatched,'unknownEventsDiscarded':0,'rejectedRecord':self.rejected,'sourceFiles':{k:{a:b for a,b in v.items() if a!='path'} for k,v in self.files.items()},'commandGroups':[{'file':k[0],'line':k[1],'command':k[2],**{a:b for a,b in v.items() if a not in ('hash','variants','deferHash')},**({'deferredIdsSha256':v['deferHash'].hexdigest()} if 'deferHash' in v else {}),'argumentsSha256':v['hash'].hexdigest(),'argumentVariants':list(v['variants'].values()),'semanticStatus':'dependency-arguments-observed' if v['dependency'] else 'unclassified-command-accounted'} for k,v in sorted(self.groups.items())],'items':rows,'retainedArgumentBytes':self.evidence,'pendingBytes':len(self.pending),'metadataBytes':self.metadata,'configurationArtifactsVerified':False,'resourceExecuted':False}
+  return {'schema':1,'complete':complete,'errors':errors,'exitCode':exit_code,'eof':eof,'processExited':process_exited,'rawBytes':self.bytes,'rawSha256':self.sha.hexdigest(),'events':self.events,'unmatchedEvents':self.unmatched,'unknownEventsDiscarded':0,'rejectedRecord':self.rejected,'sourceFiles':{k:{a:b for a,b in v.items() if a!='path'} for k,v in self.files.items()},'commandGroups':[{'file':k[0],'line':k[1],'command':k[2],**{a:b for a,b in v.items() if a not in ('hash','variants','deferHash')},**({'deferredIdsSha256':v['deferHash'].hexdigest()} if 'deferHash' in v else {}),'argumentsSha256':v['hash'].hexdigest(),'argumentVariants':list(v['variants'].values()),'semanticStatus':'engine-generated-site-accounted' if k[1]==0 else ('dependency-arguments-observed' if v['dependency'] else 'unclassified-command-accounted')} for k,v in sorted(self.groups.items())],'items':rows,'retainedArgumentBytes':self.evidence,'pendingBytes':len(self.pending),'metadataBytes':self.metadata,'configurationArtifactsVerified':False,'resourceExecuted':False}
 
 def run_traced(argv,*,fifo,log,obligations,mounts,env,cwd,timeout,room,drain_seconds=3):
  started=time.monotonic();trace=Trace(obligations,mounts)

@@ -10,6 +10,17 @@ if(NOT MILKUP_COMPILED)
     message(FATAL_ERROR "isolated try_compile failed")
 endif()
 cmake_language(DEFER ID milkup_fixture CALL message STATUS "deferred fixture")
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+function(milkup_validator result executable)
+    if(NOT EXISTS "${executable}")
+        set(${result} FALSE PARENT_SCOPE)
+    endif()
+endfunction()
+find_program(MILKUP_PYTHON NAMES python3 VALIDATOR milkup_validator REQUIRED)
+cmake_language(EVAL CODE "set(MILKUP_EVAL_OK TRUE)")
+if(NOT MILKUP_EVAL_OK)
+    message(FATAL_ERROR "CMake EVAL fixture did not execute")
+endif()
 """
 
 
@@ -39,14 +50,19 @@ def exercise(src, work, argv, cwd, log, room, sdk_usr):
     assertions = [
         any(g['file']=='/source/CMakeLists.txt' and g['command']=='project' and g['line']==0 for g in groups),
         any(g['file']=='/source/CMakeLists.txt' and g['command']=='message' and g.get('deferredEvents')==1 for g in groups),
+        any(g['file'].endswith('/Modules/FindPython/Support.cmake') and g['line']==0
+            and g['command']=='_python_validate_find_interpreter' for g in groups),
+        any(g['file']=='/source/CMakeLists.txt' and g['line']==0 and g['command']=='milkup_validator' for g in groups),
         result['items'][0]['count']==1 and digest(cmake_list)==want,
         any('/CMakeScratch/TryCompile-' in name for name in generated),
         any(name.endswith('/CMakeCCompiler.cmake') for name in generated),
         all(v.get('finalSha256') and sum(v['generatedDigests'].values())==v['events'] for v in generated.values()),
         'deferred fixture' in log.read_text(),
+        any(k.endswith(':EVAL') and v.get('backingSource')=='/source/CMakeLists.txt' and v['sha256']==want
+            for k,v in result['sourceFiles'].items()),
     ]
     if not all(assertions):
         raise RuntimeError(f'Fixture assertions failed: {assertions}; generated: {list(generated)}')
     return {'cmakeVersion':'4.2.3','events':result['events'],'streamSha256':result['rawSha256'],
             'immutableFixtureSha256':want,'syntheticProjectAccounted':True,'deferredCallAccounted':True,
-            'generatedFilesAccounted':len(generated),'webKitConfigure':False}
+            'generatedFilesAccounted':len(generated),'builtInAndProjectValidatorsAccounted':True,'evalBackedByObservedInvocation':True,'webKitConfigure':False}

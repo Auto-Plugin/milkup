@@ -33,13 +33,23 @@ class CMake423TraceContracts(unittest.TestCase):
         return self.trace.finish(exit_code=0,eof=True,process_exited=True)
 
     def test_synthetic_project_and_deferred_event_are_counted(self):
-        self.event(line=0,cmd='project',args=['Project'],line_end=0)
+        self.event(line=0,cmd='project',args=['Project'],line_end=0,frame=1,global_frame=1)
         self.event(defer='valid_fixture')
         result = self.finish()
         require_complete(result)
         self.assertEqual(result['events'],2)
         self.assertEqual(result['unmatchedEvents'],2)
         self.assertEqual(sum(g.get('deferredEvents',0) for g in result['commandGroups']),1)
+
+    def test_zero_line_validator_accounted_but_cannot_be_a_source_obligation(self):
+        self.event(cmd='local_validator',line=0,frame=1,global_frame=2)
+        result = self.finish()
+        require_complete(result)
+        self.assertEqual(result['unmatchedEvents'],1)
+        self.assertEqual(result['commandGroups'][0]['semanticStatus'],'engine-generated-site-accounted')
+        with self.assertRaises(Rejected):
+            Trace({'items':[{'file':'/source/CMakeLists.txt','line':0,'command':'local_validator'}]},
+                  {'/source':self.source})
 
     def test_unexpected_synthetic_and_fields_are_rejected_without_arguments(self):
         with self.assertRaises(Rejected):
@@ -49,6 +59,35 @@ class CMake423TraceContracts(unittest.TestCase):
         self.assertEqual(result['rejectedRecord']['line'],0)
         self.assertEqual(result['rejectedRecord']['argumentCount'],1)
         self.assertNotIn('argument-not-printed',json.dumps(result))
+
+    def test_eval_source_links_to_immutable_observed_parent(self):
+        self.event(cmd='cmake_language',line=8,args=['EVAL','CODE','set(a b)'])
+        self.event(file='/source/CMakeLists.txt:8:EVAL')
+        result=self.finish()
+        require_complete(result)
+        row=result['sourceFiles']['/source/CMakeLists.txt:8:EVAL']
+        self.assertEqual(row['backingSource'],'/source/CMakeLists.txt')
+        self.assertEqual(row['sha256'],result['sourceFiles']['/source/CMakeLists.txt']['sha256'])
+
+    def test_eval_source_without_observed_invocation_fails(self):
+        self.event(cmd='cmake_language',line=8,args=['CALL','message'])
+        with self.assertRaises(Rejected):
+            self.event(file='/source/CMakeLists.txt:8:EVAL')
+
+    def test_pkg_config_site_retains_all_arguments_under_aggregate_budget(self):
+        sdk = self.root/'usr'
+        helper = sdk/'share/cmake-4.2/Modules/FindPkgConfig.cmake'
+        helper.parent.mkdir(parents=True)
+        helper.write_text('pinned fixture')
+        self.trace = Trace({'items':[]},{'/usr':sdk,'/source':self.source})
+        self.trace.feed(b'{"version":{"major":1,"minor":2}}\n')
+        source='/usr/share/cmake-4.2/Modules/FindPkgConfig.cmake'
+        for n in range(150):
+            self.event(file=source,cmd='find_library',args=[str(n)])
+        self.trace.MAX_EVIDENCE=self.trace.evidence
+        with self.assertRaisesRegex(Rejected,'Dependency argument evidence bound'):
+            self.event(file=source,cmd='find_library',args=['new'])
+        self.assertEqual(len(self.finish()['commandGroups'][0]['argumentVariants']),150)
 
     def test_incorrect_defer_type_is_rejected(self):
         with self.assertRaises(Rejected):
@@ -80,6 +119,17 @@ class CMake423TraceContracts(unittest.TestCase):
         self.event(file='/work/'+str(target.relative_to(self.work)))
         target.write_text('changed\n')
         self.assertFalse(self.finish()['complete'])
+
+    def test_ninja_dry_run_rejects_added_regeneration(self):
+        from isolated_configure import verify_ninja_execution
+        from toolgate import Rejected as ResourceRejected
+        expected = ['one','two','three','four']
+        prefix = "ninja: Entering directory `/work/build'\n"
+        actual = prefix+'\n'.join(f'[{i}/4] {cmd}' for i,cmd in enumerate(expected,1))
+        admitted = '\n'.join(expected)
+        verify_ninja_execution(actual,admitted)
+        with self.assertRaises(ResourceRejected):
+            verify_ninja_execution(actual.replace(prefix,prefix+'[0/2] /usr/bin/cmake -P VerifyGlobs.cmake\n'),admitted)
 
     def test_generated_symlink_does_not_enter_accounting(self):
         self.generated_file.unlink()
