@@ -1,0 +1,54 @@
+name: Linux WebKit private runtime link graph (no build or release)
+run-name: Preflight six private-path linker commands in the authenticated SDK
+'on':
+  push:
+    branches: [v2]
+    paths: [.github/workflows/webkit-private-rpath-preflight.yml]
+permissions:
+  contents: read
+concurrency:
+  group: webkit-private-rpath-once
+  cancel-in-progress: false
+jobs:
+  graph:
+    if: >-
+      github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
+      github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
+      !github.event.deleted && !github.event.forced &&
+      github.event.before == '103ba901398f25585df3ea169e5f990097f6414b' &&
+      startsWith(github.event.head_commit.message, '[webkit-private-rpath-preflight-once]')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify one-time scoped diagnostic and no tracked changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = '103ba901398f25585df3ea169e5f990097f6414b'
+          test -z "$(git status --porcelain)"
+          diff -u <(printf '%s\n' \
+            $'A\t.github/workflows/webkit-private-rpath-preflight.yml' \
+            $'M\tscripts/release/webkit-ubuntu-configure/isolated_configure.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/preflight_private_rpath_links.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/run-private-link-preflight.py' \
+            $'M\tscripts/release/webkit-ubuntu-configure/run-rebased-sdk.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/stage_runtime_contract.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/test_preflight_private_rpath_links.py') \
+            <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
+      - name: Verify literal graph routing and exact configuration trace contracts
+        working-directory: scripts/release/webkit-ubuntu-configure
+        run: python3 -B -m unittest -v test_preflight_private_rpath_links test_trace_423
+      - name: Configure and inspect private link commands without running them
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/milk-private-rpath-home"
+          env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+            HOME="$RUNNER_TEMP/milk-private-rpath-home" TMPDIR="$RUNNER_TEMP" \
+            python3 -B scripts/release/webkit-ubuntu-configure/run-private-link-preflight.py \
+            "$RUNNER_TEMP/milk-private-rpath-sdk"

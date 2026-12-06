@@ -159,7 +159,7 @@ def webkit_input():
     return DEBIAN+selected[0]['Directory']+'/'+name, entry
 
 
-def run(work, after_resource=None, *, qa_plan=None, qa_plan_sha=None):
+def run(work, after_resource=None, *, qa_plan=None, qa_plan_sha=None, private_runtime_rpath=False):
     assert os.geteuid() != 0 and os.uname().machine == 'x86_64'
     osr = dict(s.split('=', 1) for s in Path('/etc/os-release').read_text().splitlines() if '=' in s)
     assert osr['ID'].strip('"') == 'ubuntu' and osr['VERSION_ID'].strip('"') == '26.04'
@@ -224,7 +224,8 @@ def run(work, after_resource=None, *, qa_plan=None, qa_plan_sha=None):
     assert (sdk/'usr/include').is_dir() and not (sdk/'include').exists()
     (sdk/'include').symlink_to('usr/include')
     m.PHASE = 'sdk-isolated-entry'
-    run_pipeline(m, sdk, source, after_resource=after_resource)
+    run_pipeline(m, sdk, source, after_resource=after_resource,
+                 private_runtime_rpath=private_runtime_rpath)
 
 
 if __name__ == '__main__':

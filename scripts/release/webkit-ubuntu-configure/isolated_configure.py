@@ -89,7 +89,8 @@ def map_receipt(receipt,sdk,inventory):
  exe=Gate(sdk,inventory).target(receipt['executable']);require(digest(exe) in receipt['maps'].values(),'Executable not in actual mappings')
  return len(paths)
 
-def run_pipeline(m,sdk,source,after_resource=None):
+def run_pipeline(m,sdk,source,after_resource=None, *, private_runtime_rpath=False):
+ require(type(private_runtime_rpath) is bool,'Explicit boolean private test RPATH mode required')
  execution=m.WORK/'execution';execution.mkdir();(execution/'home').mkdir();(execution/'tmp').mkdir()
  # Mountpoints must exist before the SDK root is read-only. These are owned
  # empty directories, not package scripts or host filesystem modifications.
@@ -122,6 +123,8 @@ def run_pipeline(m,sdk,source,after_resource=None):
  m.PHASE='actual-isolated-webkit-configure'
  common='--gcc-toolchain=/usr -g1 -O2 -ffile-prefix-map=/workspace=. -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection -Wdate-time -D_FORTIFY_SOURCE=2'
  cmd=['/usr/bin/cmake','-G','Ninja','-S','/source','-B','/work/build','--debug-trycompile','--trace-expand','--trace-format=json-v1','--trace-redirect=/work/cmake-trace.fifo','-DPORT=GTK','-DCMAKE_BUILD_TYPE=Release','-DDEVELOPER_MODE:BOOL=OFF','-DENABLE_BUBBLEWRAP_SANDBOX=ON','-DUSE_GTK4=OFF','-DENABLE_MINIBROWSER=OFF','-DCMAKE_INSTALL_PREFIX='+PREFIX,'-DLIB_INSTALL_DIR='+PREFIX+'/lib/x86_64-linux-gnu','-DLIBEXEC_INSTALL_DIR='+PREFIX+'/lib/x86_64-linux-gnu/webkit2gtk-4.1','-DCMAKE_INSTALL_RPATH='+PREFIX+'/lib/x86_64-linux-gnu','-DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF','-DCMAKE_SKIP_INSTALL_RPATH=OFF','-DCMAKE_EXPORT_COMPILE_COMMANDS=ON','-DCMAKE_SUPPRESS_REGENERATION:BOOL=ON','-DCMAKE_C_COMPILER=/usr/bin/clang-19','-DCMAKE_CXX_COMPILER=/usr/bin/clang++-19','-DCMAKE_FIND_ROOT_PATH=/','-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=ONLY','-DCMAKE_PREFIX_PATH=/usr','-DCMAKE_SYSROOT=/','-DCMAKE_C_FLAGS_RELEASE=','-DCMAKE_CXX_FLAGS_RELEASE=','-DCMAKE_C_FLAGS='+common+' -Werror=implicit-function-declaration','-DCMAKE_CXX_FLAGS='+common,'-DCMAKE_EXE_LINKER_FLAGS=-Wl,-z,relro -Wl,-z,now','-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,relro -Wl,-z,now']
+ if private_runtime_rpath:
+  cmd.append('-DCMAKE_BUILD_WITH_INSTALL_RPATH:BOOL=ON')
  from stream_trace import run_traced,require_complete
  from trace_fixture import exercise
  m.PHASE='exact-sdk-cmake-trace-regression'
