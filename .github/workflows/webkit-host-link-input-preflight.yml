@@ -1,5 +1,5 @@
 name: Linux WebKit GTK3 host dependency parity (no release)
-run-name: Compare authenticated expanded SDK link operands with ordinary Ubuntu host
+run-name: Compare authenticated generated linker bindings with ordinary Ubuntu host
 'on':
   push:
     branches: [v2]
@@ -15,8 +15,8 @@ jobs:
       github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
       github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
       !github.event.deleted && !github.event.forced &&
-      github.event.before == 'f0483f98234678ce71149649e567858d27788850' &&
-      startsWith(github.event.head_commit.message, '[webkit-host-link-operands-once]')
+      github.event.before == '9ed3b6dc03b7c5282373b4c116821a1ce5d82767' &&
+      startsWith(github.event.head_commit.message, '[webkit-host-link-bindings-once]')
     runs-on: ubuntu-26.04
     timeout-minutes: 35
     steps:
@@ -29,7 +29,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P HEAD)" = 'f0483f98234678ce71149649e567858d27788850'
+          test "$(git show -s --format=%P HEAD)" = '9ed3b6dc03b7c5282373b4c116821a1ce5d82767'
           test -z "$(git status --porcelain)"
           diff -u <(printf '%s\n' \
             $'M\t.github/workflows/webkit-host-link-input-preflight.yml' \

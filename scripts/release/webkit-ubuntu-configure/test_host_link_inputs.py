@@ -1,6 +1,8 @@
 import json
 import unittest
-from host_link_inputs import TARGETS, graph_inputs, link_inputs, parse_cache, read_soname
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from host_link_inputs import TARGETS, graph_inputs, link_inputs, parse_cache, read_soname, shadow_files, SHADOW_MANIFEST, SHADOW_RULES, MARKS
 
 N=TARGETS[0]
 RULE='CXX_SHARED_LIBRARY_LINKER__WebKit_Release'
@@ -38,6 +40,37 @@ class Links(unittest.TestCase):
                        compdb(output='phony'),compdb(directory='/tmp'),compdb(extra='; echo bad')):
             with self.subTest(source=source),self.assertRaises(ValueError):
                 link_inputs(N,source,{})
+    def test_failed_ninja_rsp_does_not_hide_verified_cmake_bindings(self):
+        _,rows=graph_inputs(N,QUERY)
+        marker=' '.join([MARKS[0],'-Wl,--as-needed',MARKS[1],'-L/usr/lib',MARKS[2],
+                         LIB,'-lbound',MARKS[3],'CMakeFiles/WebKit.rsp',MARKS[4]])
+        shadow=compdb().replace(json.dumps(json.loads(compdb())[0]['command']),json.dumps(marker))
+        for response,wanted in [('@CMakeFiles/WebKit.rsp',[]),
+                                ('-Wl,@CMakeFiles/foreign.rsp',
+                                 [{'kind':'linker','pathOrHash':'CMakeFiles/foreign.rsp'}])]:
+            paths,result=link_inputs(N,compdb(command_lib=response),rows,bindings=shadow,has_rsp=True)
+            self.assertEqual(paths,{LIB})
+            self.assertEqual(result['unmeasuredResponses'],wanted)
+            self.assertEqual(result['unresolvedSearchFlags'],['-lbound','-lthreads'])
+    def test_shadow_writes_only_new_graph_files_and_rejects_unknown_rsp_shape(self):
+        with TemporaryDirectory() as d:
+            root=Path(d); (root/'CMakeFiles').mkdir()
+            manifest=root/'build.ninja'; rules=root/'CMakeFiles/rules.ninja'
+            original='include CMakeFiles/rules.ninja\n'
+            original_rule=(f'rule {RULE}\n  command = /usr/bin/clang++-19 -shared @$RSP_FILE\n'
+                           '  rspfile = $RSP_FILE\n'
+                           '  rspfile_content = $in_newline $LINK_PATH $LINK_LIBRARIES\n')
+            manifest.write_text(original); rules.write_text(original_rule)
+            self.assertTrue(shadow_files(root,RULE))
+            self.assertEqual(manifest.read_text(),original)
+            self.assertEqual(rules.read_text(),original_rule)
+            self.assertIn(MARKS[2],(root/SHADOW_RULES).read_text())
+            self.assertEqual((root/SHADOW_MANIFEST).read_text(),f'include {SHADOW_RULES}\n')
+            with self.assertRaisesRegex(ValueError,'already exists'):
+                shadow_files(root,RULE)
+            rules.write_text(original_rule.replace('$in_newline','$unexpected'))
+            with self.assertRaisesRegex(ValueError,'Unexpected CMake response'):
+                shadow_files(root,RULE)
     def test_soname_and_amd64_host_cache(self):
         self.assertEqual(read_soname('00 (SONAME) Library soname: [libx.so.0]'),'libx.so.0')
         for raw in ('00 (SONAME) [bad/path.so.0]','no dynamic section'):
