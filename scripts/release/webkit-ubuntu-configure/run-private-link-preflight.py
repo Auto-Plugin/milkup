@@ -18,7 +18,7 @@ def witness(m, namespace, build, source, certificate):
             file_digest(build/"build.ninja")==certificate["ninjaGraphSha256"],
             "Generated graph is no longer bound to the actual SDK configure")
     m.PHASE="amd64-authoritative-private-runtime-link-commands"
-    proof=check_graph(namespace)
+    proof=check_graph(namespace, build)
     for item in proof["runtimeTargets"].values():
         artifact=build/item["output"]
         require(not artifact.exists() and not artifact.is_symlink(),
