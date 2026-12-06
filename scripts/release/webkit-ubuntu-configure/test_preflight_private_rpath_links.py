@@ -28,7 +28,12 @@ class Graph(unittest.TestCase):
             graph={response:{"implicit"}, obj.removeprefix(outer):{"explicit"}}
             actual=one_link(cmd,target,build=build,graph=lambda:graph)
             self.assertEqual(actual["verifiedObjectResponses"]["JavaScriptCoreJIT"]["objectCount"],1)
-            for bad in (obj+"\n"+obj+"\n", "@nested.rsp\n", obj.replace("Foo.cpp.o","foo.a"), obj.replace("jit/Foo","jit/../Foo")):
+            dotted=obj.replace("/jit/","/./jit/").removeprefix(outer)
+            rsp.write_text(dotted+"\n")
+            actual=one_link(cmd,target,build=build,graph=lambda:graph)
+            self.assertEqual(actual["verifiedObjectResponses"]["JavaScriptCoreJIT"]["pathShapes"],
+                             dict(absolute=0,relative=1,dotSegment=1))
+            for bad in (obj+"\n"+dotted+"\n", "@nested.rsp\n", obj.replace("Foo.cpp.o","foo.a"), obj.replace("jit/Foo","jit/../Foo")):
                 rsp.write_text(bad)
                 with self.assertRaises(ValueError):
                     one_link(cmd,target,build=build,graph=lambda:graph)

@@ -3,13 +3,32 @@ from pathlib import Path, PurePosixPath
 import hashlib
 import re
 
-from host_link_inputs import WEBKIT_OBJECT_RSP, graph_inputs, safe_path, tokens
+from host_link_inputs import WEBKIT_OBJECT_RSP, graph_inputs, tokens
 from stage_runtime_contract import LIBDIR, PREFIX, parse_targets, require
 
 NINJA = ("/usr/bin/ninja", "-C", "/work/build")
 INSTALL = f"{PREFIX}/{LIBDIR}"
 COMPILERS = {"/usr/bin/clang-19", "/usr/bin/clang++-19"}
 BUILD="/work/build/"
+
+def canonical_build_file(raw):
+    # CMake/Ninja may spell one generated member relative to the build or
+    # retain a literal "./" in a TARGET_OBJECTS path. Never resolve "..".
+    if not re.fullmatch(r"[A-Za-z0-9_./+@=-]{1,1024}",raw) or "//" in raw:
+        return None
+    if ".." in raw.split("/"):
+        return None
+    path=PurePosixPath(raw)
+    if path.is_absolute():
+        if not path.is_relative_to(PurePosixPath(BUILD)):
+            return None
+        return str(path.relative_to(PurePosixPath(BUILD)))
+    return str(path)
+
+def bounded_response_label(raw, family):
+    if raw.startswith((BUILD+"Source/"+family+"/", "Source/"+family+"/", "./Source/"+family+"/")) and re.fullmatch(r"[A-Za-z0-9_./+@=-]{1,250}",raw):
+        return raw
+    return "sha256:"+hashlib.sha256(raw.encode("ascii")).hexdigest()
 
 
 def object_responses(rel, args, build, graph):
@@ -24,10 +43,13 @@ def object_responses(rel, args, build, graph):
             f"{rel}: unexpected response operand category or path")
     require(isinstance(build, Path) and build.resolve()==build and graph is not None,
             f"{rel}: generated build root and dependency report required")
-    rows=graph()
+    rows={}
+    for raw,kinds in graph().items():
+        key=canonical_build_file(raw)
+        if key:
+            rows.setdefault(key,set()).update(kinds)
     def in_edge(name):
-        return bool((rows.get(name, set()) | rows.get(name.removeprefix(BUILD), set()))
-                    & {"implicit","explicit"})
+        return bool(rows.get(canonical_build_file(name),set()) & {"implicit","explicit"})
     reports={}
     for arg in args:
         name=arg[1:]
@@ -41,14 +63,25 @@ def object_responses(rel, args, build, graph):
         require(b"\r" not in raw and b"\x00" not in raw,
                 f"{rel}/{group}: invalid response encoding")
         objects=raw.decode("ascii").splitlines()
-        root=f"{BUILD}Source/{family}/CMakeFiles/{group}.dir/"
-        require(1<=len(objects)<=10000 and len(objects)==len(set(objects)),
-                f"{rel}/{group}: invalid response object count")
-        require(all(safe_path(obj) and obj.startswith(root)
-                    and re.fullmatch(r"/[A-Za-z0-9_.+/-]+[.]o",obj) for obj in objects),
-                f"{rel}/{group}: contains a non-object or wrong-family operand")
-        require(all(in_edge(obj) for obj in objects), f"{rel}/{group}: object not declared on link edge")
-        reports[group]={"objectCount":len(objects),"sha256":hashlib.sha256(raw).hexdigest()}
+        root=f"Source/{family}/CMakeFiles/{group}.dir/"
+        require(1<=len(objects)<=10000, f"{rel}/{group}: invalid response object count")
+        admitted=set()
+        shapes={"absolute":0,"relative":0,"dotSegment":0}
+        for obj in objects:
+            canonical=canonical_build_file(obj)
+            label=lambda: bounded_response_label(obj,family)
+            if canonical is None:
+                raise ValueError(f"{rel}/{group}: invalid generated path {label()}")
+            if not canonical.startswith(root) or not canonical.endswith(".o"):
+                raise ValueError(f"{rel}/{group}: non-object or wrong-family generated path {label()}")
+            require(canonical not in admitted, f"{rel}/{group}: duplicated physical object path")
+            if not in_edge(obj):
+                raise ValueError(f"{rel}/{group}: object not declared on link edge {label()}")
+            shapes["absolute" if obj.startswith("/") else "relative"]+=1
+            shapes["dotSegment"]+=int("." in obj.split("/"))
+            admitted.add(canonical)
+        reports[group]={"objectCount":len(admitted),"pathShapes":shapes,
+                        "sha256":hashlib.sha256(raw).hexdigest()}
     return reports
 
 

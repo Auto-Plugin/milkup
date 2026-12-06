@@ -15,8 +15,8 @@ jobs:
       github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
       github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
       !github.event.deleted && !github.event.forced &&
-      github.event.before == '2bfb3f08b6c53378b503932e2996b028efd82e28' &&
-      startsWith(github.event.head_commit.message, '[webkit-private-rpath-objects-once]')
+      github.event.before == '01b118ed980187928ba60438f6967f9fd4933dce' &&
+      startsWith(github.event.head_commit.message, '[webkit-private-rpath-object-paths-once]')
     runs-on: ubuntu-26.04
     timeout-minutes: 35
     steps:
@@ -29,12 +29,11 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P HEAD)" = '2bfb3f08b6c53378b503932e2996b028efd82e28'
+          test "$(git show -s --format=%P HEAD)" = '01b118ed980187928ba60438f6967f9fd4933dce'
           test -z "$(git status --porcelain)"
           diff -u <(printf '%s\n' \
             $'M\t.github/workflows/webkit-private-rpath-preflight.yml' \
             $'M\tscripts/release/webkit-ubuntu-configure/preflight_private_rpath_links.py' \
-            $'M\tscripts/release/webkit-ubuntu-configure/run-private-link-preflight.py' \
             $'M\tscripts/release/webkit-ubuntu-configure/test_preflight_private_rpath_links.py') \
             <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
       - name: Verify literal graph routing and exact configuration trace contracts
