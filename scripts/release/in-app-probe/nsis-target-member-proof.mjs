@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { createReadStream } from 'node:fs'
 import { lstat, readFile, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -50,6 +51,62 @@ export function nsisMainPlainMember(listing) {
   }
   assert(selected !== null, 'Expected root executable member')
   return selected
+}
+
+const runtimeName = 'MicrosoftEdgeWebView2RuntimeInstaller.exe'
+export function proveBaseRuntimeLayout(listing, variant) {
+  const mainBytes = nsisMainPlainMember(listing)
+  assert(['windows-standard','windows-offline'].includes(variant))
+  const entries = listing.replace(/\r\n/g,'\n').split('\n----------\n')[1].trim().split(/\n{2,}/)
+  const runtime = entries.filter(row => {
+    const member = row.split('\n').find(line=>line.startsWith('Path = ')).slice(7)
+    return member.split(/[\\/]/).at(-1).toLowerCase() === runtimeName.toLowerCase()
+  })
+  if (variant==='windows-standard') {
+    assert.equal(runtime.length,0,'Standard base must not carry offline Runtime')
+    return {mainBytes, embeddedRuntimeBytes:null}
+  }
+  assert.equal(runtime.length,1,'Offline base needs one embedded Runtime installer')
+  const row=runtime[0].split('\n')
+  const name=row.find(line=>line.startsWith('Path = ')).slice(7)
+  assert(name===runtimeName || name==='$TEMP\\'+runtimeName,'Unexpected path to embedded Runtime')
+  const sizes=row.filter(l=>l.startsWith('Size = '))
+  assert.equal(sizes.length,1)
+  assert.match(sizes[0],/^Size = [1-9][0-9]{0,8}$/)
+  const embeddedRuntimeBytes=Number(sizes[0].slice(7))
+  assert(embeddedRuntimeBytes>=128*1024*1024 && embeddedRuntimeBytes<=512*1024*1024,
+    'Unexpected embedded Runtime size')
+  return {mainBytes, embeddedRuntimeBytes}
+}
+
+async function hashPlainArchive(file,maxBytes) {
+  assert(path.isAbsolute(file) && path.normalize(file)===file,'Expected absolute normalized archive')
+  const info=await lstat(file)
+  assert(info.isFile() && !info.isSymbolicLink() && info.size>0 && info.size<=maxBytes &&
+    key(await realpath(file))===key(file),'Expected bounded plain archive')
+  const hash=createHash('sha256')
+  let bytes=0
+  for await (const chunk of createReadStream(file)) {
+    bytes+=chunk.length
+    assert(bytes<=info.size,'Archive grew during read')
+    hash.update(chunk)
+  }
+  assert.equal(bytes,info.size)
+  return {bytes,sha256:hash.digest('hex')}
+}
+
+export async function proveBaseNsisLayout({archive, extractor, outerSha256, variant}) {
+  assert.match(outerSha256,/^[a-f0-9]{64}$/)
+  assert(['windows-standard','windows-offline'].includes(variant))
+  const extractorIdentity=await verifyPinnedExtractor(extractor)
+  const max=variant==='windows-offline'?512*1024*1024:32*1024*1024
+  const snapshot=await hashPlainArchive(archive,max)
+  assert(snapshot.sha256===outerSha256,'Base archive differs from exact receipt')
+  const list=callArchiveTool(extractor,['l','-slt','-sccUTF-8','-bd','--',archive],128*1024)
+  const layout=proveBaseRuntimeLayout(new TextDecoder('utf-8',{fatal:true}).decode(list),variant)
+  assert.deepEqual(await hashPlainArchive(archive,max),snapshot,'Base archive changed during inspection')
+  // A member list proves packaging only, not provisioning or signature validity.
+  return {schema:1,variant,outerSha256,archiveBytes:snapshot.bytes,...layout,...extractorIdentity}
 }
 
 function assertAmd64PE(bytes) {
@@ -132,6 +189,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     if (args.length === 1 && args[0] === '--verify-extractor') {
       await verifyPinnedExtractor(extractor)
       console.log('Exact official 7-Zip 26.06 extractor verified without installation')
+    } else if (args[0]==='--base-layout') {
+      const [,,outerSha256,variant]=args
+      assert.equal(args.length,4)
+      console.log(JSON.stringify(await proveBaseNsisLayout({archive:args[1], extractor, outerSha256, variant})))
     } else {
       const [archive,raw,outerSha256,...rest] = args
       assert.deepEqual(rest,[])

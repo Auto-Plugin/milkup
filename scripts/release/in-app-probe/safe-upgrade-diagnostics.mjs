@@ -108,7 +108,7 @@ function attemptedRoute(value) {
   return { actions:'actions', 'execute/sync':'dom-observation', timeouts:'session-timeouts' }[match[2]]
 }
 const phaseLabels = [
-  'verified-installer','maintenance-start','maintenance-exit','in-app-certificate-tool','application-start',
+  'pre-existing-evergreen-before-base-install','verified-installer','maintenance-start','maintenance-exit','in-app-certificate-tool','application-start',
   'native-window-observed','health-node-exit','real-document-plugin-health','close-exit-observation','normal-close',
   'in-app-old-process','in-app-ui-exit','in-app-old-normal-exit','in-app-old-detach','in-app-automatic-restart',
   'in-app-restart-detach-start',
@@ -121,6 +121,12 @@ const phaseLabels = [
   'in-app-restart-native-health-start',
   'in-app-restarted-native-window-observed','in-app-restarted-close-exit-observation','in-app-restarted-normal-close',
 ]
+function preExistingRuntime(phases) {
+  const matches=phases?.map((p,i)=>[p,i]).filter(([p])=>p?.name==='pre-existing-evergreen-before-base-install')
+  if (matches?.length!==1 || matches[0][0]?.detail?.scope!=='present-not-provisioned') return null
+  const install=phases.findIndex(p=>p?.name==='verified-installer')
+  return install===-1 || matches[0][1]<install ? true : null
+}
 const lastPhase = phases => phases?.length ? allowed(phases.at(-1)?.name, phaseLabels) : 'not-reported'
 const restartProgress = new Map([
   ['in-app-old-normal-exit','old-normal-exit-recorded'],
@@ -224,6 +230,10 @@ export function projectEvidence(records) {
     native:{
       status:allowed(i?.status,['running','failed','passed']),
       sourceMatchesExpected:hasTrueString(i?.sourceSha) ? i.sourceSha === source : null,
+      baseVariant:allowed(i?.variant,['windows-standard','windows-offline']),
+      evergreenPresentBeforeBaseInstall:preExistingRuntime(phases),
+      missingRuntimeProvisioning:'not-run',
+      externalNetworkIsolation:'not-tested',
       lastPhase:lastPhase(phases),
       restart:restartDiagnostic(phases),
       forcedProductCleanup:bool(i?.forcedCleanup),
@@ -275,7 +285,8 @@ export async function summarizeDirectory(directory) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const env=process.env
-  if (process.platform !== 'win32' || process.argv.length !== 2 || env.GITHUB_ACTIONS !== 'true' ||
+  const baseVariant=process.argv[2]
+  if (process.platform !== 'win32' || process.argv.length !== 3 || !['windows-standard','windows-offline'].includes(baseVariant) || env.GITHUB_ACTIONS !== 'true' ||
       env.RUNNER_ENVIRONMENT !== 'github-hosted' || env.RUNNER_OS !== 'Windows' ||
       env.GITHUB_REPOSITORY !== 'Auto-Plugin/milkup' || env.GITHUB_REF !== 'refs/heads/v2' ||
       env.GITHUB_EVENT_NAME !== 'push' || env.GITHUB_RUN_ATTEMPT !== '1' || env.GITHUB_WORKFLOW_REF !== workflow ||
@@ -283,7 +294,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     console.log(JSON.stringify({schema:1,scope:'diagnostic-only-not-an-acceptance-result',state:'not-admitted'}))
     process.exitCode=1
   } else {
-    const report = JSON.stringify(await summarizeDirectory(path.join(env.RUNNER_TEMP,'up-native-evidence')))
+    const report = JSON.stringify({ requestedBaseVariant:baseVariant,
+      ...await summarizeDirectory(path.join(env.RUNNER_TEMP,'up-native-evidence-'+baseVariant)) })
     console.log(Buffer.byteLength(report) < 4096 ? report : '{"schema":1,"scope":"diagnostic-only-not-an-acceptance-result","state":"size-rejected"}')
   }
 }

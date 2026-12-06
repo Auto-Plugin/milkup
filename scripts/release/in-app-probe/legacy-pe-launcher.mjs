@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { createReadStream, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -43,6 +43,34 @@ export function legacyInvocation({ image, args, options={}, cwd, script, sample,
   return [executable, args, { ...options, cwd, env: legacyEnvironment(options.env ?? inherited, modulePath) }]
 }
 
+const phasePlan = Object.freeze({
+  stock:Object.freeze({ checkout:'stock', variant:'windows-standard', version:'2.0.0-beta.10', limit:32*1024*1024 }),
+  'stock-offline':Object.freeze({ checkout:'stock', variant:'windows-offline', version:'2.0.0-beta.10', limit:512*1024*1024 }),
+  target:Object.freeze({ checkout:'target', variant:'windows-standard', version:'2.0.0-beta.11', limit:32*1024*1024 }),
+})
+export function packagingPhase(phase, sha) {
+  assert.ok(Object.hasOwn(phasePlan, phase), 'Unexpected packaging lane')
+  assert.match(sha, /^[0-9a-f]{40}$/)
+  const plan=phasePlan[phase]
+  assert.equal(sha===base, plan.checkout==='stock', 'Incorrect product SHA for packaging phase')
+  return plan
+}
+
+export async function digestBoundedInstaller(file, max) {
+  const info=lstatSync(file)
+  assert.ok(info.isFile() && !info.isSymbolicLink() && equalPath(realpathSync(file),file) && info.size>0 && info.size<=max,
+    'Expected bounded plain candidate receipt bytes')
+  let bytes=0
+  const hash=createHash('sha256')
+  for await (const chunk of createReadStream(file)) {
+    bytes+=chunk.length
+    assert.ok(bytes<=info.size, 'Candidate grew during read')
+    hash.update(chunk)
+  }
+  assert.equal(bytes,info.size)
+  return {bytes,sha256:hash.digest('hex')}
+}
+
 export function requireHostedBuild(env, platform, phase, sha) {
   assert.equal(platform, 'win32')
   assert.equal(env.GITHUB_ACTIONS, 'true')
@@ -57,9 +85,7 @@ export function requireHostedBuild(env, platform, phase, sha) {
   assert.ok(env.GITHUB_RUN_ID && /^[1-9][0-9]{0,19}$/.test(env.GITHUB_RUN_ID))
   assert.ok(!Object.keys(env).some(key => signingNames.has(key.toLowerCase()) && env[key]), 'No signing or configuration override allowed')
   assert.ok(windows.isAbsolute(env.GITHUB_WORKSPACE ?? '') && windows.isAbsolute(env.RUNNER_TEMP ?? ''))
-  assert.ok(['stock','target'].includes(phase))
-  assert.match(sha, /^[0-9a-f]{40}$/)
-  assert.equal(sha === base, phase === 'stock', 'Incorrect product SHA for packaging phase')
+  return packagingPhase(phase,sha)
 }
 
 function boundedRegular(file, max) {
@@ -89,18 +115,17 @@ async function main() {
   const executable = path.join(tools, 'powershell.exe')
   const modulePath = path.join(tools,'Modules')
   assert.ok(lstatSync(executable).isFile() && lstatSync(path.join(modulePath,'Microsoft.PowerShell.Utility','Microsoft.PowerShell.Utility.psd1')).isFile(), 'Legacy signing/hash utility module missing')
-  let installer = null, output = null
+  let installer = null, output = null, plan = null
   if (mode === 'build') {
-    requireHostedBuild(process.env, process.platform, phase, sha)
-    assert.ok(equalPath(cwd, realpathSync(path.join(process.env.GITHUB_WORKSPACE, phase))), 'Expected exact hosted phase checkout CWD')
+    plan=requireHostedBuild(process.env, process.platform, phase, sha)
+    assert.ok(equalPath(cwd, realpathSync(path.join(process.env.GITHUB_WORKSPACE, plan.checkout))), 'Expected exact hosted phase checkout CWD')
     const git = (...gitArgs) => childProcess.execFileSync('git', gitArgs, {encoding:'utf8', cwd}).trim()
     assert.equal(git('rev-parse','HEAD'), sha)
     if (phase === 'target') assert.equal(git('show','-s','--format=%P','HEAD'), base)
     assert.equal(git('status','--porcelain'), '')
     output = path.join(realpathSync(process.env.RUNNER_TEMP), 'up-'+phase+'-build')
-    const version = phase === 'stock' ? '2.0.0-beta.10' : '2.0.0-beta.11'
-    assert.equal(JSON.parse(boundedRegular(path.join(cwd,'package.json'),65536)).version, version)
-    installer = path.join(output,'deliverable','milkup-'+version+'-windows-standard-'+sha.slice(0,12)+'.exe')
+    assert.equal(JSON.parse(boundedRegular(path.join(cwd,'package.json'),65536)).version, plan.version)
+    installer = path.join(output,'deliverable','milkup-'+plan.version+'-'+plan.variant+'-'+sha.slice(0,12)+'.exe')
   } else {
     assert.equal(phase, undefined)
     assert.equal(sha, undefined)
@@ -131,9 +156,12 @@ async function main() {
     console.log(JSON.stringify({ status:'legacy-preflight-passed-through-exact-node-spawn', productVersion:actual.productVersion, sha256:actual.sha256, phase:phase ?? 'preflight-only'}))
     if (mode === 'build') {
       const { buildCandidate } = await import(pathToFileURL(path.join(releaseDir,'build-candidate.mjs')).href)
-      const receipt = await buildCandidate('windows-standard',output,sha)
+      const receipt = await buildCandidate(plan.variant,output,sha)
       assert.deepEqual(calls, ['preflight','installer'], 'Actual post-build legacy spawn was not observed')
-      assert.equal(receipt.installer.sha256,digest(boundedRegular(installer,32*1024*1024)))
+      const witness=await digestBoundedInstaller(installer,plan.limit)
+      assert.equal(receipt.installer.sha256,witness.sha256)
+      assert.equal(receipt.installer.bytes,witness.bytes)
+      assert.equal(receipt.variant,plan.variant)
     }
   } finally {
     childProcess.execFileSync = original

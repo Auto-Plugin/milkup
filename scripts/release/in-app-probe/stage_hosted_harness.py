@@ -225,6 +225,109 @@ alter('in-app-update-contract.test.mjs',[
   'wrong target package':"""),
 ])
 
+# Matrix widening is of base NSIS layout only. Target, exact-sequence health,
+# same-install update, native process ownership and clean uninstall all stay required.
+alter('run-repair-health-standard.ps1',[
+("$spec.variant -cne 'windows-standard' -or $spec.sourceSha","$spec.variant -cnotin @('windows-standard','windows-offline') -or $spec.sourceSha"),
+(f"$Variant -cne 'windows-standard' -or $SourceSha -cne '{BASE}') {{throw 'Only exact-base standard in-app upgrade admitted'}}",
+ f"$Variant -cnotin @('windows-standard','windows-offline') -or $SourceSha -cne '{BASE}') {{throw 'Only exact-base standard/offline in-app upgrade admitted'}}"),
+("$receipt.installer.sha256 -cne $binding.baseInstallerSha256) {throw 'Old stock installer does not match same-run binding'}",
+ "$receipt.installer.sha256 -cne $binding.baseInstallerSha256 -or $receipt.variant -cne $binding.baseVariant -or $Variant -cne $binding.baseVariant) {throw 'Old stock installer does not match same-run base binding'}"),
+("$InAppUpdateDirectory $binding.targetSha $Variant","$InAppUpdateDirectory $binding.targetSha $binding.targetVariant"),
+])
+alter('install-candidate.ps1',[
+(f"$Variant -cne 'windows-standard' -or $SourceSha -cne '{BASE}' -or $RepairSameVersion",
+ f"$Variant -cnotin @('windows-standard','windows-offline') -or $SourceSha -cne '{BASE}' -or $RepairSameVersion"),
+("$receipt.installer.sha256 -cne $binding.baseInstallerSha256) {throw 'Exact original installer identity required'}",
+ "$receipt.installer.sha256 -cne $binding.baseInstallerSha256 -or $receipt.variant -cne $binding.baseVariant -or $Variant -cne $binding.baseVariant) {throw 'Exact original installer identity and base variant required'}"),
+("""    $runtime=@($runtimes | Sort-Object { [version]$_.Name })[-1]""",
+ """    $runtime=@($runtimes | Sort-Object { [version]$_.Name })[-1]
+    Phase 'pre-existing-evergreen-before-base-install' @{scope='present-not-provisioned';existingVersion=$runtime.Name;externalNetworkIsolation='not-tested'}"""),
+])
+alter('in-app-update-native.ps1',[
+("$InAppUpdateDirectory,$binding.targetSha,$Variant","$InAppUpdateDirectory,$binding.targetSha,$binding.targetVariant"),
+])
+alter('in-app-update-contract.mjs',[
+("  assert.equal(b.schema, 2)", """  assert.equal(b.schema, 3)
+  assert(['windows-standard','windows-offline'].includes(b.baseVariant))
+  assert.equal(b.targetVariant,'windows-standard')"""),
+("  assert.equal(i.inAppTarget.sourceSha, binding.targetSha)", """  assert.equal(i.inAppTarget.sourceSha, binding.targetSha)
+  assert.equal(i.variant,binding.baseVariant)
+  assert.equal(i.receipt.variant,binding.baseVariant)
+  assert.equal(i.receipt.runtime,binding.baseVariant==='windows-offline'?'offlineInstaller':'downloadBootstrapper')
+  assert.equal(i.inAppTarget.variant,binding.targetVariant)
+  assert.equal(i.inAppTarget.runtime,'downloadBootstrapper')
+  assert.equal(i.missingRuntime,'not-run')
+  assert.equal(i.offlineRuntimeProvisioning,'not-run')"""),
+("  const old = phase('in-app-old-process'),", r"""  const runtime = phase('pre-existing-evergreen-before-base-install')
+  phase('verified-installer')
+  assert.equal(runtime.scope,'present-not-provisioned')
+  assert.match(runtime.existingVersion,/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)
+  assert.equal(runtime.externalNetworkIsolation,'not-tested')
+  assert(i.phases.findIndex(p=>p.name==='pre-existing-evergreen-before-base-install')<
+    i.phases.findIndex(p=>p.name==='verified-installer'))
+  const old = phase('in-app-old-process'),"""),
+("""    status: 'passed',
+    scope:""",
+ """    status: 'passed',
+    baseVariant:binding.baseVariant,
+    targetVariant:binding.targetVariant,
+    targetInstallerSha256:binding.targetInstallerSha256,
+    evergreenPresentBeforeBaseInstall:true,
+    missingRuntimeProvisioning:'not-run',
+    externalNetworkIsolation:'not-tested',
+    scope:"""),
+])
+alter('in-app-update-contract.test.mjs',[
+("schema:2,scope:'isolated-v2-loopback-win-upgrade'",
+ "schema:3,baseVariant:'windows-standard',targetVariant:'windows-standard',scope:'isolated-v2-loopback-win-upgrade'"),
+("      sourceSha: binding.baseSha,", """      sourceSha: binding.baseSha,
+      variant:binding.baseVariant,
+      missingRuntime:'not-run',
+      offlineRuntimeProvisioning:'not-run',"""),
+("inAppTarget: { sourceSha: binding.targetSha, installer:",
+ "inAppTarget: { sourceSha: binding.targetSha, variant:'windows-standard', runtime:'downloadBootstrapper', installer:"),
+("      receipt: {", """      receipt: {
+        variant:binding.baseVariant,
+        runtime:'downloadBootstrapper',"""),
+("      phases: [", """      phases: [
+        {name:'pre-existing-evergreen-before-base-install',detail:{scope:'present-not-provisioned',existingVersion:'151.0.1.2',externalNetworkIsolation:'not-tested'}},
+        {name:'verified-installer',detail:{}},"""),
+("  'wrong target package':", """  'wrong installed starting variant': (e) => (e.installation.receipt.variant = 'windows-offline'),
+  'offline package as updater': (e) => (e.binding.targetVariant = 'windows-offline'),
+  'missing Evergreen before base': (e) => (e.installation.phases.shift()),
+  'Evergreen observed too late': (e) => e.installation.phases.push(e.installation.phases.shift()),
+  'unearned no-Runtime provisioning claim': (e) => (e.installation.offlineRuntimeProvisioning = 'passed'),
+  'wrong target package':"""),
+])
+# Existing negative cases must still corrupt their original process/wait phases
+# after prepending the two real pre-install observations to the fixture.
+tests_key=root+'in-app-update-contract.test.mjs'
+for index,label in ((2,'in-app-automatic-restart'),(4,'in-app-restarted-close-exit-observation')):
+    needle=f'e.installation.phases[{index}]'.encode('utf-8')
+    if not files[tests_key].count(needle):
+        raise ValueError('Historical phase-index regression row is missing')
+    named=f"e.installation.phases.find(p=>p.name==='{label}')".encode('utf-8')
+    files[tests_key]=files[tests_key].replace(needle,named)
+files[tests_key]+=b"""
+test('same standard update byte identity across both installed entry routes', () => {
+  const a=complete(), b=complete()
+  b.binding.baseVariant='windows-offline'
+  b.binding.baseInstallerSha256='0'.repeat(64)
+  b.installation.variant='windows-offline'
+  b.installation.receipt.variant='windows-offline'
+  b.installation.receipt.runtime='offlineInstaller'
+  b.installation.receipt.installer.sha256=b.binding.baseInstallerSha256
+  const standard=verifyInApp(a), offline=verifyInApp(b)
+  assert.equal(standard.baseVariant,'windows-standard')
+  assert.equal(offline.baseVariant,'windows-offline')
+  assert.equal(standard.targetInstallerSha256,offline.targetInstallerSha256)
+  assert.equal(offline.evergreenPresentBeforeBaseInstall,true)
+  assert.equal(offline.missingRuntimeProvisioning,'not-run')
+  assert.equal(offline.externalNetworkIsolation,'not-tested')
+})
+"""
+
 # Distinct output is one-time and can be hashed before integration.
 destination.mkdir()
 data={'status':'staged-and-not-executed','baseSha':BASE,'recipeSha':HISTORICAL,'files':{}}

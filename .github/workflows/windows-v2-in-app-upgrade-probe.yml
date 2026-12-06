@@ -1,13 +1,13 @@
 name: Isolated Windows v2 in-app upgrade (no release)
-run-name: Test-only Windows upgrade, exact NSIS executable member
+run-name: Test-only Windows standard and offline bases, one exact standard update
 'on':
   push:
     branches: [v2]
-    paths: [release/windows-in-app-upgrade-nsis-member-request.json]
+    paths: [release/windows-in-app-upgrade-base-matrix-request.json]
 permissions:
   contents: read
 concurrency:
-  group: windows-v2-in-app-upgrade-nsis-member-once
+  group: windows-v2-in-app-upgrade-base-matrix-once
   cancel-in-progress: false
 jobs:
   upgrade:
@@ -15,7 +15,7 @@ jobs:
       github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
       github.event_name == 'push' && github.run_attempt == 1 && !github.event.forced &&
       !github.event.created && !github.event.deleted &&
-      startsWith(github.event.head_commit.message, '[windows-v2-in-app-upgrade-nsis-member-once]')
+      startsWith(github.event.head_commit.message, '[windows-v2-in-app-upgrade-base-matrix-once]')
     runs-on: windows-2025
     timeout-minutes: 120
     defaults:
@@ -24,10 +24,9 @@ jobs:
     env:
       BASE_SHA: f356161af80534cb6ca8f2c18bcbc98d484757d5
       HISTORY_SHA: c1bbaf64ca33cde740818be0684d74ece2d9c02d
-      EXPECTED_SETUP_PREDECESSOR: d20eb9cdaa952ed38f22d80db90c8ce045c7174f
-      PINNED_PREDECESSOR_PARENT: ddb7cfad34fd89d93f914e9a7146f3a3b6705a4d
-      RETIRED_REQUEST: d05445978d3cbb3807ac3a2ec0d11119c38ede99
-      RETIRED_REQUEST_SETUP: 375b7ab0b89b6e563edb8f3b1b8b2c42a76d6c12
+      EXPECTED_SETUP_PREDECESSOR: 5144b9f948cf36647ef4bf019eb61508f94ed53e
+      RETIRED_REQUEST: 582494364ad3b3780076936865931d83178375c3
+      RETIRED_REQUEST_SETUP: 74f18dffadf054da171290533b70db4e36e81cf7
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
@@ -41,7 +40,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           path: probe
-          fetch-depth: 6
+          fetch-depth: 64
           persist-credentials: false
       - name: Admit the exact one-time request
         working-directory: probe
@@ -53,31 +52,30 @@ jobs:
               $event.repository.full_name -cne 'Auto-Plugin/milkup' -or $event.ref -cne 'refs/heads/v2' -or
               $event.created -ne $false -or $event.deleted -ne $false -or $event.forced -ne $false -or
               $event.head_commit.id -cne $env:GITHUB_SHA -or $event.after -cne $env:GITHUB_SHA -or
-              ($event.head_commit.message -split '\r?\n',2)[0] -cne '[windows-v2-in-app-upgrade-nsis-member-once]') {throw 'Unexpected event context'}
+              ($event.head_commit.message -split '\r?\n',2)[0] -cne '[windows-v2-in-app-upgrade-base-matrix-once]') {throw 'Unexpected event context'}
           if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or (git status --porcelain)) {throw 'Expected a clean exact probe checkout'}
           if ((git show -s --format=%P HEAD).Trim() -cne $event.before -or
               (git show -s --format=%P 'HEAD^').Trim() -cne $env:EXPECTED_SETUP_PREDECESSOR) {throw 'Expected only the pinned predecessor, setup and request chain'}
-          if ((git show -s --format=%P $env:EXPECTED_SETUP_PREDECESSOR).Trim() -cne $env:PINNED_PREDECESSOR_PARENT -or
-              (git show -s --format=%P $env:PINNED_PREDECESSOR_PARENT).Trim() -cne $env:RETIRED_REQUEST -or
-              (git show -s --format=%P $env:RETIRED_REQUEST).Trim() -cne $env:RETIRED_REQUEST_SETUP) {throw 'Previous exact Windows request and intervening commits must remain immutable history'}
-          $req='release/windows-in-app-upgrade-nsis-member-request.json'
+          git merge-base --is-ancestor $env:RETIRED_REQUEST $env:EXPECTED_SETUP_PREDECESSOR
+          if ($LASTEXITCODE -or (git show -s --format=%P $env:RETIRED_REQUEST).Trim() -cne $env:RETIRED_REQUEST_SETUP) {throw 'Previous exact standard-only Windows proof must remain immutable history'}
+          $req='release/windows-in-app-upgrade-base-matrix-request.json'
           $delta=@(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
           if ($delta.Count -ne 1 -or $delta[0] -cne ("A" + [char]9 + $req)) {throw 'Requested change not isolated'}
           $setup=@(git diff-tree --no-commit-id --name-status --no-renames -r 'HEAD^')
           $expected=@(("M" + [char]9 + '.github/workflows/windows-v2-in-app-upgrade-probe.yml'),
             ("M" + [char]9 + 'scripts/release/in-app-probe/stage_hosted_harness.py'),
             ("M" + [char]9 + 'scripts/release/in-app-probe/isolated-upgrade-binding.ps1'),
+            ("M" + [char]9 + 'scripts/release/in-app-probe/legacy-pe-launcher.mjs'),
+            ("M" + [char]9 + 'scripts/release/in-app-probe/nsis-target-member-proof.mjs'),
             ("M" + [char]9 + 'scripts/release/in-app-probe/safe-upgrade-diagnostics.mjs'),
-            ("M" + [char]9 + 'scripts/release/in-app-probe/safe-upgrade-diagnostics.test.mjs'),
-            ("A" + [char]9 + 'scripts/release/in-app-probe/nsis-target-member-proof.mjs'),
-            ("A" + [char]9 + 'scripts/release/in-app-probe/nsis-target-member-proof.test.mjs'))
+            ("A" + [char]9 + 'scripts/release/in-app-probe/windows-base-matrix-preflight.test.mjs'))
           if ($setup.Count -ne $expected.Count -or @(Compare-Object -ReferenceObject $expected -DifferenceObject $setup -CaseSensitive).Count) {throw 'Exact setup file scope required'}
           if ((Get-Item -LiteralPath $req).Length -gt 4096) {throw 'Request must be bounded'}
           $request=Get-Content -LiteralPath $req -Raw | ConvertFrom-Json -AsHashtable
           $keys=@('schema','expectedParent','productBaseSha','historySha','supersedesRun','mode','upload','publish')
           if ($request.Keys.Count -ne $keys.Count -or @(Compare-Object -ReferenceObject $keys -DifferenceObject @($request.Keys) -CaseSensitive).Count -or
-              $request.schema -ne 6 -or $request.supersedesRun -ne 47628879758 -or $request.expectedParent -cne $event.before -or $request.productBaseSha -cne $env:BASE_SHA -or
-              $request.historySha -cne $env:HISTORY_SHA -or $request.mode -cne 'isolated-loopback-tls-minisign-windows-upgrade-nsis-member' -or
+              $request.schema -ne 7 -or $request.supersedesRun -ne 47633222868 -or $request.expectedParent -cne $event.before -or $request.productBaseSha -cne $env:BASE_SHA -or
+              $request.historySha -cne $env:HISTORY_SHA -or $request.mode -cne 'isolated-loopback-windows-base-matrix-one-standard-target' -or
               $request.upload -isnot [bool] -or $request.publish -isnot [bool] -or $request.upload -ne $false -or $request.publish -ne $false) {throw 'Wrong or unauthorized probe request'}
           Write-Host "Admitted product=$env:BASE_SHA recipe=$env:HISTORY_SHA run=$env:GITHUB_RUN_ID"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -140,7 +138,8 @@ jobs:
           $payloadHelper=Join-Path $env:GITHUB_WORKSPACE 'probe/scripts/release/in-app-probe/nsis-target-member-proof.mjs'
           node $payloadHelper --verify-extractor
           if ($LASTEXITCODE) {throw 'Expected verified archive extractor in isolated image'}
-          node --test scripts/release/in-app-update-server.test.mjs scripts/release/in-app-update-contract.test.mjs $safeTest $payloadTest
+          $matrixTest=Join-Path $env:GITHUB_WORKSPACE 'probe/scripts/release/in-app-probe/windows-base-matrix-preflight.test.mjs'
+          node --test scripts/release/in-app-update-server.test.mjs scripts/release/in-app-update-contract.test.mjs $safeTest $payloadTest $matrixTest
           if ($LASTEXITCODE) {throw 'TLS, evidence or redaction tests failed'}
           foreach ($f in Get-ChildItem -LiteralPath scripts -Filter '*.ps1' -Recurse -File) {
             $tokens=$null;$errors=$null
@@ -197,20 +196,44 @@ jobs:
           $evidence=Join-Path $env:RUNNER_TEMP 'up-tools'
           $null=New-Item -ItemType Directory -Path $evidence
           ./scripts/ci/prepare-windows-nsis-tools.ps1 -EvidenceDirectory $evidence
-      - name: Build fresh unmodified and version-only standard NSIS candidates
+      - name: Build unmodified standard and offline bases, then one standard target
         run: |
           $ErrorActionPreference='Stop'
           $launcher=Join-Path $env:GITHUB_WORKSPACE 'probe/scripts/release/in-app-probe/legacy-pe-launcher.mjs'
           $sample=Join-Path $env:SystemRoot 'System32/kernel32.dll'
           $expectedVersion=[Diagnostics.FileVersionInfo]::GetVersionInfo($sample).ProductVersion
-          foreach ($phase in @('stock','target')) {
-            $proof=Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP "up-proof-$phase.json") -Raw | ConvertFrom-Json
-            Push-Location -LiteralPath (Join-Path $env:GITHUB_WORKSPACE $phase)
+          $temp=(Resolve-Path -LiteralPath $env:RUNNER_TEMP).Path
+          $tempItem=Get-Item -LiteralPath $temp
+          if (![IO.Path]::IsPathFullyQualified($temp) -or !$tempItem.PSIsContainer -or
+              ($tempItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'Expected owned plain runner temp root'}
+          foreach ($phase in @('stock','stock-offline','target')) {
+            $checkout=if ($phase -ceq 'target') {'target'} else {'stock'}
+            $proof=Get-Content -LiteralPath (Join-Path $temp "up-proof-$checkout.json") -Raw | ConvertFrom-Json
+            $disk=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($temp))
+            if ($disk.AvailableFreeSpace -lt 5GB) {throw 'Insufficient disk before isolated candidate build'}
+            Write-Host "$phase available bytes: $($disk.AvailableFreeSpace)"
+            Push-Location -LiteralPath (Join-Path $env:GITHUB_WORKSPACE $checkout)
             try {
               node $launcher build $expectedVersion $phase $proof.sourceSha
               if ($LASTEXITCODE) {throw "Fresh installer build failed: $phase"}
             } finally { Pop-Location }
+            if ($phase -cne 'target') {
+              # Keep every installer/receipt. Only prune intermediates owned by this
+              # completed base build so the additional build fits the runner.
+              $out=Join-Path $temp "up-$phase-build"
+              $expected=Join-Path $out 'cargo-target'
+              $item=Get-Item -LiteralPath $expected
+              $parent=Get-Item -LiteralPath $out
+              if (!(Test-Path -LiteralPath (Join-Path $out 'deliverable/manifest.json') -PathType Leaf) -or
+                  !$item.PSIsContainer -or $item.FullName -cne $expected -or
+                  $item.Parent.FullName -cne $out -or $parent.Parent.FullName -cne $temp -or
+                  ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                  ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'Owned intermediate path mismatch'}
+              if (Get-ChildItem -LiteralPath $expected -Recurse -Force -Attributes ReparsePoint | Select-Object -First 1) {throw 'Linked intermediate refused'}
+              Remove-Item -LiteralPath $expected -Recurse -Force
+            }
           }
+          if ($disk.AvailableFreeSpace -lt 5GB) {throw 'Insufficient disk before isolated instrumented client build'}
       - name: Build isolated instrumented old client executable, not an installer
         working-directory: client
         shell: bash
@@ -220,9 +243,9 @@ jobs:
           node scripts/ci/prepare-bundled-plugins.mjs
           pnpm --filter @milkup/desktop tauri build --ci --no-bundle --features ci-update-fixture -- --locked
           test -z "$(git status --porcelain)"
-      - name: Bind independent same-run receipts, then use real native About upgrade
+      - name: Prove one standard target and run both separate native base upgrades
         working-directory: probe/.tmp/windows-in-app-test-layout
-        timeout-minutes: 18
+        timeout-minutes: 40
         run: |
           $ErrorActionPreference='Stop'
           $t=$env:RUNNER_TEMP
@@ -232,11 +255,7 @@ jobs:
             $conf=Join-Path $env:GITHUB_WORKSPACE "$name/release/update-channel.json"
             if ((Get-FileHash -LiteralPath $conf -Algorithm SHA256).Hash.ToLowerInvariant() -cne $proof[$name].productionChannelSha256 -or $proof[$name].productBaseSha -cne $env:BASE_SHA) {throw 'Production channel or product base changed'}
           }
-          $baseDir=Join-Path $t 'up-stock-build/deliverable'
           $targetDir=Join-Path $t 'up-target-build/deliverable'
-          $stock=& node scripts/release/verify-candidate.mjs $baseDir $proof.stock.sourceSha windows-standard
-          if ($LASTEXITCODE) {throw 'Wrong old package receipt'}
-          $stock=$stock | ConvertFrom-Json
           $target=& node scripts/release/verify-candidate.mjs $targetDir $proof.target.sourceSha windows-standard
           if ($LASTEXITCODE) {throw 'Wrong target package receipt'}
           $target=$target | ConvertFrom-Json
@@ -247,9 +266,7 @@ jobs:
             if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                 $item.Length -lt 1MB -or $item.Length -gt 128MB -or $item.VersionInfo.ProductVersion -cne $entry.version) {throw 'Expected reviewed executable and version'}
           }
-          if ($stock.version -cne '2.0.0-beta.10' -or $target.version -cne '2.0.0-beta.11' -or $target.installer.bytes -ge 32MB) {throw 'Wrong or unbounded fixture installers'}
-          $fixture=Join-Path $t 'up-stage-client'
-          $null=New-Item -ItemType Directory -Path $fixture
+          if ($target.version -cne '2.0.0-beta.11' -or $target.runtime -cne 'downloadBootstrapper' -or $target.installer.bytes -ge 32MB) {throw 'Wrong or unbounded standard updater target'}
           $clientHash=(Get-FileHash -LiteralPath $clientApp -Algorithm SHA256).Hash.ToLowerInvariant()
           $targetRawHash=(Get-FileHash -LiteralPath $targetApp -Algorithm SHA256).Hash.ToLowerInvariant()
           $payloadHelper=Join-Path $env:GITHUB_WORKSPACE 'probe/scripts/release/in-app-probe/nsis-target-member-proof.mjs'
@@ -264,25 +281,67 @@ jobs:
           $targetHash=$payloadProof.packagedBinarySha256
           Write-Host $payloadProofLine
           $payloadProofLine | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          Copy-Item -LiteralPath $clientApp -Destination (Join-Path $fixture 'milkup-desktop.exe')
-          if ((Get-FileHash -LiteralPath (Join-Path $fixture 'milkup-desktop.exe')).Hash.ToLowerInvariant() -cne $clientHash) {throw 'Fixture copy differs'}
-          @{sourceSha=$proof.client.sourceSha;feature='ci-update-fixture';version='2.0.0-beta.10';sha256=$clientHash;scope='non-distributable'} |
-            ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $fixture 'fixture-manifest.json') -Encoding utf8
-          $binding=Join-Path $fixture 'same-run-binding.json'
-          $bindingProof=[ordered]@{schema=2;scope='isolated-v2-loopback-win-upgrade';runId=$env:GITHUB_RUN_ID;probeSha=$env:GITHUB_SHA;
-            baseSha=$proof.stock.sourceSha;targetSha=$proof.target.sourceSha;clientSha=$proof.client.sourceSha;
-            baseInstallerSha256=$stock.installer.sha256;targetInstallerSha256=$target.installer.sha256;targetBinarySha256=$targetHash;targetRawBinarySha256=$targetRawHash;clientBinarySha256=$clientHash}
-          $bindingProof | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $binding -Encoding utf8
-          $env:MILKUP_WINDOWS_UPGRADE_BINDING_SHA256=(Get-FileHash -LiteralPath $binding -Algorithm SHA256).Hash.ToLowerInvariant()
-          $bindLine=ConvertTo-Json -InputObject $bindingProof -Compress
-          Write-Host $bindLine
-          $bindLine | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          $evidence=Join-Path $t 'up-native-evidence'
-          ./scripts/release/run-repair-health-standard.ps1 -Directory $baseDir -SourceSha $env:BASE_SHA -Variant windows-standard -EvidenceDirectory $evidence -InAppUpdateDirectory $targetDir -InAppUpdateFixtureDirectory $fixture
-          $final=& node scripts/release/in-app-update-contract.mjs $evidence $target.installer.path $binding
-          if ($LASTEXITCODE) {throw 'Complete native evidence contract failed'}
-          Write-Host $final
-          $final | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          function Read-ArchiveLayout($receipt,$variant) {
+            $layoutLine=& node $payloadHelper --base-layout $receipt.installer.path $receipt.installer.sha256 $variant
+            if ($LASTEXITCODE -or @($layoutLine).Count -ne 1 -or $layoutLine.Length -gt 2048) {throw 'No exact read-only NSIS layout witness'}
+            $layout=$layoutLine | ConvertFrom-Json
+            if ($layout.schema -ne 1 -or $layout.variant -cne $variant -or
+                $layout.outerSha256 -cne $receipt.installer.sha256 -or $layout.archiveBytes -ne $receipt.installer.bytes -or
+                ($variant -ceq 'windows-offline' -and $layout.embeddedRuntimeBytes -lt 128MB) -or
+                ($variant -ceq 'windows-standard' -and $null -ne $layout.embeddedRuntimeBytes)) {throw 'NSIS archive does not match exact runtime layout'}
+            Write-Host $layoutLine
+            $layoutLine | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          }
+          Read-ArchiveLayout $target 'windows-standard'
+          $baseBuilds=[ordered]@{'windows-offline'='up-stock-offline-build';'windows-standard'='up-stock-build'}
+          $passes=@()
+          $baseHashes=@()
+          foreach ($variant in $baseBuilds.Keys) {
+            $baseDir=Join-Path $t "$($baseBuilds[$variant])/deliverable"
+            $stock=& node scripts/release/verify-candidate.mjs $baseDir $proof.stock.sourceSha $variant
+            if ($LASTEXITCODE) {throw 'Wrong old package receipt'}
+            $stock=$stock | ConvertFrom-Json
+            $runtime=if ($variant -ceq 'windows-offline') {'offlineInstaller'} else {'downloadBootstrapper'}
+            if ($stock.version -cne '2.0.0-beta.10' -or $stock.runtime -cne $runtime -or
+                $stock.installer.sha256 -cin (@($target.installer.sha256)+$baseHashes)) {throw 'Wrong independent base package'}
+            Read-ArchiveLayout $stock $variant
+            $baseHashes+= $stock.installer.sha256
+            $fixture=Join-Path $t "up-stage-client-$variant"
+            $null=New-Item -ItemType Directory -Path $fixture
+            Copy-Item -LiteralPath $clientApp -Destination (Join-Path $fixture 'milkup-desktop.exe')
+            if ((Get-FileHash -LiteralPath (Join-Path $fixture 'milkup-desktop.exe')).Hash.ToLowerInvariant() -cne $clientHash) {throw 'Fixture copy differs'}
+            @{sourceSha=$proof.client.sourceSha;feature='ci-update-fixture';version='2.0.0-beta.10';sha256=$clientHash;scope='non-distributable'} |
+              ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $fixture 'fixture-manifest.json') -Encoding utf8
+            $binding=Join-Path $fixture 'same-run-binding.json'
+            $bindingProof=[ordered]@{schema=3;baseVariant=$variant;targetVariant='windows-standard';scope='isolated-v2-loopback-win-upgrade';runId=$env:GITHUB_RUN_ID;probeSha=$env:GITHUB_SHA;
+              baseSha=$proof.stock.sourceSha;targetSha=$proof.target.sourceSha;clientSha=$proof.client.sourceSha;
+              baseInstallerSha256=$stock.installer.sha256;targetInstallerSha256=$target.installer.sha256;targetBinarySha256=$targetHash;targetRawBinarySha256=$targetRawHash;clientBinarySha256=$clientHash}
+            $bindingProof | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $binding -Encoding utf8
+            $env:MILKUP_WINDOWS_UPGRADE_BINDING_SHA256=(Get-FileHash -LiteralPath $binding -Algorithm SHA256).Hash.ToLowerInvariant()
+            $bindLine=ConvertTo-Json -InputObject $bindingProof -Compress
+            Write-Host $bindLine
+            $bindLine | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+            $evidence=Join-Path $t "up-native-evidence-$variant"
+            ./scripts/release/run-repair-health-standard.ps1 -Directory $baseDir -SourceSha $env:BASE_SHA -Variant $variant -EvidenceDirectory $evidence -InAppUpdateDirectory $targetDir -InAppUpdateFixtureDirectory $fixture
+            $final=& node scripts/release/in-app-update-contract.mjs $evidence $target.installer.path $binding
+            if ($LASTEXITCODE) {throw 'Complete native evidence contract failed'}
+            if (@($final).Count -ne 1 -or $final.Length -gt 4096) {throw 'Expected bounded per-base evidence'}
+            $accepted=$final | ConvertFrom-Json
+            if ($accepted.status -cne 'passed' -or $accepted.baseVariant -cne $variant -or
+                $accepted.targetVariant -cne 'windows-standard' -or $accepted.targetInstallerSha256 -cne $target.installer.sha256 -or
+                $accepted.evergreenPresentBeforeBaseInstall -ne $true -or $accepted.missingRuntimeProvisioning -cne 'not-run' -or
+                $accepted.externalNetworkIsolation -cne 'not-tested') {throw 'Wrong offline/standard evidence scope'}
+            if ((Get-FileHash -LiteralPath $target.installer.path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $target.installer.sha256) {throw 'Common target changed during upgrade matrix'}
+            $passes+=$variant
+            Write-Host $final
+            $final | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          }
+          if ($passes.Count -ne 2 -or ($passes -join ',') -cne 'windows-offline,windows-standard') {throw 'Both independent installed routes required'}
+          $matrix=[ordered]@{scope='test-only-shared-standard-target';status='passed';bases=$passes;standardTargetSha256=$target.installer.sha256;
+            evergreenScope='already-present';missingRuntimeProvisioning='not-run';externalNetworkIsolation='not-tested'}
+          $line=ConvertTo-Json -InputObject $matrix -Compress
+          Write-Host $line
+          $line | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
       - name: Report fixed stage and cleanup categories, never upload evidence
         if: always()
         run: |
@@ -291,8 +350,10 @@ jobs:
             'Safe reporter unavailable; no native evidence published.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
             exit 0
           }
-          $summary=& node $reporter
-          if ($LASTEXITCODE) {throw 'Safe diagnostic report not admitted; no native evidence published'}
-          if (@($summary).Count -ne 1 -or $summary.Length -gt 4096) {throw 'Unexpected bounded diagnostic output'}
-          Write-Host $summary
-          $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          foreach ($variant in 'windows-offline','windows-standard') {
+            $summary=& node $reporter $variant
+            if ($LASTEXITCODE) {throw 'Safe diagnostic report not admitted; no native evidence published'}
+            if (@($summary).Count -ne 1 -or $summary.Length -gt 4096) {throw 'Unexpected bounded diagnostic output'}
+            Write-Host $summary
+            $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          }
