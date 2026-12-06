@@ -1,0 +1,109 @@
+name: Exact Windows v2 install probe (no release)
+run-name: Hosted Windows install smoke for f356161a
+'on':
+  push:
+    branches: [v2]
+    paths: [release/windows-install-probe-request.json]
+permissions:
+  contents: read
+concurrency:
+  group: windows-v2-install-probe-once
+  cancel-in-progress: false
+jobs:
+  smoke:
+    if: >-
+      github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
+      github.event_name == 'push' && github.run_attempt == 1 && !github.event.forced &&
+      !github.event.created && !github.event.deleted &&
+      startsWith(github.event.head_commit.message, '[windows-v2-install-smoke-once]')
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        variant: [windows-standard, windows-offline]
+    runs-on: windows-2025
+    timeout-minutes: 110
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: source
+    env:
+      SOURCE_SHA: f356161af80534cb6ca8f2c18bcbc98d484757d5
+      VARIANT: ${{ matrix.variant }}
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.longpaths
+      GIT_CONFIG_VALUE_0: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: probe
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Admit exact request and historical product revision
+        working-directory: probe
+        run: |
+          node --test scripts/release/windows-install-probe.test.mjs
+          if ($LASTEXITCODE) { throw 'Probe contract tests failed' }
+          node scripts/release/windows-install-probe.mjs admit
+          if ($LASTEXITCODE) { throw 'Request rejected' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: f356161af80534cb6ca8f2c18bcbc98d484757d5
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.19.0
+      - name: Restore pinned build tools and inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+          npm install --global pnpm@11.7.0 --ignore-scripts
+          rustup toolchain install 1.99.0 --profile minimal
+          echo RUSTUP_TOOLCHAIN=1.99.0 >> "$GITHUB_ENV"
+          pnpm install --frozen-lockfile --config.manage-package-manager-versions=false
+          npm install --prefix "$RUNNER_TEMP/milkup-math-input" --ignore-scripts --no-audit --no-fund katex@0.19.0
+          node --input-type=module -e "import fs from 'node:fs'; import path from 'node:path'; fs.mkdirSync('plugins/math/node_modules',{recursive:true}); fs.symlinkSync(path.join(process.env.RUNNER_TEMP,'milkup-math-input/node_modules/katex'), 'plugins/math/node_modules/katex', 'junction');"
+      - name: Pinned Windows packaging tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $evidence=Join-Path $env:RUNNER_TEMP 'distribution-tools'
+          New-Item -ItemType Directory $evidence | Out-Null
+          ./scripts/ci/prepare-windows-nsis-tools.ps1 -EvidenceDirectory $evidence
+      - name: Build unsigned candidate from exact product checkout
+        run: |
+          node scripts/release/build-candidate.mjs $env:VARIANT (Join-Path $env:RUNNER_TEMP 'candidate') $env:SOURCE_SHA
+          if ($LASTEXITCODE) { throw 'Candidate build failed' }
+      - name: Verify same installer, test visible window, normal close and uninstall
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference='Stop'
+          # Hosted images normally have Evergreen; this test does NOT exercise offline provisioning.
+          $evergreen=@(foreach ($pf in @(${env:ProgramFiles(x86)},$env:ProgramFiles)) {
+            if (!$pf) {continue}
+            $dir=Join-Path $pf 'Microsoft/EdgeWebView/Application'
+            if (Test-Path -LiteralPath $dir) {
+              Get-ChildItem -LiteralPath $dir -Directory | Where-Object {$_.Name -cmatch '^\d+\.\d+\.\d+\.\d+$' -and (Test-Path -LiteralPath (Join-Path $_.FullName 'msedgewebview2.exe') -PathType Leaf)}
+            }
+          })
+          if (!$evergreen.Count) {throw 'Existing Evergreen required; no provisioning experiment'}
+          $deliver=Join-Path $env:RUNNER_TEMP 'candidate/deliverable'
+          $evidence=Join-Path $env:RUNNER_TEMP 'candidate-install-evidence'
+          $raw=& node scripts/release/verify-candidate.mjs $deliver $env:SOURCE_SHA $env:VARIANT
+          if ($LASTEXITCODE) {throw 'Candidate identity verification failed'}
+          $r=$raw | ConvertFrom-Json
+          $identity="product=$env:SOURCE_SHA probe=$env:GITHUB_SHA variant=$env:VARIANT installer=$($r.installer.sha256) bytes=$($r.installer.bytes)"
+          Write-Host $identity
+          $identity | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          ./scripts/release/install-candidate.ps1 -Directory $deliver -SourceSha $env:SOURCE_SHA -Variant $env:VARIANT -EvidenceDirectory $evidence
+          $result=& node ../probe/scripts/release/windows-install-probe.mjs summary (Join-Path $evidence 'installation.json') (Join-Path $deliver 'manifest.json') $env:SOURCE_SHA $env:VARIANT $r.installer.sha256
+          if ($LASTEXITCODE) {throw 'Incomplete installation evidence'}
+          Write-Host $result
+          $result | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
