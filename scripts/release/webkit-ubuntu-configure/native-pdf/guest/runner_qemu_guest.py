@@ -51,7 +51,8 @@ def boot(root,work,*,seconds):
     for label,filename,folder in (("CIDATA","seed.iso","seed"),("MILKQA","payload.iso","payload")):
         target=images/filename
         assert not target.exists() and not target.is_symlink()
-        run("xorriso","-as","mkisofs","-quiet","-V",label,"-R","-J","-o",target,work/folder,timeout=180)
+        run("xorriso","-as","mkisofs","-quiet","-V",label,"-R","-J",
+            "-uid","0","-gid","0","-o",target,work/folder,timeout=180)
         target.chmod(0o444)
     overlay=images/"boot-overlay.qcow2"
     base=images/BASE_NAME
@@ -78,7 +79,19 @@ def boot(root,work,*,seconds):
 def run_no_engine(root,work,base):
     nonce=stage_input(work,base)
     text,digest=boot(root,work,seconds=400)
-    result=parse_control_line(text,nonce)
+    try:
+        result=parse_control_line(text,nonce)
+    except ValueError:
+        hints=[]
+        for ln in text.splitlines():
+            if any(x in ln for x in ("MILKUP_GUEST_BOOT_CONTROL", "milkqa_boot_control.py",
+                                     "milkqa-control.txt","PermissionError","NoCloud",
+                                     "mount: /mnt/milkqa-seed")):
+                hints.append(ln[:420])
+        print(json.dumps({"scope":"baseline-guest-control-not-admitted",
+                          "expectedNonceMarkerOccurrences":text.count(nonce),
+                          "cleanPowerOff":True,"serialSha256":digest,"hints":hints[-12:]}),flush=True)
+        raise
     result.pop("nonce")
     result.update(serialSha256=digest,baselinePoweredOff=True)
     return result
