@@ -54,7 +54,7 @@ ENUM_OUTPUTS={'/work/build/WebKitGTK/DerivedSources/webkit/WebKitEnumTypes.h',
               '/work/build/WebKitGTK/DerivedSources/webkit/WebKitEnumTypes.cpp'}
 COPY_PUBLIC=('/work/build/WebKitGTK/DerivedSources/webkit/webkit.h',
              '/work/build/WebKitGTK/DerivedSources/webkit2/webkit2.h')
-FIXTURE_SHA='cdccb19d86a71290df04b4b62daa29f5003780bdee99b2fc1d6bd23d3e2edae0'
+FIXTURE_SHA='a8d5411845d37f1af56a34a639a9fa99b7103e9e759f8f6e10eafaec6ec977d6'
 
 
 def header_targets(result):
