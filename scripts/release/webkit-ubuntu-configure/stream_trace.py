@@ -19,10 +19,10 @@ class Trace:
  MAX_LINE=2*1024**2;MAX_FILES=4096;MAX_GROUPS=16384;MAX_EVIDENCE=8*1024**2;MAX_VARIANTS=128;MAX_METADATA=8*1024**2;MAX_STREAM=1024**3;MAX_EVENTS=2000000
  def __init__(self,obligations,mounts):
   self.mounts=sorted([(str(k).rstrip('/'),Path(v).resolve()) for k,v in mounts.items()],key=lambda x:-len(x[0]));self.items=obligations['items'];self.sites={};self.files={};self.groups={};self.header=False;self.events=0;self.unmatched=0;self.bytes=0;self.sha=hashlib.sha256();self.pending=b'';self.evidence=0;self.finished=False;self.metadata=0;self.path_cache={}
-  self.rows=[]
+  self.rows=[];self.rejected=None
   for item in self.items:
    key=(item['file'],item['line'],item['command']);need(key not in self.sites,'Duplicate obligation');self.sites[key]=len(self.rows)
-   logical,p=self.path(item['file']);need(digest(p)==item['sourceSha256'],'Obligation source changed');self.rows.append({'id':item['id'],'file':logical,'line':item['line'],'command':item['command'],'sourceSha256':item['sourceSha256'],'count':0,'variants':{},'hash':hashlib.sha256()})
+   logical,p=self.path(item['file']);need(not self.generated(logical),'Generated file cannot be an immutable obligation');need(digest(p)==item['sourceSha256'],'Obligation source changed');self.rows.append({'id':item['id'],'file':logical,'line':item['line'],'command':item['command'],'sourceSha256':item['sourceSha256'],'count':0,'variants':{},'hash':hashlib.sha256()})
  def path(self,raw):
   need(len(self.path_cache)<=self.MAX_FILES*2,'Source alias catalog bound')
   if raw in self.path_cache:return self.path_cache[raw]
@@ -39,26 +39,70 @@ class Trace:
    line,self.pending=self.pending.split(b'\n',1);need(len(line)<=self.MAX_LINE,'Trace record bound');self.record(line)
   need(len(self.pending)<=self.MAX_LINE,'Trace record bound')
  def record(self,line):
+  try:
+   self._record(line)
+  except (Rejected, ValueError):
+   # Bounded structure only, never argument contents from a rejected record.
+   info={'bytes':len(line),'sha256':hashlib.sha256(line).hexdigest(),'acceptedBefore':self.events}
+   try:
+    r=json.loads(line,object_pairs_hook=unique_pairs,parse_constant=bad_constant)
+    if isinstance(r,dict):
+     info['fields']=[k[:64] for k in sorted(r)[:16]]
+     info['line']=r.get('line') if type(r.get('line')) is int and abs(r['line'])<2**31 else None
+     f=r.get('file');info['file']=f[:300] if isinstance(f,str) and f.startswith(('/source/','/work/','/usr/')) else None
+     cmd=r.get('cmd');info['command']=cmd if isinstance(cmd,str) and re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]{0,127}',cmd) else None
+     info['argumentCount']=len(r['args']) if isinstance(r.get('args'),list) else None
+   except (Rejected, ValueError):
+    pass
+   self.rejected=info
+   raise
+ @staticmethod
+ def generated(logical):
+  # Only compiler metadata and preserved try_compile lists in our fresh build trees.
+  if re.fullmatch(r'/work/(?:build|trace-fixture-build)/CMakeFiles/(?:[0-9]+\.[0-9]+\.[0-9]+/CMake(?:(?:C|CXX|ASM)Compiler|System)\.cmake|CMakeScratch/TryCompile-[A-Za-z0-9]+/CMakeLists\.txt)',logical):
+   return True
+  return False
+ def _record(self,line):
   r=json.loads(line,object_pairs_hook=unique_pairs,parse_constant=bad_constant);need(isinstance(r,dict),'Trace object required')
   if not self.header:
    need(set(r)=={'version'} and r['version']=={'major':1,'minor':2} and all(type(v) is int for v in r['version'].values()),'Unsupported trace header');self.header=True;return
-  need(set(r)<= {'args','cmd','file','frame','global_frame','line','line_end','time'} and {'args','cmd','file','line'}<=set(r),'Unknown/missing trace event fields')
+  need(set(r)<= {'args','cmd','file','frame','global_frame','line','line_end','time','defer'} and {'args','cmd','file','line'}<=set(r),'Unknown/missing trace event fields')
   need(isinstance(r['args'],list) and all(isinstance(a,str) for a in r['args']),'Invalid arguments')
   need(isinstance(r['cmd'],str) and re.fullmatch('[A-Za-z_][A-Za-z_0-9]*',r['cmd']) and len(r['cmd'])<=256,'Invalid command')
-  need(type(r['line']) is int and r['line']>0,'Invalid line')
+  synthetic=r['cmd']=='project' and r['args']==['Project'] and 'defer' not in r and r.get('line_end',0)==0
+  need(type(r['line']) is int and (r['line']>0 or (r['line']==0 and synthetic)),'Invalid line')
+  if 'defer' in r:need(isinstance(r['defer'],str) and 0<len(r['defer'])<=256 and '\x00' not in r['defer'],'Invalid deferred call ID')
   for field in ['frame','global_frame','line_end']:
-   if field in r:need(type(r[field]) is int and r[field]>0,'Invalid numeric field')
+   if field in r:need(type(r[field]) is int and (r[field]>0 or (field=='line_end' and r['line']==0 and r[field]==0)),'Invalid numeric field')
   if 'time' in r:need(type(r['time']) in (int,float) and math.isfinite(r['time']),'Invalid timestamp')
   logical,p=self.path(r['file']);cmd=r['cmd'].lower()
+  need(r['line']!=0 or Path(logical).name=='CMakeLists.txt','Synthetic project source is not CMakeLists.txt')
+  generated=self.generated(logical)
+  if generated:
+   # Refresh mapping rather than trusting a cached path in this writable tree.
+   self.path_cache.pop(r['file'],None)
+   _,p=self.path(r['file'])
+   work=next(root for name,root in self.mounts if name=='/work')
+   need((work/logical.removeprefix('/work/'))==p,'Generated source alias rejected')
   if logical not in self.files:
    need(len(self.files)<self.MAX_FILES,'Source catalog bound');self.metadata+=len(logical.encode())+128;need(self.metadata<=self.MAX_METADATA,'Metadata evidence bound');self.files[logical]={'path':p,'sha256':digest(p),'events':0}
-  self.files[logical]['events']+=1
+   if generated:self.files[logical]['generatedDigests']={}
+  f=self.files[logical]
+  if generated:
+   h=digest(p)
+   if h not in f['generatedDigests']:
+    need(len(f['generatedDigests'])<16,'Generated source revision bound');self.metadata+=96;need(self.metadata<=self.MAX_METADATA,'Metadata evidence bound');f['generatedDigests'][h]=0
+   f['generatedDigests'][h]+=1
+  f['events']+=1
   group=(logical,r['line'],cmd);argument_bytes=encode(r['args']);argument_hash=hashlib.sha256(argument_bytes).hexdigest()
   dependency=cmd in {'find_package','find_program','find_library','find_path','find_file','include','add_subdirectory','execute_process','try_compile','try_run','pkg_check_modules','pkg_search_module'} or cmd.startswith('find_')
   if group not in self.groups:
    need(len(self.groups)<self.MAX_GROUPS,'Command catalog bound');self.metadata+=len(logical.encode())+len(cmd)+256;need(self.metadata<=self.MAX_METADATA,'Metadata evidence bound')
    self.groups[group]={'count':0,'hash':hashlib.sha256(),'dependency':dependency,'variants':{},'firstArgumentSha256':argument_hash,'firstArgumentBytes':len(argument_bytes)}
   g=self.groups[group];g['count']+=1;g['hash'].update(len(argument_bytes).to_bytes(8,'big')+argument_bytes);g['lastArgumentSha256']=argument_hash;g['lastArgumentBytes']=len(argument_bytes)
+  if 'defer' in r:
+   if 'deferHash' not in g:g['deferHash']=hashlib.sha256();g['deferredEvents']=0
+   g['deferredEvents']+=1;g['deferHash'].update(encode([g['count'],r['defer']])+b'\n')
   if dependency:
    if argument_hash not in g['variants']:
     need(len(g['variants'])<self.MAX_VARIANTS,'Dependency-site variant bound');self.evidence+=len(argument_bytes);need(self.evidence<=self.MAX_EVIDENCE,'Dependency argument evidence bound');g['variants'][argument_hash]={'args':r['args'],'count':0}
@@ -80,8 +124,16 @@ class Trace:
   if not process_exited:errors.append('Process exit not proven')
   if exit_code!=0:errors.append('CMake nonzero/absent exit')
   if stopped:errors.append(stopped)
+  if self.rejected:errors.append('Trace record rejected')
   for name,f in self.files.items():
-   try:need(digest(f['path'])==f['sha256'],'Trace source changed: '+name)
+   try:
+    if 'generatedDigests' in f:
+     self.path_cache.pop(name,None)
+     _,p=self.path(name)
+     need(p==f['path'],'Generated source alias changed: '+name)
+     need(sum(f['generatedDigests'].values())==f['events'],'Generated source counts differ')
+     f['finalSha256']=digest(p)
+    else:need(digest(f['path'])==f['sha256'],'Trace source changed: '+name)
    except Exception as e:errors.append(str(e))
   for item in self.items:
    try:
@@ -91,7 +143,7 @@ class Trace:
   complete=not errors;rows=[]
   for r in self.rows:
    rows.append({**{k:v for k,v in r.items() if k not in ('hash','variants')},'argumentsSha256':r['hash'].hexdigest(),'argumentVariants':list(r['variants'].values()),'status':'observed' if r['count'] else ('not-executed-in-complete-trace' if complete else 'unresolved')})
-  return {'schema':1,'complete':complete,'errors':errors,'exitCode':exit_code,'eof':eof,'processExited':process_exited,'rawBytes':self.bytes,'rawSha256':self.sha.hexdigest(),'events':self.events,'unmatchedEvents':self.unmatched,'unknownEventsDiscarded':0,'sourceFiles':{k:{'sha256':v['sha256'],'events':v['events']} for k,v in self.files.items()},'commandGroups':[{'file':k[0],'line':k[1],'command':k[2],**{a:b for a,b in v.items() if a not in ('hash','variants')},'argumentsSha256':v['hash'].hexdigest(),'argumentVariants':list(v['variants'].values()),'semanticStatus':'dependency-arguments-observed' if v['dependency'] else 'unclassified-command-accounted'} for k,v in sorted(self.groups.items())],'items':rows,'retainedArgumentBytes':self.evidence,'pendingBytes':len(self.pending),'metadataBytes':self.metadata,'configurationArtifactsVerified':False,'resourceExecuted':False}
+  return {'schema':1,'complete':complete,'errors':errors,'exitCode':exit_code,'eof':eof,'processExited':process_exited,'rawBytes':self.bytes,'rawSha256':self.sha.hexdigest(),'events':self.events,'unmatchedEvents':self.unmatched,'unknownEventsDiscarded':0,'rejectedRecord':self.rejected,'sourceFiles':{k:{a:b for a,b in v.items() if a!='path'} for k,v in self.files.items()},'commandGroups':[{'file':k[0],'line':k[1],'command':k[2],**{a:b for a,b in v.items() if a not in ('hash','variants','deferHash')},**({'deferredIdsSha256':v['deferHash'].hexdigest()} if 'deferHash' in v else {}),'argumentsSha256':v['hash'].hexdigest(),'argumentVariants':list(v['variants'].values()),'semanticStatus':'dependency-arguments-observed' if v['dependency'] else 'unclassified-command-accounted'} for k,v in sorted(self.groups.items())],'items':rows,'retainedArgumentBytes':self.evidence,'pendingBytes':len(self.pending),'metadataBytes':self.metadata,'configurationArtifactsVerified':False,'resourceExecuted':False}
 
 def run_traced(argv,*,fifo,log,obligations,mounts,env,cwd,timeout,room,drain_seconds=3):
  started=time.monotonic();trace=Trace(obligations,mounts)

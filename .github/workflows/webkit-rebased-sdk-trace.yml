@@ -1,0 +1,53 @@
+name: Linux WebKit v2 rebased SDK trace protocol probe (no release)
+run-name: WebKit 2.54.3 configure with checked CMake 4.2.3 trace protocol
+'on':
+  push:
+    branches: [v2]
+    paths: [.github/workflows/webkit-rebased-sdk-trace.yml]
+permissions:
+  contents: read
+concurrency:
+  group: webkit-rebased-sdk-trace-once
+  cancel-in-progress: false
+jobs:
+  configure:
+    if: >-
+      github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
+      github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
+      !github.event.deleted && !github.event.forced &&
+      github.event.before == 'f4d0ecef585a18152bf54f1d47c2601a78a68579' &&
+      startsWith(github.event.head_commit.message, '[webkit-rebased-sdk-trace-once]')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the one-time diagnostic commit and file scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = 'f4d0ecef585a18152bf54f1d47c2601a78a68579'
+          test -z "$(git status --porcelain)"
+          diff -u <(printf '%s\n' \
+            $'A\t.github/workflows/webkit-rebased-sdk-trace.yml' \
+            $'M\tscripts/release/webkit-ubuntu-configure/isolated_configure.py' \
+            $'M\tscripts/release/webkit-ubuntu-configure/stream_trace.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/test_trace_423.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/trace_fixture.py') \
+            <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
+      - name: Check trace protocol invariants and failure cases
+        shell: bash
+        working-directory: scripts/release/webkit-ubuntu-configure
+        run: python3 -B -m unittest -v test_trace_423
+      - name: Authenticate, extract, exercise exact CMake fixture and configure; one resource, no install
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/milkup-rebased-home"
+          env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+            HOME="$RUNNER_TEMP/milkup-rebased-home" TMPDIR="$RUNNER_TEMP" \
+            python3 -B scripts/release/webkit-ubuntu-configure/run-rebased-sdk.py \
+            "$RUNNER_TEMP/milkup-rebased-sdk"

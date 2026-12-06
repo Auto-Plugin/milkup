@@ -115,13 +115,21 @@ def run_pipeline(m,sdk,source):
  m.emit(compilerFixtureSha256=digest(execution/'smoke'))
  m.PHASE='actual-isolated-webkit-configure'
  common='--gcc-toolchain=/usr -g1 -O2 -ffile-prefix-map=/workspace=. -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection -Wdate-time -D_FORTIFY_SOURCE=2'
- cmd=['/usr/bin/cmake','-G','Ninja','-S','/source','-B','/work/build','--trace-expand','--trace-format=json-v1','--trace-redirect=/work/cmake-trace.fifo','-DPORT=GTK','-DCMAKE_BUILD_TYPE=Release','-DDEVELOPER_MODE=OFF','-DENABLE_BUBBLEWRAP_SANDBOX=ON','-DUSE_GTK4=OFF','-DENABLE_MINIBROWSER=OFF','-DCMAKE_INSTALL_PREFIX='+PREFIX,'-DLIB_INSTALL_DIR='+PREFIX+'/lib/x86_64-linux-gnu','-DLIBEXEC_INSTALL_DIR='+PREFIX+'/lib/x86_64-linux-gnu/webkit2gtk-4.1','-DCMAKE_INSTALL_RPATH='+PREFIX+'/lib/x86_64-linux-gnu','-DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF','-DCMAKE_SKIP_INSTALL_RPATH=OFF','-DCMAKE_EXPORT_COMPILE_COMMANDS=ON','-DCMAKE_C_COMPILER=/usr/bin/clang-19','-DCMAKE_CXX_COMPILER=/usr/bin/clang++-19','-DCMAKE_FIND_ROOT_PATH=/','-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=ONLY','-DCMAKE_PREFIX_PATH=/usr','-DCMAKE_SYSROOT=/','-DCMAKE_C_FLAGS_RELEASE=','-DCMAKE_CXX_FLAGS_RELEASE=','-DCMAKE_C_FLAGS='+common+' -Werror=implicit-function-declaration','-DCMAKE_CXX_FLAGS='+common,'-DCMAKE_EXE_LINKER_FLAGS=-Wl,-z,relro -Wl,-z,now','-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,relro -Wl,-z,now']
+ cmd=['/usr/bin/cmake','-G','Ninja','-S','/source','-B','/work/build','--debug-trycompile','--trace-expand','--trace-format=json-v1','--trace-redirect=/work/cmake-trace.fifo','-DPORT=GTK','-DCMAKE_BUILD_TYPE=Release','-DDEVELOPER_MODE=OFF','-DENABLE_BUBBLEWRAP_SANDBOX=ON','-DUSE_GTK4=OFF','-DENABLE_MINIBROWSER=OFF','-DCMAKE_INSTALL_PREFIX='+PREFIX,'-DLIB_INSTALL_DIR='+PREFIX+'/lib/x86_64-linux-gnu','-DLIBEXEC_INSTALL_DIR='+PREFIX+'/lib/x86_64-linux-gnu/webkit2gtk-4.1','-DCMAKE_INSTALL_RPATH='+PREFIX+'/lib/x86_64-linux-gnu','-DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF','-DCMAKE_SKIP_INSTALL_RPATH=OFF','-DCMAKE_EXPORT_COMPILE_COMMANDS=ON','-DCMAKE_C_COMPILER=/usr/bin/clang-19','-DCMAKE_CXX_COMPILER=/usr/bin/clang++-19','-DCMAKE_FIND_ROOT_PATH=/','-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=ONLY','-DCMAKE_PREFIX_PATH=/usr','-DCMAKE_SYSROOT=/','-DCMAKE_C_FLAGS_RELEASE=','-DCMAKE_CXX_FLAGS_RELEASE=','-DCMAKE_C_FLAGS='+common+' -Werror=implicit-function-declaration','-DCMAKE_CXX_FLAGS='+common,'-DCMAKE_EXE_LINKER_FLAGS=-Wl,-z,relro -Wl,-z,now','-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,relro -Wl,-z,now']
  from stream_trace import run_traced,require_complete
+ from trace_fixture import exercise
+ m.PHASE='exact-sdk-cmake-trace-regression'
+ fixture_src=m.WORK/'trace-fixture-source';fixture_src.mkdir()
+ fixture_work=m.WORK/'trace-fixture-work';fixture_work.mkdir()
+ (fixture_work/'home').mkdir();(fixture_work/'tmp').mkdir()
+ fixture_ns=Namespace(m,sdk,fixture_src,fixture_work)
+ m.emit(traceCollectorFixture=exercise(fixture_src,fixture_work,fixture_ns.argv,fixture_work,m.WORK/'trace-fixture.log',m.room,sdk/'usr'))
+ m.PHASE='actual-isolated-webkit-configure'
  obligations=json.loads((Path(__file__).parent/'deferred-cmake-obligations.json').read_text())
  summary=run_traced(ns.argv(cmd),fifo=execution/'cmake-trace.fifo',log=m.WORK/'isolated-webkit-cmake.log',obligations=obligations,mounts={'/source':source,'/usr':sdk/'usr','/work':execution},env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'},cwd=execution,timeout=min(900,max(1,m.DEADLINE-time.monotonic())),room=m.room)
  summary_bytes=json.dumps(summary,sort_keys=True).encode();require(len(summary_bytes)<=32*1024**2,'Summary serialization bound')
  (m.WORK/'actual-cmake-stream-summary.json').write_bytes(summary_bytes)
- m.emit(actualCmakeStream=summary)
+ m.emit(actualCmakeStream={**{k:summary[k] for k in ('complete','errors','exitCode','eof','processExited','events','unmatchedEvents','rawBytes','rawSha256','rejectedRecord')},'sourceCount':len(summary['sourceFiles']),'groupCount':len(summary['commandGroups']),'diagnosticTail':summary.get('diagnosticTail'),'summarySha256':hashlib.sha256(summary_bytes).hexdigest()})
  require_complete(summary)
  build=execution/'build'
  certificate=verify_generated_configure(summary,build,m.WORK/'isolated-webkit-cmake.log')
