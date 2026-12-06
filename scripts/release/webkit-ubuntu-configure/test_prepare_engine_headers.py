@@ -1,8 +1,9 @@
 import unittest
+import json
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from prepare_engine_headers import NEEDED, FORWARDING, COPY_PUBLIC, WORK_BUILD, direct_header_plan, compiler_dependencies, header_targets, stage_jsc_public_headers, JSC_INTERFACE
+from prepare_engine_headers import NEEDED, FORWARDING, COPY_PUBLIC, WORK_BUILD, direct_header_plan, compiler_dependencies, header_targets, stage_jsc_public_headers, JSC_INTERFACE, verify_resolved_dependencies, canonical_dependency
 
 class Contracts(unittest.TestCase):
     def test_picked_exact_public_headers_not_compilers(self):
@@ -61,3 +62,16 @@ class Contracts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'differs'):
                 stage_jsc_public_headers(source,root/'bad',lock)
             self.assertFalse((root/'bad').exists())
+
+    def test_normalization_and_physical_root_checks(self):
+        dep='/usr/lib/gcc/x86_64-linux-gnu/12/include/test.h'
+        self.assertEqual(canonical_dependency('//usr/lib/gcc/x86_64-linux-gnu/12/../12/include/test.h'),dep)
+        with self.assertRaisesRegex(ValueError,'escaped'):
+            canonical_dependency('/usr/../source/header.h')
+        with self.assertRaisesRegex(ValueError,'escaped'):
+            canonical_dependency('//usr/include/subdir/../webkitgtk-4.1/runtime/header.h')
+        src='/source/Source/WebKit/UIProcess/API/gtk/SomePublicHeader.h'
+        link='/work/build/WebKitGTK/Headers/webkit/SomePublicHeader.h'
+        self.assertEqual(verify_resolved_dependencies({link},json.dumps({link:src})),{'authenticated-webkit-source':1})
+        with self.assertRaisesRegex(ValueError,'crosses trusted origin'):
+            verify_resolved_dependencies({dep},json.dumps({dep:src}))

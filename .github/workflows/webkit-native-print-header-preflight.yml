@@ -15,8 +15,8 @@ jobs:
       github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
       github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
       !github.event.deleted && !github.event.forced &&
-      github.event.before == 'ccfe662b89a5e228903f0ca5b7cd12b1f64b7842' &&
-      startsWith(github.event.head_commit.message, '[webkit-native-print-jsc-public-headers-once]')
+      github.event.before == '703939af7a1096e8dff6d69b3883203c38fd1097' &&
+      startsWith(github.event.head_commit.message, '[webkit-native-print-dependency-provenance-once]')
     runs-on: ubuntu-26.04
     timeout-minutes: 35
     steps:
@@ -29,7 +29,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P HEAD)" = 'ccfe662b89a5e228903f0ca5b7cd12b1f64b7842'
+          test "$(git show -s --format=%P HEAD)" = '703939af7a1096e8dff6d69b3883203c38fd1097'
           test -z "$(git status --porcelain)"
           diff -u <(printf '%s\n' \
             $'M\t.github/workflows/webkit-native-print-header-preflight.yml' \

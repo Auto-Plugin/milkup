@@ -1,6 +1,8 @@
 """Admit only generated WebKit/JSC public headers and compile the QA helper early."""
 from pathlib import Path, PurePosixPath
 import hashlib
+import json
+import posixpath
 import re
 import shlex
 import sys
@@ -170,22 +172,53 @@ def stage_jsc_public_headers(source,dest,expected=JSC_PUBLIC):
             out.write(content)
         require(file_digest(d)==expected[name],'Staged JSC header changed')
 
+def dependency_class(path):
+    if path=='/work/print-probe.c':
+        return 'historical-fixture'
+    if path in {JSC_INTERFACE+name for name in JSC_PUBLIC}:
+        return 'matched-c-public-header'
+    if path.startswith('/work/build/'):
+        return 'generated-tree'
+    if path.startswith('/source/'):
+        return 'authenticated-webkit-source'
+    if path.startswith(('/usr/','/lib/','/lib64/')) and not re.search(
+            r'^/usr/(?:local/)?include/(?:webkit|javascriptcore|jsc)',path,re.I):
+        return 'authenticated-sdk'
+    return None
+
+def canonical_dependency(raw):
+    require(raw.startswith('/') and re.fullmatch(r'/[A-Za-z0-9_.+/\-]+',raw) and 2<=len(raw)<=500,
+            'Malformed compiler dependency path')
+    # Clang prefixes sysroot "/" to absolute search paths. Some routes emit
+    # redundant "/" and parents belonging to the same SDK/working mount.
+    canonical=posixpath.normpath('/'+raw.lstrip('/'))
+    first=raw.lstrip('/').split('/')[0]
+    require(first==canonical.split('/')[1] and dependency_class(canonical),
+            'Compiler dependency escaped signed or generated headers: '+raw[:160])
+    return canonical
+
 def compiler_dependencies(text):
     require(len(text.encode())<=2*1024**2,'Unexpected size of fixture dependency witness')
-    row=text.replace('\\\n',' ').split()
+    row=text.replace(chr(92)+chr(10),' ').split()
     require(row and row[0]=='/work/print-probe.o:','Unexpected dependency witness output')
-    paths=set(row[1:])
-    require(50<=len(paths)<=2400,'Unexpected dependency witness count')
-    for raw in paths:
-        p=PurePosixPath(raw)
-        require(p.is_absolute() and p.as_posix()==raw and '..' not in p.parts
-                and (raw=='/work/print-probe.c' or raw.startswith(('/work/build/','/source/','/usr/'))
-                     or raw in {JSC_INTERFACE+name for name in JSC_PUBLIC})
-                and not re.search(r'^/usr/include/(?:webkit|javascriptcore|jsc)',raw,re.I),
-                'Compiler dependency escaped signed or generated headers')
+    require(50<=len(row[1:])<=2400,'Unexpected dependency witness count')
+    paths={canonical_dependency(raw) for raw in row[1:]}
     require({*('/work/build/'+p for p in NEEDED),JSC_INTERFACE+'JSBase.h'}<=paths,
             'Native print probe did not include pinned headers')
     return paths
+
+def verify_resolved_dependencies(paths,text):
+    require(len(text.encode())<=2*1024**2,'Unexpected physical dependency report size')
+    report=json.loads(text)
+    require(type(report) is dict and set(report)==paths,'Physical compiler dependency report incomplete')
+    classes={}
+    for original,physical in report.items():
+        require(canonical_dependency(physical)==physical,'Noncanonical resolved dependency')
+        left,right=dependency_class(original),dependency_class(physical)
+        require(left==right or (left=='generated-tree' and right=='authenticated-webkit-source'),
+                'Dependency symbolic link crosses trusted origin: '+original[:160])
+        classes[right]=classes.get(right,0)+1
+    return classes
 
 
 def compile_fixture(m,ns,build,source,fixture):
@@ -224,9 +257,17 @@ def compile_fixture(m,ns,build,source,fixture):
             '-o','/work/print-probe.o'],'print-native-probe-object',65)
     dep=ns.execution/'print-probe.d'
     headers=compiler_dependencies(dep.read_text())
+    resolver=('import json, pathlib, sys; '
+              'p=[pathlib.Path(x) for x in sys.argv[1:]]; '
+              'assert all(x.is_file() for x in p); '
+              'print(json.dumps({str(x):str(x.resolve(strict=True)) for x in p}, sort_keys=True))')
+    resolved=ns.call(['/usr/bin/python3','-I','-B','-c',resolver,*sorted(headers)],
+                     'print-native-probe-physical-dependencies',35)
+    classes=verify_resolved_dependencies(headers,resolved)
     m.emit(status='passed-native-print-probe-public-header-compile-only',
            reviewedHeaders={p:file_digest(build/p) for p in NEEDED},headerPlanEdges=n,headerPlanSha256=receipt,
            fixtureSha256=file_digest(dest),staticJscPublicHeaders=JSC_PUBLIC,dependencyCount=len(headers),dependencyWitnessSha256=file_digest(dep),
+           verifiedDependencyClasses=classes,resolvedDependenciesSha256=hashlib.sha256(resolved.encode()).hexdigest(),
            objectSha256=file_digest(ns.execution/'print-probe.o'),
            fullEngine=False,nativePdfTested=False)
 
