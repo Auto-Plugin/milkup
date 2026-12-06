@@ -1,0 +1,52 @@
+name: Linux WebKit v2 patched print object compile probe (no release)
+run-name: Isolated WebKit 2.54.3 compile of patched print objects
+'on':
+  push:
+    branches: [v2]
+    paths: [.github/workflows/webkit-patched-print-objects.yml]
+permissions:
+  contents: read
+concurrency:
+  group: webkit-patched-print-objects-once
+  cancel-in-progress: false
+jobs:
+  configure:
+    if: >-
+      github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
+      github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
+      !github.event.deleted && !github.event.forced &&
+      github.event.before == '3cf1ee96205d6265bd1d26e025b84fdaa420e7fe' &&
+      startsWith(github.event.head_commit.message, '[webkit-patched-print-objects-once]')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the one-time diagnostic commit and file scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = '3cf1ee96205d6265bd1d26e025b84fdaa420e7fe'
+          test -z "$(git status --porcelain)"
+          diff -u <(printf '%s\n' \
+            $'A\t.github/workflows/webkit-patched-print-objects.yml' \
+            $'M\tscripts/release/webkit-ubuntu-configure/isolated_configure.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/object_compile_probe.py' \
+            $'M\tscripts/release/webkit-ubuntu-configure/run-rebased-sdk.py') \
+            <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
+      - name: Check trace protocol invariants and failure cases
+        shell: bash
+        working-directory: scripts/release/webkit-ubuntu-configure
+        run: python3 -B -m unittest -v test_trace_423
+      - name: Authenticate exact SDK, configure, and compile four patched WebCore objects
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/milkup-rebased-home"
+          env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+            HOME="$RUNNER_TEMP/milkup-rebased-home" TMPDIR="$RUNNER_TEMP" \
+            python3 -B scripts/release/webkit-ubuntu-configure/object_compile_probe.py \
+            "$RUNNER_TEMP/milkup-rebased-sdk"

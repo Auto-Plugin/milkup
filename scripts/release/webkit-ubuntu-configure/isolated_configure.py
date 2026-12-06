@@ -89,7 +89,7 @@ def map_receipt(receipt,sdk,inventory):
  exe=Gate(sdk,inventory).target(receipt['executable']);require(digest(exe) in receipt['maps'].values(),'Executable not in actual mappings')
  return len(paths)
 
-def run_pipeline(m,sdk,source):
+def run_pipeline(m,sdk,source,after_resource=None):
  execution=m.WORK/'execution';execution.mkdir();(execution/'home').mkdir();(execution/'tmp').mkdir()
  # Mountpoints must exist before the SDK root is read-only. These are owned
  # empty directories, not package scripts or host filesystem modifications.
@@ -152,6 +152,7 @@ def run_pipeline(m,sdk,source):
  resource=build/TARGET;require(resource.is_file() and resource.stat().st_size>1000,'Real generated resource required')
  m.emit(status='passed-isolated-Ubuntu-configure-and-four-resource-commands-only',resourceBytes=resource.stat().st_size,resourceSha256=digest(resource),commandCount=contract['commands'],commandSha256=contract['sha256'],fullEngine=False,installed=False,nativeAcceptance=False,releaseReady=False)
 
+ if after_resource is not None:after_resource(m,ns,build,source,certificate)
 
 def verify_generated_configure(summary,build,log):
  from stream_trace import require_complete
