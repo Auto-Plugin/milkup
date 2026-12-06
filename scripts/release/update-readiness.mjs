@@ -1,11 +1,42 @@
 import assert from 'node:assert/strict'
 import { createHash, createPublicKey, verify } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { lstat, open, readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const MAX_MANIFEST = 256 * 1024
-const MAX_PACKAGE = 256 * 1024 * 1024
+export const MAX_MANIFEST = 256 * 1024
+export const MAX_PACKAGE = 256 * 1024 * 1024
+
+export async function readBoundedReleaseFile(file, maximum, label) {
+  const stat = await lstat(file)
+  assert.ok(
+    stat.isFile() && !stat.isSymbolicLink() && stat.size > 0,
+    label + ' must be a regular nonempty file',
+  )
+  assert.ok(stat.size <= maximum, label + ' exceeds the ' + maximum + '-byte application limit')
+  const handle = await open(file, 'r')
+  try {
+    const opened = await handle.stat()
+    assert.ok(
+      opened.isFile() &&
+        opened.dev === stat.dev &&
+        opened.ino === stat.ino &&
+        opened.size === stat.size,
+      label + ' changed before it could be read',
+    )
+    const bytes = Buffer.alloc(opened.size)
+    for (let offset = 0; offset < bytes.length;) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset)
+      assert.ok(bytesRead > 0, label + ' was truncated while reading')
+      offset += bytesRead
+    }
+    const { bytesRead } = await handle.read(Buffer.alloc(1), 0, 1, bytes.length)
+    assert.equal(bytesRead, 0, label + ' grew while reading')
+    return bytes
+  } finally {
+    await handle.close()
+  }
+}
 function base64(value) {
   assert.equal(typeof value, 'string', 'Expected base64 string')
   const bytes = Buffer.from(value, 'base64')
@@ -216,9 +247,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     console.log(
       JSON.stringify(
         checkSignedRelease(
-          await readFile(args[1]),
+          await readBoundedReleaseFile(args[1], MAX_MANIFEST, 'Signed manifest'),
           config,
-          await readFile(args[2]),
+          await readBoundedReleaseFile(args[2], MAX_PACKAGE, 'Updater package'),
           args[3],
           version,
         ),

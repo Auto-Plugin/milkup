@@ -1,14 +1,43 @@
 import assert from 'node:assert/strict'
 import { signedFixture } from './test-support/signing-fixture.mjs'
+import { fileURLToPath } from 'node:url'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { candidateConfig, extractPngIcon, variants } from './build-candidate.mjs'
-import { checkChannel, checkSignedRelease, verifyMinisign } from './update-readiness.mjs'
+import {
+  MAX_PACKAGE,
+  checkChannel,
+  checkSignedRelease,
+  readBoundedReleaseFile,
+  verifyMinisign,
+} from './update-readiness.mjs'
 
 const fixture = JSON.parse(
   await readFile(new URL('../../tests/fixtures/updates/signed-manifest.json', import.meta.url)),
 )
 const empty = { channel: 'beta', endpoints: [], publicKey: null }
+test('Windows direct offline distribution does not raise the app update byte limit', async () => {
+  assert.equal(MAX_PACKAGE, 268435456)
+  const f = signedFixture()
+  assert.throws(
+    () =>
+      checkSignedRelease(
+        f.envelope(),
+        f.config,
+        { length: MAX_PACKAGE + 1 },
+        'windows-x86_64',
+        f.version,
+        1500,
+      ),
+    /Package exceeds application limit/,
+  )
+  const small = fileURLToPath(new URL('./test-support/signing-fixture.mjs', import.meta.url))
+  await assert.rejects(
+    readBoundedReleaseFile(small, 8, 'Updater package'),
+    /Updater package exceeds the 8-byte application limit/,
+  )
+})
+
 test('unconfigured candidate is explicit, never production-ready', () => {
   assert.deepEqual(checkChannel(empty), { configured: false, channel: 'beta' })
   assert.throws(() => checkChannel(empty, { requireConfigured: true }), /not configured/)

@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { lstat, mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { checkChannel, checkSignedRelease, recoveryVersionRelation } from './update-readiness.mjs'
+import {
+  MAX_MANIFEST,
+  MAX_PACKAGE,
+  checkChannel,
+  checkSignedRelease,
+  readBoundedReleaseFile,
+  recoveryVersionRelation,
+} from './update-readiness.mjs'
 
 const target = 'windows-x86_64'
 export function verifyRecoveryCandidate(envelope, config, installer, installedVersion, now) {
@@ -174,16 +181,6 @@ export function inspectWindowsInstaller(file) {
   )
 }
 
-async function boundedFile(file, maximum) {
-  const stat = await lstat(file)
-  assert.ok(
-    stat.isFile() && !stat.isSymbolicLink() && stat.size > 0 && stat.size <= maximum,
-    'Input must be a bounded regular file',
-  )
-  const bytes = await readFile(file)
-  assert.ok(bytes.length <= maximum, 'Input grew beyond limit')
-  return bytes
-}
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const [envelopePath, installerPath, installedVersion, output, ...rest] = process.argv.slice(2)
   assert.ok(
@@ -197,8 +194,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   )
   const config = JSON.parse(await boundedFile('release/update-channel.json', 16384))
   const receipt = await prepareRecoveryKit({
-    envelope: await boundedFile(envelopePath, 256 * 1024),
-    installer: await boundedFile(installerPath, 256 * 1024 * 1024),
+    envelope: await readBoundedReleaseFile(envelopePath, MAX_MANIFEST, 'Signed manifest'),
+    installer: await readBoundedReleaseFile(installerPath, MAX_PACKAGE, 'Recovery installer'),
     config,
     installedVersion,
     output: path.resolve(output),
