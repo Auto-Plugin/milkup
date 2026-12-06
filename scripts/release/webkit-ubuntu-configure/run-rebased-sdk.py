@@ -109,7 +109,7 @@ def lock():
     return plan
 
 
-def sdk_inputs(plan):
+def sdk_inputs(plan, *, extra_plan_sha=None):
     seen = set()
     for suite, (host, release_sha) in RELEASES.items():
         base = f'{SNAPSHOT}dists/{suite}/'
@@ -134,7 +134,8 @@ def sdk_inputs(plan):
                 assert q['package'] not in seen
                 seen.add(q['package'])
     assert seen == {q['package'] for q in plan}, 'Index identities do not cover the SDK lock'
-    m.emit(verifiedSdkPackages=len(seen), sdkRebased=True, planSha256=LOCK_SHA)
+    m.emit(verifiedSdkPackages=len(seen), sdkRebased=True, planSha256=LOCK_SHA,
+           supplementalQaPlanSha256=extra_plan_sha)
 
 
 def webkit_input():
@@ -158,7 +159,7 @@ def webkit_input():
     return DEBIAN+selected[0]['Directory']+'/'+name, entry
 
 
-def run(work, after_resource=None):
+def run(work, after_resource=None, *, qa_plan=None, qa_plan_sha=None):
     assert os.geteuid() != 0 and os.uname().machine == 'x86_64'
     osr = dict(s.split('=', 1) for s in Path('/etc/os-release').read_text().splitlines() if '=' in s)
     assert osr['ID'].strip('"') == 'ubuntu' and osr['VERSION_ID'].strip('"') == '26.04'
@@ -176,7 +177,14 @@ def run(work, after_resource=None):
           'stock-ordinary-user-namespace', 15)
     m.PHASE = 'authenticated-inputs'
     plan = lock()
-    sdk_inputs(plan)
+    if qa_plan is not None:
+        assert isinstance(qa_plan, list) and len(qa_plan) == 16
+        assert isinstance(qa_plan_sha, str) and re.fullmatch('[a-f0-9]{64}', qa_plan_sha)
+        assert not {q['package'] for q in plan} & {q['package'] for q in qa_plan}
+        plan = [*plan, *qa_plan]
+    else:
+        assert qa_plan_sha is None
+    sdk_inputs(plan, extra_plan_sha=qa_plan_sha)
     source_url, source_entry = webkit_input()
     assert m.sha(m.D/'normal-path-2.54.3.patch') == m.PATCH
     m.PHASE = 'sdk-download'

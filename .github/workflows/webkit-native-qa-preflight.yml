@@ -1,0 +1,62 @@
+name: Linux native PDF testing tools preflight (no release)
+run-name: Authenticated GTK/Xvfb/CJK/PDF toolchain control
+'on':
+  push:
+    branches: [v2]
+    paths: [.github/workflows/webkit-native-qa-preflight.yml]
+permissions:
+  contents: read
+concurrency:
+  group: linux-native-qa-preflight-once
+  cancel-in-progress: false
+jobs:
+  qa:
+    if: >-
+      github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
+      github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
+      !github.event.deleted && !github.event.forced &&
+      github.event.before == '8177834c963a33dafc3621020edd9d9a54b1b703' &&
+      startsWith(github.event.head_commit.message, '[linux-native-qa-preflight-once]')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the exact diagnostic change scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = '8177834c963a33dafc3621020edd9d9a54b1b703'
+          test -z "$(git status --porcelain)"
+          python3 - <<'PY'
+          import subprocess
+          p = "scripts/release/webkit-ubuntu-configure/"
+          expected = {
+              "A\t.github/workflows/webkit-native-qa-preflight.yml",
+              "A\t"+p+"engine-qa-proposed-lock.json",
+              "A\t"+p+"gtk-pdf-toolchain-preflight.c",
+              "A\t"+p+"native_qa_preflight.py",
+              "M\t"+p+"run-rebased-sdk.py",
+              "A\t"+p+"verify-toolchain-fixture.py",
+          }
+          actual = subprocess.check_output(["git","diff-tree","--no-commit-id","--name-status",
+                                           "--no-renames","-r","HEAD"],text=True).splitlines()
+          assert len(actual)==len(expected) and set(actual)==expected
+          PY
+      - name: Verify supplemental lock and existing trace contracts
+        working-directory: scripts/release/webkit-ubuntu-configure
+        run: |
+          python3 -B native_qa_preflight.py --lock-only
+          python3 -B -m unittest -v test_trace_423
+      - name: Authenticate inputs then run one isolated GTK/Pango/Cairo PDF control
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/milkup-qa-home"
+          env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+            HOME="$RUNNER_TEMP/milkup-qa-home" TMPDIR="$RUNNER_TEMP" \
+            python3 -B scripts/release/webkit-ubuntu-configure/native_qa_preflight.py \
+            "$RUNNER_TEMP/milkup-native-qa"
