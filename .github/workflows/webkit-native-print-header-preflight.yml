@@ -15,8 +15,8 @@ jobs:
       github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
       github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
       !github.event.deleted && !github.event.forced &&
-      github.event.before == 'fc101bae60ea8c7205d6bd6daf4bcf9c515beff9' &&
-      startsWith(github.event.head_commit.message, '[webkit-native-print-headers-once]')
+      github.event.before == 'c4ac16dbb88d11699b5ef0c01f925896bbee8855' &&
+      startsWith(github.event.head_commit.message, '[webkit-native-print-direct-headers-once]')
     runs-on: ubuntu-26.04
     timeout-minutes: 35
     steps:
@@ -29,13 +29,12 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P HEAD)" = 'fc101bae60ea8c7205d6bd6daf4bcf9c515beff9'
+          test "$(git show -s --format=%P HEAD)" = 'c4ac16dbb88d11699b5ef0c01f925896bbee8855'
           test -z "$(git status --porcelain)"
           diff -u <(printf '%s\n' \
-            $'A\t.github/workflows/webkit-native-print-header-preflight.yml' \
-            $'A\tscripts/release/webkit-ubuntu-configure/prepare_engine_headers.py' \
-            $'A\tscripts/release/webkit-ubuntu-configure/print-probe.c' \
-            $'A\tscripts/release/webkit-ubuntu-configure/test_prepare_engine_headers.py') \
+            $'M\t.github/workflows/webkit-native-print-header-preflight.yml' \
+            $'M\tscripts/release/webkit-ubuntu-configure/prepare_engine_headers.py' \
+            $'M\tscripts/release/webkit-ubuntu-configure/test_prepare_engine_headers.py') \
             <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
           printf '%s  %s\n' \
             cdccb19d86a71290df04b4b62daa29f5003780bdee99b2fc1d6bd23d3e2edae0 \

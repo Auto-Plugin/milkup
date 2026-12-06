@@ -24,42 +24,115 @@ HEADER_OPTIONS=['-I/work/build/WebKitGTK/DerivedSources','-I/work/build/WebKitGT
                 '-I/work/build/WebKitGTK/Headers/webkitgtk-web-process-extension',
                 '-I/work/build/JavaScriptCoreGLib/DerivedSources',
                 '-I/work/build/JavaScriptCoreGLib/Headers']
-ALLOWED_AUX=('WebKit-fake-api-headers','JSC-fake-api-headers')
+FORWARDING={
+    'JavaScriptCoreGLib/Headers/jsc':'/source/Source/JavaScriptCore/API/glib',
+    'WebKitGTK/Headers/webkit':'/source/Source/WebKit/UIProcess/API/gtk',
+}
+WORK_BUILD='/work/build/'
+GENERATOR='/source/Source/WebKit/Scripts/glib/generate-api-header.py'
+ENUM_OUTPUTS={'/work/build/WebKitGTK/DerivedSources/webkit/WebKitEnumTypes.h',
+              '/work/build/WebKitGTK/DerivedSources/webkit/WebKitEnumTypes.cpp'}
+COPY_PUBLIC=('/work/build/WebKitGTK/DerivedSources/webkit/webkit.h',
+             '/work/build/WebKitGTK/DerivedSources/webkit2/webkit2.h')
 FIXTURE_SHA='cdccb19d86a71290df04b4b62daa29f5003780bdee99b2fc1d6bd23d3e2edae0'
 
 
 def header_targets(result):
-    require(len(result.encode())<=16*1024**2,'Unexpectedly large Ninja graph metadata')
+    require(len(result.encode())<=8*1024**2,'Unexpectedly large Ninja graph metadata')
     generated=set()
-    aux=set()
+    links=set()
     for line in result.splitlines():
         name,sep,kind=line.rpartition(': ')
-        if not sep: continue
-        if kind=='phony' and name in ALLOWED_AUX:
-            aux.add(name)
-        if name.startswith(DIRECTORIES) and re.fullmatch(r'[A-Za-z0-9_.+/\-]+[.]h',name):
-            if kind=='CUSTOM_COMMAND':
-                p=PurePosixPath(name)
-                require('..' not in p.parts and p.as_posix()==name,'Noncanonical header graph target')
+        if not sep or kind!='CUSTOM_COMMAND':
+            continue
+        if name in FORWARDING:
+            links.add(name)
+        if ((name.startswith((DIRECTORIES[0],DIRECTORIES[2]))
+                and re.fullmatch(r'[A-Za-z0-9_.+/\-]+[.]h',name)) or name==COPY_PUBLIC[1].removeprefix(WORK_BUILD)):
+            p=PurePosixPath(name)
+            require('..' not in p.parts and p.as_posix()==name,'Noncanonical header graph target')
+            if 'WebKitWebProcessEnumTypes.h' not in name:
                 generated.add(name)
-    require(set(ALLOWED_AUX)==aux and set(NEEDED)<=generated and 30<=len(generated)<=240,
+    require(set(FORWARDING)==links and set(NEEDED)<=generated and 30<=len(generated)<=240,
             'Expected GTK3 public-header targets missing')
-    return [*sorted(generated),*ALLOWED_AUX]
+    return sorted(generated|links)
 
+def path_from(v,roots,suffix):
+    p=PurePosixPath(v)
+    return v.startswith(roots) and v.endswith(suffix) and p.as_posix()==v and '..' not in p.parts
 
-def admit_header_dry(raw):
-    lines=raw.splitlines()
-    require(lines and lines[0].startswith("ninja: Entering directory"),'Unexpected target build root')
-    total=len(lines)-1
-    require(1<=total<=340,'Header-only phase has unexpected command count')
-    for i,line in enumerate(lines[1:],1):
-        row=re.fullmatch(r'\[(\d+)/(\d+)\] (.+)',line)
-        require(row and (int(row[1]),int(row[2]))==(i,total),'Malformed Ninja dry report')
-        cmd=row[3]
-        require(cmd.startswith('Generating ') and not re.search(
-            r'cmake_install|cmake --regenerate|\.cpp\.o\b|\.c\.o\b|\.so\.[0-9]',cmd),
-            'Non-header build command detected before full runtime admission')
-    return total
+def direct_header_plan(text,targets):
+    require(len(text.encode())<=3*1024**2,'Unexpected direct command listing size')
+    passes=[[],[],[],[]]
+    outputs=set()
+    target_set={WORK_BUILD+p for p in targets}
+    for raw in text.splitlines():
+        def check(condition,why):
+            tag=hashlib.sha256(raw.encode()).hexdigest()[:16]
+            preview=re.sub(r'[^A-Za-z0-9_/ .:+\-=]', '?', raw[:176])
+            require(condition,f'{why}; direct-line:{tag} prefix:{preview}')
+        check(len(raw)<=180000 and not any(c in raw for c in ('`','$',';','\r','<','*','?')),
+                'Unsupported header shell token')
+        x=shlex.split(raw)
+        check(len(x)>=5 and x[0]=='cd' and x[1] in ('/work/build/Source/WebKit','/work/build/Source/JavaScriptCore')
+                and x[2]=='&&','Unexpected generated header working directory')
+        a=x[3:]
+        if a[0] in ('ln','/usr/bin/ln'):
+            check(len(a)==6 and a[1:4]==['-n','-s','-f']
+                    and a[5].startswith(WORK_BUILD) and FORWARDING.get(a[5][len(WORK_BUILD):])==a[4],
+                    'Unexpected header forwarding link')
+            out={a[5]}
+            phase=0
+        elif len(a)>=7 and a[1]==GENERATOR:
+            check(a[0] in ('/usr/bin/python3','/usr/bin/python3.14') and a[2]=='GTK'
+                    and path_from(a[3],('/source/Source/WebKit/','/source/Source/JavaScriptCore/API/glib/'),'.h.in')
+                    and a[4] in target_set and PurePosixPath(a[3]).name==PurePosixPath(a[4]).name+'.in'
+                    and a[5]=='/usr/bin/unifdef'
+                    and all(re.fullmatch(r'-D[A-Z0-9_]+=[01]',t) for t in a[6:]),
+                    'Unexpected public API header generator')
+            out={a[4]}
+            phase=1
+        elif a[:3]==['/usr/bin/cmake','-E','copy']:
+            check(tuple(a[3:])==COPY_PUBLIC,'Unexpected GTK3 compatibility header copy')
+            out={a[4]}
+            phase=3
+        else:
+            # The two enum file products use the exact upstream pipeline. Do
+            # not admit other commands, executable files or a generic shell.
+            parts=[]
+            while a:
+                cut=a.index('&&') if '&&' in a else len(a)
+                parts.append(a[:cut])
+                a=a[cut+1:]
+            check(len(parts)==2,'Unsupported non-template header generator')
+            out=set()
+            for seg in parts:
+                check(len(seg)>=9 and seg[0] in ('glib-mkenums','/usr/bin/glib-mkenums') and seg[1]=='--template',
+                        'Unexpected enum tool')
+                src=seg[2]
+                check(src in {'/source/Source/WebKit/UIProcess/API/gtk/WebKitEnumTypesGtk3.h.in',
+                                '/source/Source/WebKit/UIProcess/API/gtk/WebKitEnumTypes.cpp.in'},
+                        'Unexpected enum template')
+                stop=seg.index('|') if '|' in seg else -1
+                input_paths=seg[3:stop]
+                check(stop>3 and all(path_from(p,('/source/Source/WebKit/','/work/build/WebKitGTK/DerivedSources/webkit/'),'.h')
+                                       for p in input_paths),'Invalid enum header inputs')
+                want=['|','sed','s/web_kit/webkit/']
+                if src.endswith('.h.in'):
+                    want+=['|','sed','s/WEBKIT_TYPE_KIT/WEBKIT_TYPE/']
+                check(seg[stop:-2]==want and seg[-2]=='>' and
+                        seg[-1]==('/work/build/WebKitGTK/DerivedSources/webkit/WebKitEnumTypes.h'
+                                  if src.endswith('.h.in') else '/work/build/WebKitGTK/DerivedSources/webkit/WebKitEnumTypes.cpp'),
+                        'Unexpected enum transform or output')
+                out.add(seg[-1])
+            check(out==ENUM_OUTPUTS,'Both exact enum outputs required')
+            phase=2
+        check(not out & outputs and out<=target_set|ENUM_OUTPUTS,
+                'Unexpected or duplicate generated header output')
+        outputs.update(out)
+        passes[phase].append(raw)
+    require(target_set<=outputs and all(passes),'Direct header plan incomplete')
+    return [cmd for group in passes for cmd in group]
 
 
 def compiler_dependencies(text):
@@ -85,9 +158,16 @@ def compile_fixture(m,ns,build,fixture):
             'Unexpected existing or changed fixture')
     ninja=['/usr/bin/ninja','-C','/work/build']
     targets=header_targets(ns.call([*ninja,'-t','targets','all'],'print-headers-target-map',40))
-    dry=ns.call([*ninja,'-n',*targets],'print-headers-dry',40)
-    n=admit_header_dry(dry)
-    ns.call([*ninja,'-j2',*targets],'print-headers-generate',120)
+    direct=ns.call([*ninja,'-t','commands','-s',*targets],'print-headers-direct-generated-commands',40)
+    plan=direct_header_plan(direct,targets)
+    n=len(plan)
+    receipt=hashlib.sha256(('\n'.join(plan)+'\n').encode()).hexdigest()
+    m.emit(stage='admitted-exact-generated-header-only-plan',targetCount=len(targets),
+           commandCount=n,commandSha256=receipt,fullEngine=False)
+    script=ns.execution/'print-headers-only.sh'
+    with script.open('x') as stream:
+        stream.write('set -eu\n'+'\n'.join(plan)+'\n')
+    ns.call(['/bin/sh','/work/print-headers-only.sh'],'print-headers-generate',120)
     for rel in NEEDED:
         path=build/rel
         require(path.is_file() and path.resolve().is_relative_to(build)
@@ -107,7 +187,7 @@ def compile_fixture(m,ns,build,fixture):
     dep=ns.execution/'print-probe.d'
     headers=compiler_dependencies(dep.read_text())
     m.emit(status='passed-native-print-probe-public-header-compile-only',
-           reviewedHeaders={p:file_digest(build/p) for p in NEEDED},headerPlanEdges=n,
+           reviewedHeaders={p:file_digest(build/p) for p in NEEDED},headerPlanEdges=n,headerPlanSha256=receipt,
            fixtureSha256=file_digest(dest),dependencyCount=len(headers),dependencyWitnessSha256=file_digest(dep),
            objectSha256=file_digest(ns.execution/'print-probe.o'),
            fullEngine=False,nativePdfTested=False)
