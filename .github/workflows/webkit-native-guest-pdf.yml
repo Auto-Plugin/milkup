@@ -7,7 +7,7 @@ run-name: Build and prove same-run WebKit PDF in a disposable offline guest
 permissions:
   contents: read
 concurrency:
-  group: webkit-native-print-typed-failure-once
+  group: webkit-native-print-gles-phases-once
   cancel-in-progress: false
 jobs:
   native-pdf:
@@ -15,8 +15,8 @@ jobs:
       github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
       github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
       !github.event.deleted && !github.event.forced &&
-      github.event.before == '39716622f9ea423d1ef606ff30579f9e9d1a8526' &&
-      startsWith(github.event.head_commit.message, '[webkit-native-print-typed-failure-once]')
+      github.event.before == '788e5f1adf80d62577dc1364362ce2888e515807' &&
+      startsWith(github.event.head_commit.message, '[webkit-native-print-gles-phases-once]')
     runs-on: ubuntu-26.04
     timeout-minutes: 235
     steps:
@@ -30,14 +30,17 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P HEAD)" = 39716622f9ea423d1ef606ff30579f9e9d1a8526
+          test "$(git show -s --format=%P HEAD)" = 788e5f1adf80d62577dc1364362ce2888e515807
           test -z "$(git status --porcelain)"
           diff -u <(printf '%s\n' \
             $'M\t.github/workflows/webkit-native-guest-pdf.yml' \
             $'M\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/engine_pdf_witness.py' \
-            $'M\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/run_print_in_guest.py' \
-            $'A\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/test_run_print_in_guest.py' \
-            $'M\tscripts/release/webkit-ubuntu-configure/native-pdf/guest/runner_qemu_guest.py') \
+            $'M\tscripts/release/webkit-ubuntu-configure/native-pdf/guest/apply_guest_exact_packages.py' \
+            $'M\tscripts/release/webkit-ubuntu-configure/native-pdf/guest/make_guest_package_install_seed.py' \
+            $'M\tscripts/release/webkit-ubuntu-configure/native-pdf/inputs/approved-apt-resolved.json' \
+            $'M\tscripts/release/webkit-ubuntu-configure/native-pdf/same_run_aux_archives.py' \
+            $'M\tscripts/release/webkit-ubuntu-configure/print-probe.c' \
+            $'M\tscripts/release/webkit-ubuntu-configure/run-native-guest-pdf.py') \
             <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
       - name: Validate non-execution controls before downloading runtime inputs
         shell: bash

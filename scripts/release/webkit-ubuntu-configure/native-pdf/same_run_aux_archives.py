@@ -7,12 +7,12 @@ import json
 import os
 import re
 
-GUEST_PLAN_SHA="0e11e28a0f3f09913a70793c16ef1503d2ad7bfe6d230825c66c77d230b5cc84"
+GUEST_PLAN_SHA="337f4f5031eeb3468bc4ca7ecf9c678e9c8e9cf15ac30a433b8449980f616bb9"
 QEMU_PLAN_SHA="e8a12cf9b3771fbf86ecb26bc939fe82a131bc4725411deb4b42cb76d5e6cd8e"
 
 
 def archive_rows(data, *, guest):
-    assert len(data)==(242 if guest else 113)
+    assert len(data)==(243 if guest else 113)
     by_key={}
     for r in data:
         tag=(r["package"],r["version"],r["architecture"])
@@ -70,7 +70,7 @@ def stage(rebased,m,guest_plan,qemu_plan):
     assert gd["changedGuest"] is False and qd["installed"] is False
     guests=archive_rows(gd["packages"],guest=True)
     tools=archive_rows(qd["packages"],guest=False)
-    assert sum(x[1] for x in guests.values())==193142436
+    assert sum(x[1] for x in guests.values())==193159894
     assert sum(x[1] for x in tools.values())==48014116
     assert all(guests[k]==tools[k] for k in guests.keys()&tools.keys())
     needed=guests|tools

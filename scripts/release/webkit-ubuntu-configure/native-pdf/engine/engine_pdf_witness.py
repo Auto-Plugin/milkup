@@ -145,7 +145,15 @@ def run(sample,directory,expected):
                 with log_file.open('rb') as witness_log:
                     witness_log.seek(max(0,log_file.stat().st_size-630))
                     snippet=witness_log.read(630).decode(errors='replace')
-                raise ValueError(f'{sample}: actual WebKit print failed or timed out (status={helper.poll()}): {snippet}')
+                phases=set()
+                with log_file.open('rb') as witness_log:
+                    if log_file.stat().st_size<=512*1024:
+                        phase_stream=witness_log.read(512*1024)
+                        phases=set(re.findall(rb'^NATIVE_PRINT_PHASE ([a-z-]{1,32})$',phase_stream,re.M))
+                approved=[b'load-submit',b'load-started',b'load-committed',b'load-finished',
+                          b'load-failed',b'web-process-terminated',b'print-submit',b'print-failed',b'print-finished']
+                bounded=','.join(p.decode('ascii') for p in approved if p in phases)
+                raise ValueError(f'{sample}: actual WebKit print failed or timed out (status={helper.poll()} phases={bounded}): {snippet}')
         finally:
             if helper.poll() is None:
                 helper.terminate()

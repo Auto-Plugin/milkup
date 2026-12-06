@@ -16,10 +16,10 @@ def make(work,nonce,gtk_control=False,*,archive_input=None):
     assert archives_input.resolve()==archives_input and archives_input.is_dir()
     plan=archives_input/'approved-apt-resolved.json';receipt=archives_input/'verified-archives-summary.json'
     r=json.loads(receipt.read_text())
-    assert r['inputPlanSha256']==sha(plan) and r['status']=='read-only-guest-archives-verified' and r['count']==242
+    assert r['inputPlanSha256']==sha(plan) and r['status']=='read-only-guest-archives-verified' and r['count']==243
     assert r['archiveBytes']<300*1024**2 and r['installed'] is False
     want=json.loads(plan.read_text())
-    assert len(want['packages'])==242
+    assert len(want['packages'])==243
     (work/'seed').mkdir(mode=0o700)
     (work/'payload').mkdir(mode=0o755)
     archives=work/'payload'/'verified-archives'

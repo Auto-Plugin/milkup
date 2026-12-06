@@ -7,22 +7,39 @@ static int outcome = 1;
 static gboolean print_failed = FALSE;
 static const char *destination;
 static const char *maps_path;
+static const char *last_phase = "startup";
+static void mark_phase(const char *phase) {
+    last_phase = phase;
+    fprintf(stderr, "NATIVE_PRINT_PHASE %s\n", phase);
+    fflush(stderr);
+}
 static gboolean expired(gpointer unused) {
-    (void)unused; fprintf(stderr, "BOUNDED_PRINT_TIMEOUT\n"); gtk_main_quit(); return G_SOURCE_REMOVE;
+    (void)unused; fprintf(stderr, "BOUNDED_PRINT_TIMEOUT last=%s\n", last_phase); fflush(stderr); gtk_main_quit(); return G_SOURCE_REMOVE;
 }
 static void failed(WebKitPrintOperation *op, GError *error, gpointer unused) {
-    (void)op; (void)unused; print_failed = TRUE; fprintf(stderr, "PRINT_FAILED: %s\n", error->message);
+    (void)op; (void)unused; mark_phase("print-failed"); print_failed = TRUE; fprintf(stderr, "PRINT_FAILED: %s\n", error->message);
 }
 static void finished(WebKitPrintOperation *op, gpointer unused) {
-    (void)op; (void)unused;
+    (void)op; (void)unused; mark_phase("print-finished");
     if (!print_failed && g_file_test(destination, G_FILE_TEST_IS_REGULAR)) outcome = 0;
     gtk_main_quit();
 }
 static void terminated(WebKitWebView *view, WebKitWebProcessTerminationReason reason, gpointer unused) {
-    (void)view; (void)unused; fprintf(stderr, "WEB_PROCESS_TERMINATED: %d\n", reason); gtk_main_quit();
+    (void)view; (void)unused; mark_phase("web-process-terminated"); fprintf(stderr, "WEB_PROCESS_TERMINATED: %d\n", reason); gtk_main_quit();
+}
+static gboolean load_failed(WebKitWebView *view, WebKitLoadEvent phase, const char *uri,
+                            GError *error, gpointer unused) {
+    (void)view; (void)uri; (void)error; (void)unused;
+    mark_phase("load-failed");
+    fprintf(stderr, "NATIVE_PRINT_LOAD_FAILURE event=%d\n", phase);
+    fflush(stderr); gtk_main_quit(); return TRUE;
 }
 static void loaded(WebKitWebView *view, WebKitLoadEvent event, gpointer unused) {
-    (void)unused; if (event != WEBKIT_LOAD_FINISHED) return;
+    (void)unused;
+    if (event == WEBKIT_LOAD_STARTED) mark_phase("load-started");
+    if (event == WEBKIT_LOAD_COMMITTED) mark_phase("load-committed");
+    if (event != WEBKIT_LOAD_FINISHED) return;
+    mark_phase("load-finished");
     gchar *maps = NULL; gsize length = 0;
     if (!g_file_get_contents("/proc/self/maps", &maps, &length, NULL) ||
         !g_file_set_contents(maps_path, maps, (gssize)length, NULL)) { gtk_main_quit(); g_free(maps); return; }
@@ -44,6 +61,7 @@ static void loaded(WebKitWebView *view, WebKitLoadEvent event, gpointer unused) 
     webkit_print_operation_set_page_setup(op, page);
     g_signal_connect(op, "failed", G_CALLBACK(failed), NULL);
     g_signal_connect(op, "finished", G_CALLBACK(finished), NULL);
+    mark_phase("print-submit");
     webkit_print_operation_print(op);
     g_free(uri); gtk_paper_size_free(paper); g_object_unref(page); g_object_unref(settings);
 }
@@ -61,9 +79,11 @@ int main(int argc, char **argv) {
     webkit_settings_set_enable_javascript(webkit_web_view_get_settings(WEBKIT_WEB_VIEW(view)), FALSE);
     gtk_container_add(GTK_CONTAINER(window), view); gtk_window_set_default_size(GTK_WINDOW(window), 800, 900);
     g_signal_connect(view, "load-changed", G_CALLBACK(loaded), NULL);
+    g_signal_connect(view, "load-failed", G_CALLBACK(load_failed), NULL);
     g_signal_connect(view, "web-process-terminated", G_CALLBACK(terminated), NULL);
     gtk_widget_show_all(window); g_timeout_add_seconds(45, expired, NULL);
     printf("SANDBOX_ENABLED pid=%d\n", getpid()); fflush(stdout);
+    mark_phase("load-submit");
     webkit_web_view_load_html(WEBKIT_WEB_VIEW(view), html, "https://example.invalid/");
     gtk_main(); gtk_widget_destroy(window); g_object_unref(context); g_free(html); return outcome;
 }

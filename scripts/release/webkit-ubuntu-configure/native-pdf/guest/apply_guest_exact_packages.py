@@ -72,7 +72,7 @@ def main():
     assert desired['scope']=='verified-guest-snapshot-apt-simulation-only' and desired['changedGuest'] is False
     assert desired['stockGuestStatusSha']==initial==BASE_EXPECTED_STATUS,'Incorrect guest base package state'
     rows=desired['packages']
-    assert len(rows)==242 and len({o['file'] for o in rows})==242
+    assert len(rows)==243 and len({o['file'] for o in rows})==243
     assert {o['file'] for o in rows}=={x.name for x in PKG.iterdir()}
     options={}
     for o in rows:

@@ -64,8 +64,8 @@ def same_run(rebased, m, ns, build, source, certificate):
     os.link(guest_plan,bonded/"approved-apt-resolved.json")
     archives.rename(bonded/"verified-archives")
     write_new(bonded/"verified-archives-summary.json",{
-        "status":"read-only-guest-archives-verified","count":242,
-        "archiveBytes":193142436,"inputPlanSha256":GUEST_PLAN_SHA,"installed":False,
+        "status":"read-only-guest-archives-verified","count":243,
+        "archiveBytes":193159894,"inputPlanSha256":GUEST_PLAN_SHA,"installed":False,
     })
     def seal(work, nonce):
         make_package_seed(work,nonce,archive_input=bonded)
