@@ -1,13 +1,13 @@
 name: Isolated Windows v2 in-app upgrade (no release)
-run-name: Test-only Windows upgrade from exact f356161a source
+run-name: Test-only Windows upgrade with exact-spawn legacy PE verification
 'on':
   push:
     branches: [v2]
-    paths: [release/windows-in-app-upgrade-probe-request.json]
+    paths: [release/windows-in-app-upgrade-pe-spawn-request.json]
 permissions:
   contents: read
 concurrency:
-  group: windows-v2-in-app-upgrade-probe-once
+  group: windows-v2-in-app-upgrade-pe-spawn-once
   cancel-in-progress: false
 jobs:
   upgrade:
@@ -15,7 +15,7 @@ jobs:
       github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
       github.event_name == 'push' && github.run_attempt == 1 && !github.event.forced &&
       !github.event.created && !github.event.deleted &&
-      startsWith(github.event.head_commit.message, '[windows-v2-in-app-upgrade-once]')
+      startsWith(github.event.head_commit.message, '[windows-v2-in-app-upgrade-pe-spawn-once]')
     runs-on: windows-2025
     timeout-minutes: 120
     defaults:
@@ -24,7 +24,8 @@ jobs:
     env:
       BASE_SHA: f356161af80534cb6ca8f2c18bcbc98d484757d5
       HISTORY_SHA: c1bbaf64ca33cde740818be0684d74ece2d9c02d
-      EXPECTED_SETUP_PREDECESSOR: e99a0df66a967f3d41952177d66deecaf1952986
+      EXPECTED_SETUP_PREDECESSOR: 10c8caa7ebb765a2cd31783ecbcdc8391c0c1ac5
+      RETIRED_REQUEST: 3cf1ee96205d6265bd1d26e025b84fdaa420e7fe
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
@@ -38,7 +39,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           path: probe
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Admit the exact one-time request
         working-directory: probe
@@ -50,25 +51,25 @@ jobs:
               $event.repository.full_name -cne 'Auto-Plugin/milkup' -or $event.ref -cne 'refs/heads/v2' -or
               $event.created -ne $false -or $event.deleted -ne $false -or $event.forced -ne $false -or
               $event.head_commit.id -cne $env:GITHUB_SHA -or $event.after -cne $env:GITHUB_SHA -or
-              ($event.head_commit.message -split '\r?\n',2)[0] -cne '[windows-v2-in-app-upgrade-once]') {throw 'Unexpected event context'}
+              ($event.head_commit.message -split '\r?\n',2)[0] -cne '[windows-v2-in-app-upgrade-pe-spawn-once]') {throw 'Unexpected event context'}
           if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or (git status --porcelain)) {throw 'Expected a clean exact probe checkout'}
           if ((git show -s --format=%P HEAD).Trim() -cne $event.before -or
               (git show -s --format=%P 'HEAD^').Trim() -cne $env:EXPECTED_SETUP_PREDECESSOR) {throw 'Expected only the pinned predecessor, setup and request chain'}
-          $req='release/windows-in-app-upgrade-probe-request.json'
+          if ((git show -s --format=%P $env:EXPECTED_SETUP_PREDECESSOR).Trim() -cne $env:RETIRED_REQUEST) {throw 'Previous exact request must remain immutable history'}
+          $req='release/windows-in-app-upgrade-pe-spawn-request.json'
           $delta=@(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
           if ($delta.Count -ne 1 -or $delta[0] -cne ("A" + [char]9 + $req)) {throw 'Requested change not isolated'}
-          $files=@('.github/workflows/windows-v2-in-app-upgrade-probe.yml',
-            'scripts/release/in-app-probe/prepare_fixture_overlays.py','scripts/release/in-app-probe/prove_fixture_source.py',
-            'scripts/release/in-app-probe/stage_hosted_harness.py','scripts/release/in-app-probe/isolated-upgrade-binding.ps1')
           $setup=@(git diff-tree --no-commit-id --name-status --no-renames -r 'HEAD^')
-          $expected=@($files | ForEach-Object {"A" + [char]9 + $_})
+          $expected=@(("M" + [char]9 + '.github/workflows/windows-v2-in-app-upgrade-probe.yml'),
+            ("A" + [char]9 + 'scripts/release/in-app-probe/legacy-pe-launcher.mjs'),
+            ("A" + [char]9 + 'scripts/release/in-app-probe/legacy-pe-launcher.test.mjs'))
           if ($setup.Count -ne $expected.Count -or @(Compare-Object -ReferenceObject $expected -DifferenceObject $setup -CaseSensitive).Count) {throw 'Exact setup file scope required'}
           if ((Get-Item -LiteralPath $req).Length -gt 4096) {throw 'Request must be bounded'}
           $request=Get-Content -LiteralPath $req -Raw | ConvertFrom-Json -AsHashtable
-          $keys=@('schema','expectedParent','productBaseSha','historySha','mode','upload','publish')
+          $keys=@('schema','expectedParent','productBaseSha','historySha','supersedesRun','mode','upload','publish')
           if ($request.Keys.Count -ne $keys.Count -or @(Compare-Object -ReferenceObject $keys -DifferenceObject @($request.Keys) -CaseSensitive).Count -or
-              $request.schema -ne 1 -or $request.expectedParent -cne $event.before -or $request.productBaseSha -cne $env:BASE_SHA -or
-              $request.historySha -cne $env:HISTORY_SHA -or $request.mode -cne 'isolated-loopback-tls-minisign-windows-upgrade' -or
+              $request.schema -ne 2 -or $request.supersedesRun -ne 47613706170 -or $request.expectedParent -cne $event.before -or $request.productBaseSha -cne $env:BASE_SHA -or
+              $request.historySha -cne $env:HISTORY_SHA -or $request.mode -cne 'isolated-loopback-tls-minisign-windows-upgrade-exact-pe-spawn' -or
               $request.upload -isnot [bool] -or $request.publish -isnot [bool] -or $request.upload -ne $false -or $request.publish -ne $false) {throw 'Wrong or unauthorized probe request'}
           Write-Host "Admitted product=$env:BASE_SHA recipe=$env:HISTORY_SHA run=$env:GITHUB_RUN_ID"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -137,11 +138,13 @@ jobs:
         working-directory: stock
         run: |
           $ErrorActionPreference='Stop'
+          $helpers=Join-Path $env:GITHUB_WORKSPACE 'probe/scripts/release/in-app-probe'
+          node --test (Join-Path $helpers 'legacy-pe-launcher.test.mjs')
+          if ($LASTEXITCODE) {throw 'Legacy spawn and release-guard tests failed'}
           $sample=Join-Path $env:SystemRoot 'System32/kernel32.dll'
           $expectedVersion=[Diagnostics.FileVersionInfo]::GetVersionInfo($sample).ProductVersion
-          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
-          node --input-type=module -e "import assert from 'node:assert/strict';import fs from 'node:fs';import {createHash} from 'node:crypto';import {inspectWindowsInstaller} from './scripts/release/prepare-recovery-kit.mjs';const [f,v]=process.argv.slice(1), b=fs.readFileSync(f);assert.equal(b.readUInt16LE(0),0x5a4d);const r=inspectWindowsInstaller(f);assert.equal(r.productVersion,v);assert.equal(r.sha256,createHash('sha256').update(b).digest('hex'));console.log('legacy PE host preflight passed')" $sample $expectedVersion
-          if ($LASTEXITCODE) {throw 'Legacy Windows PE host preflight failed'}
+          node (Join-Path $helpers 'legacy-pe-launcher.mjs') preflight $expectedVersion
+          if ($LASTEXITCODE) {throw 'Legacy PE exact-spawn host preflight failed'}
       - name: Pin build tools and restore each source without changing tracked files
         shell: bash
         run: |
@@ -170,12 +173,14 @@ jobs:
       - name: Build fresh unmodified and version-only standard NSIS candidates
         run: |
           $ErrorActionPreference='Stop'
-          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+          $launcher=Join-Path $env:GITHUB_WORKSPACE 'probe/scripts/release/in-app-probe/legacy-pe-launcher.mjs'
+          $sample=Join-Path $env:SystemRoot 'System32/kernel32.dll'
+          $expectedVersion=[Diagnostics.FileVersionInfo]::GetVersionInfo($sample).ProductVersion
           foreach ($phase in @('stock','target')) {
             $proof=Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP "up-proof-$phase.json") -Raw | ConvertFrom-Json
             Push-Location -LiteralPath (Join-Path $env:GITHUB_WORKSPACE $phase)
             try {
-              node scripts/release/build-candidate.mjs windows-standard (Join-Path $env:RUNNER_TEMP "up-$phase-build") $proof.sourceSha
+              node $launcher build $expectedVersion $phase $proof.sourceSha
               if ($LASTEXITCODE) {throw "Fresh installer build failed: $phase"}
             } finally { Pop-Location }
           }
