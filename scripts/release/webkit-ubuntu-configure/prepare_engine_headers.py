@@ -20,10 +20,25 @@ NEEDED=('WebKitGTK/DerivedSources/webkit2/webkit2.h',
         'WebKitGTK/DerivedSources/webkit/WebKitWebView.h',
         'WebKitGTK/DerivedSources/webkit/WebKitPrintOperation.h',
         'JavaScriptCoreGLib/DerivedSources/jsc/jsc.h')
+# This is exactly JavaScriptCore_PUBLIC_FRAMEWORK_HEADERS from the
+# authenticated 2.54.3 CMakeLists. Its copy target can have unrelated order
+# dependencies, so reproduce only the eight reviewed copies, not its closure.
+JSC_PUBLIC={
+    'JSBase.h':'ba9466ac85ad50ea05cb43ae6ae93f42a6764980f93627b0e67330ef0c8ff8c4',
+    'JSContextRef.h':'ae4b64ecfc14644a17a97d673fef0a93db413f51c4468ea25c6e3a72f1e0bbd2',
+    'JSObjectRef.h':'28d3025f767d0208be0561c0c67602aae16185c5007ebf58923513956b187c6e',
+    'JSStringRef.h':'20091cc5435fd835d3a0f4ec5a2be8a76503aee57d88ae71b8834350f02e1482',
+    'JSTypedArray.h':'3f9b49cb1a573e643130bf267a924f04737317d8561a52615e0ff3ad8143952e',
+    'JSValueRef.h':'6784d14dae868ace539270775f7ec9746666f1587a7ed212108f41532c9ca7cc',
+    'JavaScript.h':'a6745932adc36ac24f8df05568dc3171401caa1d3a0d6e069dc77aa35715e1a4',
+    'WebKitAvailability.h':'0e3657fe1f5538e50f02252a526c45c26f39478da82289fb1217a649fed71b89',
+}
+JSC_INCLUDE_ROOT='/work/print-jsc-headers'
+JSC_INTERFACE=JSC_INCLUDE_ROOT+'/JavaScriptCore/'
 HEADER_OPTIONS=['-I/work/build/WebKitGTK/DerivedSources','-I/work/build/WebKitGTK/Headers',
                 '-I/work/build/WebKitGTK/Headers/webkitgtk-web-process-extension',
                 '-I/work/build/JavaScriptCoreGLib/DerivedSources',
-                '-I/work/build/JavaScriptCoreGLib/Headers']
+                '-I/work/build/JavaScriptCoreGLib/Headers','-I'+JSC_INCLUDE_ROOT]
 FORWARDING={
     'JavaScriptCoreGLib/Headers/jsc':'/source/Source/JavaScriptCore/API/glib',
     'WebKitGTK/Headers/webkit':'/source/Source/WebKit/UIProcess/API/gtk',
@@ -135,6 +150,26 @@ def direct_header_plan(text,targets):
     return [cmd for group in passes for cmd in group]
 
 
+def stage_jsc_public_headers(source,dest,expected=JSC_PUBLIC):
+    source=source.resolve(strict=True)
+    api=source/'Source/JavaScriptCore/API'
+    require(api.is_dir() and api.resolve(strict=True)==api,'Unexpected JSC public source path')
+    sources={}
+    for name,digest in expected.items():
+        path=api/name
+        require(re.fullmatch(r'[A-Za-z]+[.]h',name) and path.is_file()
+                and path.resolve(strict=True)==path and 100<=path.stat().st_size<=1024*1024
+                and file_digest(path)==digest,'JSC public header differs from authenticated source')
+        sources[name]=path.read_bytes()
+    dest.mkdir(mode=0o700)
+    interface=dest/'JavaScriptCore'
+    interface.mkdir(mode=0o700)
+    for name,content in sources.items():
+        d=interface/name
+        with d.open('xb') as out:
+            out.write(content)
+        require(file_digest(d)==expected[name],'Staged JSC header changed')
+
 def compiler_dependencies(text):
     require(len(text.encode())<=2*1024**2,'Unexpected size of fixture dependency witness')
     row=text.replace('\\\n',' ').split()
@@ -144,14 +179,16 @@ def compiler_dependencies(text):
     for raw in paths:
         p=PurePosixPath(raw)
         require(p.is_absolute() and p.as_posix()==raw and '..' not in p.parts
-                and (raw=='/work/print-probe.c' or raw.startswith(('/work/build/','/source/','/usr/')))
+                and (raw=='/work/print-probe.c' or raw.startswith(('/work/build/','/source/','/usr/'))
+                     or raw in {JSC_INTERFACE+name for name in JSC_PUBLIC})
                 and not re.search(r'^/usr/include/(?:webkit|javascriptcore|jsc)',raw,re.I),
                 'Compiler dependency escaped signed or generated headers')
-    require(set('/work/build/'+p for p in NEEDED)<=paths,'Native print probe did not include pinned headers')
+    require({*('/work/build/'+p for p in NEEDED),JSC_INTERFACE+'JSBase.h'}<=paths,
+            'Native print probe did not include pinned headers')
     return paths
 
 
-def compile_fixture(m,ns,build,fixture):
+def compile_fixture(m,ns,build,source,fixture):
     m.PHASE='isolated-early-webkit-gtk-print-headers'
     dest=ns.execution/'print-probe.c'
     require(not dest.exists() and not dest.is_symlink() and file_digest(fixture)==FIXTURE_SHA,
@@ -179,6 +216,7 @@ def compile_fixture(m,ns,build,fixture):
                               'exact-sdk-gtk3-soup-flags',25))
     require(flags and all(re.fullmatch(r'[-A-Za-z0-9_+=./,]+',f) for f in flags),
             'Unexpected host compiler flag syntax')
+    stage_jsc_public_headers(source,ns.execution/'print-jsc-headers')
     ns.call(['/usr/bin/clang-19','--sysroot=/','--gcc-toolchain=/usr','-Wall','-Wextra','-Werror',
             '-Wno-deprecated-declarations',*HEADER_OPTIONS,*flags,
             '-include','/work/build/JavaScriptCoreGLib/DerivedSources/jsc/jsc.h',
@@ -188,7 +226,7 @@ def compile_fixture(m,ns,build,fixture):
     headers=compiler_dependencies(dep.read_text())
     m.emit(status='passed-native-print-probe-public-header-compile-only',
            reviewedHeaders={p:file_digest(build/p) for p in NEEDED},headerPlanEdges=n,headerPlanSha256=receipt,
-           fixtureSha256=file_digest(dest),dependencyCount=len(headers),dependencyWitnessSha256=file_digest(dep),
+           fixtureSha256=file_digest(dest),staticJscPublicHeaders=JSC_PUBLIC,dependencyCount=len(headers),dependencyWitnessSha256=file_digest(dep),
            objectSha256=file_digest(ns.execution/'print-probe.o'),
            fullEngine=False,nativePdfTested=False)
 
@@ -199,6 +237,6 @@ if __name__=='__main__':
     app=load_module('milk_native_header_preflight',here/'run-rebased-sdk.py')
 
     def after(m,ns,build,source,certificate):
-        compile_fixture(m,ns,build,here/'print-probe.c')
+        compile_fixture(m,ns,build,source,here/'print-probe.c')
 
     app.run(Path(sys.argv[1]),after_resource=after)

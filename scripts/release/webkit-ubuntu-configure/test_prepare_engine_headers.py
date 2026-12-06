@@ -1,5 +1,8 @@
 import unittest
-from prepare_engine_headers import NEEDED, FORWARDING, COPY_PUBLIC, WORK_BUILD, direct_header_plan, compiler_dependencies, header_targets
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from prepare_engine_headers import NEEDED, FORWARDING, COPY_PUBLIC, WORK_BUILD, direct_header_plan, compiler_dependencies, header_targets, stage_jsc_public_headers, JSC_INTERFACE
 
 class Contracts(unittest.TestCase):
     def test_picked_exact_public_headers_not_compilers(self):
@@ -33,10 +36,28 @@ class Contracts(unittest.TestCase):
                 direct_header_plan('\n'.join([*commands,raw]),targets)
 
     def test_compiler_witness_detects_stock_webkit_fallback(self):
-        deps=['/work/build/'+p for p in NEEDED]+['/usr/include/sys/test_'+str(i)+'.h' for i in range(50)]
+        deps=['/work/build/'+p for p in NEEDED]+[JSC_INTERFACE+'JSBase.h']+['/usr/include/sys/test_'+str(i)+'.h' for i in range(50)]
         text='/work/print-probe.o: '+' '.join(deps)
         self.assertEqual(compiler_dependencies(text),set(deps))
         for bad in ('/usr/include/webkitgtk-4.1/webkit/WebKitWebView.h','/tmp/stray.h',
                     '/work/build/../stray.h'):
             with self.assertRaisesRegex(ValueError,'escaped'):
                 compiler_dependencies(text+' '+bad)
+
+
+    def test_stage_public_headers_preserves_exact_source_and_rejects_drift(self):
+        with TemporaryDirectory() as d:
+            root=Path(d)
+            source=root/'source'
+            api=source/'Source/JavaScriptCore/API'
+            api.mkdir(parents=True)
+            header=api/'JSBase.h'
+            raw=b'/* fixture */'*25
+            header.write_bytes(raw)
+            lock={'JSBase.h':sha256(raw).hexdigest()}
+            stage_jsc_public_headers(source,root/'ok',lock)
+            self.assertEqual((root/'ok/JavaScriptCore/JSBase.h').read_bytes(),raw)
+            header.write_bytes(raw+b'x')
+            with self.assertRaisesRegex(ValueError,'differs'):
+                stage_jsc_public_headers(source,root/'bad',lock)
+            self.assertFalse((root/'bad').exists())
