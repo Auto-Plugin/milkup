@@ -1,0 +1,47 @@
+name: Linux WebKit v2 rebased SDK configure probe (no release)
+run-name: WebKit 2.54.3 configure with rebased authenticated SDK
+'on':
+  push:
+    branches: [v2]
+    paths: [.github/workflows/webkit-rebased-sdk-configure.yml]
+permissions:
+  contents: read
+concurrency:
+  group: webkit-rebased-sdk-configure-once
+  cancel-in-progress: false
+jobs:
+  configure:
+    if: >-
+      github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
+      github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
+      !github.event.deleted && !github.event.forced &&
+      github.event.before == '8360a0b931d786b253f76043255d6c9917e42827' &&
+      startsWith(github.event.head_commit.message, '[webkit-rebased-sdk-configure-once]')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the one-time diagnostic commit and file scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = '8360a0b931d786b253f76043255d6c9917e42827'
+          test -z "$(git status --porcelain)"
+          diff -u <(printf '%s\n' \
+            $'A\t.github/workflows/webkit-rebased-sdk-configure.yml' \
+            $'A\tscripts/release/webkit-ubuntu-configure/rebased-sdk-20261206.json' \
+            $'A\tscripts/release/webkit-ubuntu-configure/run-rebased-sdk.py') \
+            <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
+      - name: Authenticate, extract and configure; one resource, no full build or install
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/milkup-rebased-home"
+          env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+            HOME="$RUNNER_TEMP/milkup-rebased-home" TMPDIR="$RUNNER_TEMP" \
+            python3 -B scripts/release/webkit-ubuntu-configure/run-rebased-sdk.py \
+            "$RUNNER_TEMP/milkup-rebased-sdk"
