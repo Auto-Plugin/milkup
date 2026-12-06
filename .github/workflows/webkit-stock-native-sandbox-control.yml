@@ -1,0 +1,48 @@
+name: Linux stock sandbox under process-local network isolation (no release)
+run-name: Native-test environment control without a WebKit rebuild
+'on':
+  push:
+    branches: [v2]
+    paths: [.github/workflows/webkit-stock-native-sandbox-control.yml]
+permissions:
+  contents: read
+concurrency:
+  group: webkit-stock-native-sandbox-control-once
+  cancel-in-progress: false
+jobs:
+  control:
+    if: >-
+      github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
+      github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
+      !github.event.deleted && !github.event.forced &&
+      github.event.before == 'ddb7cfad34fd89d93f914e9a7146f3a3b6705a4d' &&
+      startsWith(github.event.head_commit.message, '[webkit-stock-native-sandbox-once]')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact one-time diagnostic scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = 'ddb7cfad34fd89d93f914e9a7146f3a3b6705a4d'
+          test -z "$(git status --porcelain)"
+          diff -u <(printf '%s\n' \
+            $'A\t.github/workflows/webkit-stock-native-sandbox-control.yml' \
+            $'A\tscripts/release/webkit-ubuntu-configure/native_no_inet_control.c' \
+            $'A\tscripts/release/webkit-ubuntu-configure/stock_native_sandbox_control.py') \
+            <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
+      - name: Verify stock bwrap with ordinary account and no internet-enabled sockets
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=scripts/release/webkit-ubuntu-configure
+          mkdir "$RUNNER_TEMP/milknative"
+          /usr/bin/cc -O2 -Wall -Wextra -Werror "$root/native_no_inet_control.c" -o "$RUNNER_TEMP/milknative/launcher"
+          env -i PATH=/usr/bin:/bin LANG=C.UTF-8 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            "$RUNNER_TEMP/milknative/launcher" /usr/bin/python3 -B \
+            "$GITHUB_WORKSPACE/$root/stock_native_sandbox_control.py" --host-preflight
