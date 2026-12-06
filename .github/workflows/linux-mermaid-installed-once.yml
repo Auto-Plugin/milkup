@@ -7,7 +7,7 @@ run-name: Build and smoke the exact isolated Linux Mermaid candidate
 permissions:
   contents: read
 concurrency:
-  group: linux-mermaid-installed-candidate-once
+  group: linux-mermaid-painted-range-retry-once
   cancel-in-progress: false
 jobs:
   install-smoke:
@@ -15,8 +15,8 @@ jobs:
       github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
       github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
       !github.event.deleted && !github.event.forced &&
-      github.event.before == 'ed6ef0ee400a107f2da91e55fd95ca4eee7c5f24' &&
-      startsWith(github.event.head_commit.message, '[linux-mermaid-installed-candidate-once]')
+      github.event.before == '8e2e09a58f56238a0b176ac847fd50e362eaa590' &&
+      startsWith(github.event.head_commit.message, '[linux-mermaid-painted-range-retry-once]')
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     env:
@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Admit exact diagnostic and pin the pristine candidate tree
         run: |
@@ -38,21 +38,21 @@ jobs:
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(id -u)" != 0
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P HEAD)" = ed6ef0ee400a107f2da91e55fd95ca4eee7c5f24
+          test "$(git show -s --format=%P HEAD)" = 8e2e09a58f56238a0b176ac847fd50e362eaa590
           test -z "$(git status --porcelain)"
-          diff -u <(printf '%s\n' $'A\t.github/workflows/linux-mermaid-installed-once.yml' $'A\trelease/linux-mermaid-candidate.patch.gz.b64') \
+          diff -u <(printf '%s\n' $'M\t.github/workflows/linux-mermaid-installed-once.yml' $'M\trelease/linux-mermaid-candidate.patch.gz.b64') \
             <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
           sha256sum -c <<'SUM'
-          ae167c404454697cff75cff935b788134d40607a0c21391ad3d332324f6fb515  release/linux-mermaid-candidate.patch.gz.b64
+          4dc87db4c923e9dd5fd9a17d25a42e5dad215241129460d5ebb988006df58285  release/linux-mermaid-candidate.patch.gz.b64
           SUM
           base64 --decode release/linux-mermaid-candidate.patch.gz.b64 | gzip --decompress > "$RUNNER_TEMP/mermaid-candidate.patch"
-          (cd "$RUNNER_TEMP" && echo 'dc6f04eafa4eda7d97b4187ecbfc01e8a1125e42963b5ab0526833ece6969637  mermaid-candidate.patch' | sha256sum -c)
+          (cd "$RUNNER_TEMP" && echo '9122a9d4084e3fdcd8c280664fc8d21c61fb8f99fbc401c1c652ddac94ed46ff  mermaid-candidate.patch' | sha256sum -c)
           git worktree add --detach "$RUNNER_TEMP/mermaid-candidate-source" ed6ef0ee400a107f2da91e55fd95ca4eee7c5f24
           cd "$RUNNER_TEMP/mermaid-candidate-source"
           git apply --check --index "$RUNNER_TEMP/mermaid-candidate.patch"
           git apply --index "$RUNNER_TEMP/mermaid-candidate.patch"
           tree="$(git write-tree)"
-          test "$tree" = 9d9c76b68844697bb09690a1341798f18eab002a
+          test "$tree" = 0f83dc54d322a8fc1285449204f369d3d1bd8e43
           source_commit="$(GIT_AUTHOR_NAME='Milkup QA' GIT_AUTHOR_EMAIL='qa@example.invalid' \
             GIT_COMMITTER_NAME='Milkup QA' GIT_COMMITTER_EMAIL='qa@example.invalid' \
             GIT_AUTHOR_DATE='2026-12-06T16:05:00Z' GIT_COMMITTER_DATE='2026-12-06T16:05:00Z' \
