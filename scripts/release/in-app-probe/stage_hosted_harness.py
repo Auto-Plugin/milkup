@@ -1,5 +1,5 @@
 """Produce an unexecuted hosted-only Windows harness from reviewed frozen history."""
-import argparse, json, hashlib
+import argparse, json, hashlib, tomllib
 from pathlib import Path
 from prepare_fixture_overlays import BASE, HISTORICAL, read, instance
 
@@ -14,6 +14,18 @@ scratch=Path(__file__).resolve().parent
 destination=args.output.resolve()
 if destination.exists() or destination.is_relative_to(repo): raise ValueError('New output outside source required')
 root='scripts/release/'
+# Keep the small native exercise on the same registry bytes as exact product
+# Cargo.lock, even when local caches or the registry contain newer versions.
+native_lock=tomllib.loads((scratch/'native-tls-preflight/Cargo.lock').read_text(encoding='utf-8'))
+product_lock=tomllib.loads(read(repo,BASE,'apps/desktop/src-tauri/Cargo.lock').decode('utf-8'))
+def registry_key(package):
+    return tuple(package.get(field) for field in ('name','version','source','checksum'))
+known={registry_key(package) for package in product_lock['package'] if package.get('source')}
+local=[package['name'] for package in native_lock['package'] if not package.get('source')]
+if local!=['milkup-upgrade-tls-native-probe'] or any(
+    registry_key(package) not in known for package in native_lock['package'] if package.get('source')
+):
+    raise ValueError('TLS exercise lock does not derive from exact product dependencies')
 oldtarget='5fd33f2b63de2755268af6d669b0f4b3b1f21b96'
 oldclient='6eb10ba8aa21c42ed6291f8ebfc2cfdc68bbe784'
 targdigest='e4deb93fc3500cb3b49c7da94c6e777e47ea09851e0f9e6dd3b94aba31cc9f75'
@@ -63,6 +75,8 @@ f" if (!$spec.inAppUpdate -or $spec.nativeIme -or $spec.signedRecovery -or $spec
 f"""if (!$InAppUpdateDirectory -or !$InAppUpdateFixtureDirectory -or $Variant -cne 'windows-standard' -or $SourceSha -cne '{BASE}') {{throw 'Only exact-base standard in-app upgrade admitted'}}
 Plain (Join-Path $InAppUpdateFixtureDirectory 'same-run-binding.json')
 $binding=Read-IsolatedUpdaterBinding (Join-Path $InAppUpdateFixtureDirectory 'same-run-binding.json')"""),
+("'scripts/release/test-support/in-app-update-server.mjs','scripts/release/test-support/signing-fixture.mjs'",
+ "'scripts/release/test-support/in-app-update-server.mjs','scripts/release/test-support/windows-loopback-certificate.mjs','scripts/release/test-support/signing-fixture.mjs'"),
 ("'scripts/release/in-app-update-native.ps1','scripts/release/in-app-update-ui.mjs'", "'scripts/release/isolated-upgrade-binding.ps1','scripts/release/in-app-update-native.ps1','scripts/release/in-app-update-ui.mjs'"),
 (" $inputRoot=Join-Path $stage 'input';NewDir $inputRoot",
 " if ($receipt.installer.sha256 -cne $binding.baseInstallerSha256) {throw 'Old stock installer does not match same-run binding'}\n $inputRoot=Join-Path $stage 'input';NewDir $inputRoot"),
@@ -93,6 +107,46 @@ alter('in-app-update-native.ps1',[
 ("$EvidenceDirectory,$target.installer.path,$pwsh)","$EvidenceDirectory,$target.installer.path,$pwsh,$binding.targetInstallerSha256)"),
 (f"$newHash -cne '{imagedigest}'", "$newHash -cne $binding.targetBinarySha256"),
 ])
+# The old exact certificate generator is a transport regression input only.
+# Strip its CLI: it may be imported by the inert preflight, never run as endpoint.
+ep=root+'test-support/in-app-update-server.mjs'
+legacy_endpoint=files[ep]
+cli=b"if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {"
+if legacy_endpoint.count(cli)!=1:
+    raise ValueError('Historical fixture CLI shape changed')
+files[root+'test-support/in-app-update-server-ca-as-leaf.mjs']=legacy_endpoint.split(cli,1)[0]
+files[root+'test-support/windows-loopback-certificate.mjs']=(scratch/'windows-loopback-certificate.mjs').read_bytes()
+def trim_exact(data,start,end,replacement):
+    if data.count(start)!=1 or data.count(end)!=1:
+        raise ValueError('Historical certificate block shape changed')
+    first,last=data.index(start),data.index(end)
+    if first>=last:
+        raise ValueError('Historical certificate block order changed')
+    return data[:first]+replacement+data[last:]
+files[ep]=trim_exact(files[ep],b"  // Signing key stays in this process.",b"  const signed = signedFixture",
+b"""  // Windows uses an in-memory CA and a distinct IP SAN TLS server leaf.
+  // The legacy offline Unix path is only used by the Node unit tests.
+  const windowsChain = dotnetCertificate ? makeWindowsLoopbackCertificate(openssl) : null
+  const key = windowsChain?.key ??
+    generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' })
+  const certificateArgs = [
+    'req', '-new', '-x509', '-key', '/dev/stdin', '-outform', 'PEM', '-days', '1',
+    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
+    '-addext', 'basicConstraints=critical,CA:TRUE',
+  ]
+  const cert = windowsChain?.cert ?? execFileSync(
+    '/bin/sh',
+    ['-c', 'cat | "$@"', 'certificate', openssl, ...certificateArgs],
+    {input:key, timeout:15000, maxBuffer:16384, stdio:['pipe','pipe','pipe'], windowsHide:true},
+  )
+""")
+alter('test-support/in-app-update-server.mjs',[
+("import { signedFixture } from './signing-fixture.mjs'",
+ "import { signedFixture } from './signing-fixture.mjs'\nimport { makeWindowsLoopbackCertificate } from './windows-loopback-certificate.mjs'"),
+("  const server = createServer({ key, cert }, async (req, res) => {",
+ "  const server = createServer({ key, cert: windowsChain?.serverLeaf ?? cert }, async (req, res) => {"),
+])
+
 alter('test-support/in-app-update-server.mjs',[
 ("  const [directory, installer, openssl] = process.argv.slice(2)",
  "  const [directory, installer, openssl, expectedTargetSha256, ...rest] = process.argv.slice(2)\n  assert.deepEqual(rest, [])\n  assert.match(expectedTargetSha256, /^[0-9a-f]{64}$/)"),
