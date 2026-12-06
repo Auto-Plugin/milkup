@@ -38,6 +38,7 @@ JSC_PUBLIC={
 JSC_INCLUDE_ROOT='/work/print-jsc-headers'
 JSC_INTERFACE=JSC_INCLUDE_ROOT+'/JavaScriptCore/'
 CLANG_RESOURCE='/usr/lib/llvm-19/lib/clang/19'
+CLANG_SYSTEM_HEADERS=(CLANG_RESOURCE+'/include','/usr/include/x86_64-linux-gnu','/usr/include')
 CLANG_LIMITS_SHA='55620ec210ddaa6e6142b0e7df4e643a942bee4d35f7b0cac82f9268c605946f'
 HEADER_OPTIONS=['-I/work/build/WebKitGTK/DerivedSources','-I/work/build/WebKitGTK/Headers',
                 '-I/work/build/WebKitGTK/Headers/webkitgtk-web-process-extension',
@@ -250,7 +251,16 @@ def compile_fixture(m,ns,build,source,fixture):
     flags=shlex.split(ns.call(['/usr/bin/pkg-config','--cflags','gtk+-3.0','libsoup-3.0'],
                               'exact-sdk-gtk3-soup-flags',25))
     require(flags and all(re.fullmatch(r'[-A-Za-z0-9_+=./,]+',f) for f in flags),
-            'Unexpected host compiler flag syntax')
+            'Unexpected compiler flag syntax')
+    include_roots=[f[2:] for f in flags if f.startswith('-I')]
+    m.emit(stage='authenticated-gtk-cflags-and-explicit-system-headers',pkgIncludeRoots=include_roots,
+           explicitSystemHeaders=CLANG_SYSTEM_HEADERS)
+    require(all(x.startswith('/usr/') and PurePosixPath(x).as_posix()==x and '..' not in PurePosixPath(x).parts
+                for x in include_roots),'SDK pkg-config emitted an unreviewed include root')
+    # The signed C compiler resource directory and architecture-pinned glibc
+    # roots are already present and independently provenance-checked. Disable
+    # inferred system header roots for this fixture only.
+    system_flags=[v for path in CLANG_SYSTEM_HEADERS for v in ('-isystem',path)]
     stage_jsc_public_headers(source,ns.execution/'print-jsc-headers')
     limits=ns.sdk/(CLANG_RESOURCE.lstrip('/')+'/include/limits.h')
     require(limits.is_file() and limits.resolve(strict=True)==limits
@@ -263,12 +273,21 @@ def compile_fixture(m,ns,build,source,fixture):
            launcherDefault=default if re.fullmatch(r'/[A-Za-z0-9_.+/\-]*',default) else 'unreported',
            selected=chosen,builtinLimitsSha256=CLANG_LIMITS_SHA)
     ns.call(['/usr/bin/clang-19','--sysroot=/','-resource-dir='+CLANG_RESOURCE,'--gcc-toolchain=/usr','-Wall','-Wextra','-Werror',
-            '-Wno-deprecated-declarations',*HEADER_OPTIONS,*flags,
+            '-Wno-deprecated-declarations','-nostdinc',*HEADER_OPTIONS,*flags,*system_flags,
             '-include','/work/build/JavaScriptCoreGLib/DerivedSources/jsc/jsc.h',
             '-MD','-MF','/work/print-probe.d','-c','/work/print-probe.c',
             '-o','/work/print-probe.o'],'print-native-probe-object',65)
     dep=ns.execution/'print-probe.d'
-    headers=compiler_dependencies(dep.read_text())
+    try:
+        headers=compiler_dependencies(dep.read_text())
+    except ValueError:
+        probe=("import pathlib,hashlib,json; p=pathlib.Path('/include/limits.h'); "
+               "print(json.dumps({'exists':p.is_file(),'resolved':str(p.resolve()),"
+               "'sha256':hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None}))")
+        suspicious=ns.call(['/usr/bin/python3','-I','-B','-c',probe],
+                           'probe-unexpected-include-in-sdk-root',20)
+        m.emit(stage='unadmitted-default-include-path-only',witness=json.loads(suspicious))
+        raise
     resolver=('import json, pathlib, sys; '
               'p=[pathlib.Path(x) for x in sys.argv[1:]]; '
               'assert all(x.is_file() for x in p); '
