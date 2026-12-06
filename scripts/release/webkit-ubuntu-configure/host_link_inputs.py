@@ -168,21 +168,64 @@ def link_inputs(node,database,rows,*,bindings=None,has_rsp=False):
                   'linkCommandSha256':hashlib.sha256(command.encode()).hexdigest(),
                   'mappingMode':mode,'unmeasuredResponses':unresolved_rsp}
 
+WEBKIT_OBJECT_RSP={
+    TARGETS[0]:('WebKit',{'WebKitUIProcess','WebKitWebProcess','WebKitGPUProcess','WebKitNetworkProcess','WebKitShared'}),
+    TARGETS[1]:('JavaScriptCore',{'JavaScriptCoreJIT'}),
+}
+
+def attest_object_rsp(node,build,rows,edge):
+    family,names=WEBKIT_OBJECT_RSP[node]
+    allowed={f'/work/build/Source/{family}/CMakeFiles/{n}.dir/Release/objects.rsp':n for n in names}
+    verified={}
+    for row in edge['unmeasuredResponses']:
+        v=row['pathOrHash']
+        if v in verified:
+            continue
+        if v not in allowed or row['kind'] not in {'driver','link-binding'}:
+            continue
+        rel=v.removeprefix('/work/build/')
+        if not rows.get(v,rows.get(rel,set())) & {'implicit','explicit'}:
+            continue
+        path=build/rel
+        if not (path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(build)
+                and 0<path.stat().st_size<=1*1024**2):
+            continue
+        object_root=f'/work/build/Source/{family}/CMakeFiles/{allowed[v]}.dir/'
+        values=path.read_text().splitlines()
+        if not (1<=len(values)<=10000 and len(values)==len(set(values))
+                and all(safe_path(x) and x.startswith(object_root) and x.endswith('.o')
+                        and rows.get(x,rows.get(x.removeprefix('/work/build/'),set())) & {'implicit','explicit'}
+                        for x in values)):
+            continue
+        verified[v]={'objectCount':len(values),'sha256':sha(path)}
+    edge['unmeasuredResponses']=[r for r in edge['unmeasuredResponses'] if r['pathOrHash'] not in verified]
+    edge['verifiedObjectOnlyResponses']=verified
+
+
 def read_soname(text):
     rows=re.findall(r'\(SONAME\)[^\r\n]*\[([^\]]+)\]',text)
     require(len(rows)==1 and SONAME.fullmatch(rows[0]),'Missing or invalid SDK runtime SONAME')
     return rows[0]
 
-def parse_cache(text):
+def parse_cache(text,sonames):
     require(len(text.encode())<=2*1024**2,'Unexpected host loader-cache listing size')
     result={}
+    outside={}
+    observed=0
     for line in text.splitlines():
         m=re.fullmatch(r'\s*(\S+)\s+\(libc6,x86-64(?:,[^)]{1,64})?\)\s+=>\s+(/\S+)\s*',line)
         if m and SONAME.fullmatch(m[1]):
-            require(m[2].startswith(HOST_DIRS) and '..' not in PurePosixPath(m[2]).parts,'Inadmissible host cache native DSO')
-            result.setdefault(m[1],[]).append(m[2])
-    require(bool(result),'Host amd64 public loader cache unavailable')
-    return result
+            observed+=1
+            if m[1] not in sonames:
+                continue
+            path=m[2]
+            if path.startswith(HOST_DIRS) and safe_path(path):
+                result.setdefault(m[1],[]).append(path)
+            else:
+                outside.setdefault(m[1],[]).append(reported(path))
+    require(observed>0,'Host amd64 loader cache unavailable')
+    return result,outside
+
 
 def collect(m,ns,build,source,certificate):
     m.PHASE='host-system-link-input-mapping-only'
@@ -208,11 +251,10 @@ def collect(m,ns,build,source,certificate):
                 for name in (SHADOW_MANIFEST,SHADOW_RULES):
                     (build/name).unlink(missing_ok=True)
         members,edges[target]=link_inputs(target,commands,rows,bindings=bindings,has_rsp=has_rsp)
+        attest_object_rsp(target,build,rows,edges[target])
         m.emit(stage=f'sdk-exact-link-operands-{i}',target=target,**edges[target])
         paths.update(members)
     require(bool(paths),'No explicit system DSO operands across the two link edges')
-    cache=parse_cache(subprocess.check_output(['/usr/sbin/ldconfig','-p'],
-                      env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'},text=True,timeout=12))
     found={}
     for name in sorted(paths):
         f=(ns.sdk/name[1:]).resolve(strict=True)
@@ -224,14 +266,25 @@ def collect(m,ns,build,source,certificate):
             continue
         soname=read_soname(ns.call(['/usr/bin/readelf','-d','/'+str(f.relative_to(ns.sdk))],
                                   'sdk-soname-'+digest[:16],20))
+        found[name]={'soname':soname,'sdkSha256':digest}
+    cache,outside=parse_cache(subprocess.check_output(['/usr/sbin/ldconfig','-p'],
+                      env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'},text=True,timeout=12),
+                      {row['soname'] for row in found.values() if 'soname' in row})
+    for row in found.values():
+        soname=row.get('soname')
+        if soname is None:
+            continue
         candidates={}
         for logical in cache.get(soname,[]):
             try: real=Path(logical).resolve(strict=True)
             except FileNotFoundError: candidates[logical]='missing';continue
-            require(str(real).startswith(HOST_DIRS) and real.is_file(),'Host DSO escaped system directories')
-            candidates[logical]='exact' if sha(real)==digest else 'different'
-        status='exact' if candidates and set(candidates.values())=={'exact'} else 'different-or-missing'
-        found[name]={'soname':soname,'sdkSha256':digest,'candidates':candidates,'status':status}
+            if not str(real).startswith(HOST_DIRS) or not real.is_file():
+                candidates[logical]='resolved-outside-trusted-system-paths'
+                continue
+            candidates[logical]='exact' if sha(real)==row['sdkSha256'] else 'different'
+        outside_paths=sorted(set(outside.get(soname,[])))
+        status='exact' if candidates and set(candidates.values())=={'exact'} and not outside_paths else 'different-missing-or-untrusted'
+        row.update(candidates=candidates,excludedNonSystemCandidates=outside_paths,status=status)
     host=Path(LOADER).resolve(strict=True)
     sdk=(ns.sdk/LOADER[1:]).resolve(strict=True)
     require(sdk.is_relative_to(ns.sdk),'SDK loader escaped authenticated root')

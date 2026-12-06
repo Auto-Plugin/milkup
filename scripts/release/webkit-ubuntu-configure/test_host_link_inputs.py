@@ -2,7 +2,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from host_link_inputs import TARGETS, graph_inputs, link_inputs, parse_cache, read_soname, shadow_files, SHADOW_MANIFEST, SHADOW_RULES, MARKS
+from host_link_inputs import TARGETS, graph_inputs, link_inputs, parse_cache, read_soname, shadow_files, SHADOW_MANIFEST, SHADOW_RULES, MARKS, attest_object_rsp
 
 N=TARGETS[0]
 RULE='CXX_SHARED_LIBRARY_LINKER__WebKit_Release'
@@ -75,6 +75,25 @@ class Links(unittest.TestCase):
         self.assertEqual(read_soname('00 (SONAME) Library soname: [libx.so.0]'),'libx.so.0')
         for raw in ('00 (SONAME) [bad/path.so.0]','no dynamic section'):
             with self.assertRaises(ValueError): read_soname(raw)
-        self.assertEqual(parse_cache('libx.so.0 (libc6,x86-64) => /lib64/libx.so.0\n'
-                                    'libx.so.0 (libc6) => /lib/i386-linux-gnu/libx.so.0'),
-                         {'libx.so.0':['/lib64/libx.so.0']})
+        cache=('libx.so.0 (libc6,x86-64) => /lib64/libx.so.0\n'
+               'libx.so.0 (libc6) => /lib/i386-linux-gnu/libx.so.0\n'
+               'libxxx.so (libc6,x86-64) => /usr/local/lib/libxxx.so\n'
+               'libx.so.0 (libc6,x86-64) => /usr/local/lib/libx.so.0')
+        self.assertEqual(parse_cache(cache,{'libx.so.0'}),
+                         ({'libx.so.0':['/lib64/libx.so.0']},{'libx.so.0':['/usr/local/lib/libx.so.0']}))
+
+    def test_only_known_graph_objects_are_removed_from_unmeasured_response(self):
+        loc='/work/build/Source/WebKit/CMakeFiles/WebKitUIProcess.dir/'
+        rsp=loc+'Release/objects.rsp'
+        obj=loc+'control.cc.o'
+        with TemporaryDirectory() as d:
+            build=Path(d)
+            f=build/rsp.removeprefix('/work/build/')
+            f.parent.mkdir(parents=True)
+            for contents,known in [(obj,True),(obj+'\n-L/usr/lib',False),('/usr/lib/x.o',False)]:
+                f.write_text(contents)
+                edge={'unmeasuredResponses':[{'kind':'driver','pathOrHash':rsp}]}
+                attest_object_rsp(N,build,{rsp:{'implicit'},obj:{'implicit'}},edge)
+                self.assertEqual(bool(edge['verifiedObjectOnlyResponses']),known)
+                self.assertEqual(not edge['unmeasuredResponses'],known)
+
