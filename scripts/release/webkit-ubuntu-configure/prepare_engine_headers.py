@@ -37,6 +37,8 @@ JSC_PUBLIC={
 }
 JSC_INCLUDE_ROOT='/work/print-jsc-headers'
 JSC_INTERFACE=JSC_INCLUDE_ROOT+'/JavaScriptCore/'
+CLANG_RESOURCE='/usr/lib/llvm-19/lib/clang/19'
+CLANG_LIMITS_SHA='55620ec210ddaa6e6142b0e7df4e643a942bee4d35f7b0cac82f9268c605946f'
 HEADER_OPTIONS=['-I/work/build/WebKitGTK/DerivedSources','-I/work/build/WebKitGTK/Headers',
                 '-I/work/build/WebKitGTK/Headers/webkitgtk-web-process-extension',
                 '-I/work/build/JavaScriptCoreGLib/DerivedSources',
@@ -203,7 +205,7 @@ def compiler_dependencies(text):
     require(row and row[0]=='/work/print-probe.o:','Unexpected dependency witness output')
     require(50<=len(row[1:])<=2400,'Unexpected dependency witness count')
     paths={canonical_dependency(raw) for raw in row[1:]}
-    require({*('/work/build/'+p for p in NEEDED),JSC_INTERFACE+'JSBase.h'}<=paths,
+    require({*('/work/build/'+p for p in NEEDED),JSC_INTERFACE+'JSBase.h',CLANG_RESOURCE+'/include/limits.h'}<=paths,
             'Native print probe did not include pinned headers')
     return paths
 
@@ -250,7 +252,17 @@ def compile_fixture(m,ns,build,source,fixture):
     require(flags and all(re.fullmatch(r'[-A-Za-z0-9_+=./,]+',f) for f in flags),
             'Unexpected host compiler flag syntax')
     stage_jsc_public_headers(source,ns.execution/'print-jsc-headers')
-    ns.call(['/usr/bin/clang-19','--sysroot=/','--gcc-toolchain=/usr','-Wall','-Wextra','-Werror',
+    limits=ns.sdk/(CLANG_RESOURCE.lstrip('/')+'/include/limits.h')
+    require(limits.is_file() and limits.resolve(strict=True)==limits
+            and file_digest(limits)==CLANG_LIMITS_SHA,'Clang built-in header differs from authenticated Ubuntu package')
+    default=ns.call(['/usr/bin/clang-19','--sysroot=/','-print-resource-dir'],'print-default-clang-resource',20).strip()
+    chosen=ns.call(['/usr/bin/clang-19','--sysroot=/','-resource-dir='+CLANG_RESOURCE,'-print-resource-dir'],
+                   'print-pinned-clang-resource',20).strip()
+    require(chosen==CLANG_RESOURCE,'Clang did not select the signed SDK resource directory')
+    m.emit(stage='verified-clang-builtins-from-signed-sdk',
+           launcherDefault=default if re.fullmatch(r'/[A-Za-z0-9_.+/\-]*',default) else 'unreported',
+           selected=chosen,builtinLimitsSha256=CLANG_LIMITS_SHA)
+    ns.call(['/usr/bin/clang-19','--sysroot=/','-resource-dir='+CLANG_RESOURCE,'--gcc-toolchain=/usr','-Wall','-Wextra','-Werror',
             '-Wno-deprecated-declarations',*HEADER_OPTIONS,*flags,
             '-include','/work/build/JavaScriptCoreGLib/DerivedSources/jsc/jsc.h',
             '-MD','-MF','/work/print-probe.d','-c','/work/print-probe.c',

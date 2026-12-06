@@ -3,7 +3,7 @@ import json
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from prepare_engine_headers import NEEDED, FORWARDING, COPY_PUBLIC, WORK_BUILD, direct_header_plan, compiler_dependencies, header_targets, stage_jsc_public_headers, JSC_INTERFACE, verify_resolved_dependencies, canonical_dependency
+from prepare_engine_headers import NEEDED, FORWARDING, COPY_PUBLIC, WORK_BUILD, direct_header_plan, compiler_dependencies, header_targets, stage_jsc_public_headers, JSC_INTERFACE, verify_resolved_dependencies, canonical_dependency, CLANG_RESOURCE
 
 class Contracts(unittest.TestCase):
     def test_picked_exact_public_headers_not_compilers(self):
@@ -37,7 +37,7 @@ class Contracts(unittest.TestCase):
                 direct_header_plan('\n'.join([*commands,raw]),targets)
 
     def test_compiler_witness_detects_stock_webkit_fallback(self):
-        deps=['/work/build/'+p for p in NEEDED]+[JSC_INTERFACE+'JSBase.h']+['/usr/include/sys/test_'+str(i)+'.h' for i in range(50)]
+        deps=['/work/build/'+p for p in NEEDED]+[JSC_INTERFACE+'JSBase.h',CLANG_RESOURCE+'/include/limits.h']+['/usr/include/sys/test_'+str(i)+'.h' for i in range(50)]
         text='/work/print-probe.o: '+' '.join(deps)
         self.assertEqual(compiler_dependencies(text),set(deps))
         for bad in ('/usr/include/webkitgtk-4.1/webkit/WebKitWebView.h','/tmp/stray.h',
@@ -70,6 +70,8 @@ class Contracts(unittest.TestCase):
             canonical_dependency('/usr/../source/header.h')
         with self.assertRaisesRegex(ValueError,'escaped'):
             canonical_dependency('//usr/include/subdir/../webkitgtk-4.1/runtime/header.h')
+        with self.assertRaisesRegex(ValueError,'escaped'):
+            canonical_dependency('/include/limits.h')
         src='/source/Source/WebKit/UIProcess/API/gtk/SomePublicHeader.h'
         link='/work/build/WebKitGTK/Headers/webkit/SomePublicHeader.h'
         self.assertEqual(verify_resolved_dependencies({link},json.dumps({link:src})),{'authenticated-webkit-source':1})
