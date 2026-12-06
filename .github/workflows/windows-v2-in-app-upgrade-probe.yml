@@ -1,0 +1,255 @@
+name: Isolated Windows v2 in-app upgrade (no release)
+run-name: Test-only Windows upgrade from exact f356161a source
+'on':
+  push:
+    branches: [v2]
+    paths: [release/windows-in-app-upgrade-probe-request.json]
+permissions:
+  contents: read
+concurrency:
+  group: windows-v2-in-app-upgrade-probe-once
+  cancel-in-progress: false
+jobs:
+  upgrade:
+    if: >-
+      github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
+      github.event_name == 'push' && github.run_attempt == 1 && !github.event.forced &&
+      !github.event.created && !github.event.deleted &&
+      startsWith(github.event.head_commit.message, '[windows-v2-in-app-upgrade-once]')
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      BASE_SHA: f356161af80534cb6ca8f2c18bcbc98d484757d5
+      HISTORY_SHA: c1bbaf64ca33cde740818be0684d74ece2d9c02d
+      EXPECTED_SETUP_PREDECESSOR: e99a0df66a967f3d41952177d66deecaf1952986
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+      GIT_CONFIG_COUNT: '2'
+      GIT_CONFIG_KEY_0: core.longpaths
+      GIT_CONFIG_VALUE_0: 'true'
+      GIT_CONFIG_KEY_1: core.autocrlf
+      GIT_CONFIG_VALUE_1: 'false'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: probe
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Admit the exact one-time request
+        working-directory: probe
+        run: |
+          $ErrorActionPreference='Stop'
+          $event=Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+          if ($env:EXPECTED_SETUP_PREDECESSOR -cnotmatch '^[0-9a-f]{40}$' -or $env:GITHUB_RUN_ATTEMPT -cne '1' -or
+              $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_WORKFLOW_REF -cne 'Auto-Plugin/milkup/.github/workflows/windows-v2-in-app-upgrade-probe.yml@refs/heads/v2' -or
+              $event.repository.full_name -cne 'Auto-Plugin/milkup' -or $event.ref -cne 'refs/heads/v2' -or
+              $event.created -ne $false -or $event.deleted -ne $false -or $event.forced -ne $false -or
+              $event.head_commit.id -cne $env:GITHUB_SHA -or $event.after -cne $env:GITHUB_SHA -or
+              ($event.head_commit.message -split '\r?\n',2)[0] -cne '[windows-v2-in-app-upgrade-once]') {throw 'Unexpected event context'}
+          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or (git status --porcelain)) {throw 'Expected a clean exact probe checkout'}
+          if ((git show -s --format=%P HEAD).Trim() -cne $event.before -or
+              (git show -s --format=%P 'HEAD^').Trim() -cne $env:EXPECTED_SETUP_PREDECESSOR) {throw 'Expected only the pinned predecessor, setup and request chain'}
+          $req='release/windows-in-app-upgrade-probe-request.json'
+          $delta=@(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
+          if ($delta.Count -ne 1 -or $delta[0] -cne ("A" + [char]9 + $req)) {throw 'Requested change not isolated'}
+          $files=@('.github/workflows/windows-v2-in-app-upgrade-probe.yml',
+            'scripts/release/in-app-probe/prepare_fixture_overlays.py','scripts/release/in-app-probe/prove_fixture_source.py',
+            'scripts/release/in-app-probe/stage_hosted_harness.py','scripts/release/in-app-probe/isolated-upgrade-binding.ps1')
+          $setup=@(git diff-tree --no-commit-id --name-status --no-renames -r 'HEAD^')
+          $expected=@($files | ForEach-Object {"A" + [char]9 + $_})
+          if ($setup.Count -ne $expected.Count -or @(Compare-Object -ReferenceObject $expected -DifferenceObject $setup -CaseSensitive).Count) {throw 'Exact setup file scope required'}
+          if ((Get-Item -LiteralPath $req).Length -gt 4096) {throw 'Request must be bounded'}
+          $request=Get-Content -LiteralPath $req -Raw | ConvertFrom-Json -AsHashtable
+          $keys=@('schema','expectedParent','productBaseSha','historySha','mode','upload','publish')
+          if ($request.Keys.Count -ne $keys.Count -or @(Compare-Object -ReferenceObject $keys -DifferenceObject @($request.Keys) -CaseSensitive).Count -or
+              $request.schema -ne 1 -or $request.expectedParent -cne $event.before -or $request.productBaseSha -cne $env:BASE_SHA -or
+              $request.historySha -cne $env:HISTORY_SHA -or $request.mode -cne 'isolated-loopback-tls-minisign-windows-upgrade' -or
+              $request.upload -isnot [bool] -or $request.publish -isnot [bool] -or $request.upload -ne $false -or $request.publish -ne $false) {throw 'Wrong or unauthorized probe request'}
+          Write-Host "Admitted product=$env:BASE_SHA recipe=$env:HISTORY_SHA run=$env:GITHUB_RUN_ID"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: f356161af80534cb6ca8f2c18bcbc98d484757d5
+          path: stock
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.19.0
+      - name: Stage exact isolated harness and prove three source identities
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $w=$env:GITHUB_WORKSPACE
+          $t=$env:RUNNER_TEMP
+          $source=Join-Path $w 'stock'
+          $helpers=Join-Path $w 'probe/scripts/release/in-app-probe'
+          $overlays=Join-Path $t 'up-overlays'
+          $layout=Join-Path $w 'probe/.tmp/windows-in-app-test-layout'
+          $null=New-Item -ItemType Directory (Split-Path -Parent $layout)
+          git -C $source fetch --no-tags --depth=1 https://github.com/Auto-Plugin/milkup.git $env:HISTORY_SHA
+          if ((git -C $source rev-parse FETCH_HEAD).Trim() -cne $env:HISTORY_SHA) {throw 'Exact public historical recipe unavailable'}
+          python -B (Join-Path $helpers 'prepare_fixture_overlays.py') $source $overlays
+          python -B (Join-Path $helpers 'stage_hosted_harness.py') $source $layout
+          $m=Join-Path $overlays 'overlay-manifest.json'
+          $report=Get-Content -LiteralPath $m -Raw | ConvertFrom-Json -AsHashtable
+          $phases=[ordered]@{stock='unmodified-beta10-base';client='instrumented-beta10-client';target='version-only-beta11-target'}
+          foreach($name in $phases.Keys) {
+            $phase=$phases[$name]
+            $dir=Join-Path $w $name
+            if ($name -cne 'stock') {
+              git clone --quiet --shared --no-checkout $source $dir
+              git -C $dir config user.name 'Isolated Windows updater fixture'
+              git -C $dir config user.email 'ephemeral-fixture@localhost'
+              git -C $dir config commit.gpgSign false
+              git -C $dir config core.hooksPath (Join-Path $t 'no-fixture-hooks')
+              git -C $dir checkout --quiet --detach $env:BASE_SHA
+              $paths=@($report.fixtureOverlays[$phase].Keys)
+              foreach($p in $paths) {
+                Copy-Item -LiteralPath (Join-Path $overlays "$phase/$p") -Destination (Join-Path $dir $p)
+              }
+              git -C $dir add -- @paths
+              git -C $dir commit --quiet -m "NON-DISTRIBUTABLE same-run fixture: $phase"
+            }
+            $proof = python -B (Join-Path $helpers 'prove_fixture_source.py') $dir $m $phase
+            $proof | Set-Content -LiteralPath (Join-Path $t "up-proof-$name.json") -Encoding utf8
+            $p=$proof | ConvertFrom-Json
+            Write-Host "source=$($p.sourceSha) phase=$phase channel=$($p.productionChannelSha256)"
+            Push-Location -LiteralPath $dir
+            try { node scripts/check-versions.mjs } finally { Pop-Location }
+          }
+      - name: Loopback TLS and evidence preflight, then PowerShell syntax checks
+        working-directory: probe/.tmp/windows-in-app-test-layout
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:TEST_DOTNET=(Get-Process -Id $PID).Path
+          node --test scripts/release/in-app-update-server.test.mjs scripts/release/in-app-update-contract.test.mjs
+          if ($LASTEXITCODE) {throw 'TLS or evidence tests failed'}
+          foreach ($f in Get-ChildItem -LiteralPath scripts -Filter '*.ps1' -Recurse -File) {
+            $tokens=$null;$errors=$null
+            [void][Management.Automation.Language.Parser]::ParseFile($f.FullName,[ref]$tokens,[ref]$errors)
+            if ($errors.Count) {throw "Invalid harness script: $($f.Name)"}
+          }
+      - name: Verify unchanged legacy PE inspector before Cargo build
+        working-directory: stock
+        run: |
+          $ErrorActionPreference='Stop'
+          $sample=Join-Path $env:SystemRoot 'System32/kernel32.dll'
+          $expectedVersion=[Diagnostics.FileVersionInfo]::GetVersionInfo($sample).ProductVersion
+          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+          node --input-type=module -e "import assert from 'node:assert/strict';import fs from 'node:fs';import {createHash} from 'node:crypto';import {inspectWindowsInstaller} from './scripts/release/prepare-recovery-kit.mjs';const [f,v]=process.argv.slice(1), b=fs.readFileSync(f);assert.equal(b.readUInt16LE(0),0x5a4d);const r=inspectWindowsInstaller(f);assert.equal(r.productVersion,v);assert.equal(r.sha256,createHash('sha256').update(b).digest('hex'));console.log('legacy PE host preflight passed')" $sample $expectedVersion
+          if ($LASTEXITCODE) {throw 'Legacy Windows PE host preflight failed'}
+      - name: Pin build tools and restore each source without changing tracked files
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --global pnpm@11.7.0 --ignore-scripts
+          rustup toolchain install 1.99.0 --profile minimal
+          echo RUSTUP_TOOLCHAIN=1.99.0 >> "$GITHUB_ENV"
+          npm install --prefix "$RUNNER_TEMP/milkup-math-input" --ignore-scripts --no-audit --no-fund katex@0.19.0
+          for phase in stock client target; do
+            (
+              cd "$phase"
+              pnpm install --frozen-lockfile --config.manage-package-manager-versions=false
+              node --input-type=module -e "import fs from 'node:fs'; import path from 'node:path'; fs.mkdirSync('plugins/math/node_modules',{recursive:true}); fs.symlinkSync(path.join(process.env.RUNNER_TEMP,'milkup-math-input/node_modules/katex'), 'plugins/math/node_modules/katex','junction');"
+              node scripts/release/update-readiness.mjs --candidate
+              test -z "$(git status --porcelain)"
+            )
+          done
+      - name: Prepare pinned Windows packaging tools once
+        working-directory: stock
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $evidence=Join-Path $env:RUNNER_TEMP 'up-tools'
+          $null=New-Item -ItemType Directory -Path $evidence
+          ./scripts/ci/prepare-windows-nsis-tools.ps1 -EvidenceDirectory $evidence
+      - name: Build fresh unmodified and version-only standard NSIS candidates
+        run: |
+          $ErrorActionPreference='Stop'
+          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+          foreach ($phase in @('stock','target')) {
+            $proof=Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP "up-proof-$phase.json") -Raw | ConvertFrom-Json
+            Push-Location -LiteralPath (Join-Path $env:GITHUB_WORKSPACE $phase)
+            try {
+              node scripts/release/build-candidate.mjs windows-standard (Join-Path $env:RUNNER_TEMP "up-$phase-build") $proof.sourceSha
+              if ($LASTEXITCODE) {throw "Fresh installer build failed: $phase"}
+            } finally { Pop-Location }
+          }
+      - name: Build isolated instrumented old client executable, not an installer
+        working-directory: client
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/up-client-build"
+          node scripts/ci/prepare-bundled-plugins.mjs
+          pnpm --filter @milkup/desktop tauri build --ci --no-bundle --features ci-update-fixture -- --locked
+          test -z "$(git status --porcelain)"
+      - name: Bind independent same-run receipts, then use real native About upgrade
+        working-directory: probe/.tmp/windows-in-app-test-layout
+        timeout-minutes: 18
+        run: |
+          $ErrorActionPreference='Stop'
+          $t=$env:RUNNER_TEMP
+          $proof=@{}
+          foreach ($name in 'stock','client','target') {
+            $proof[$name]=Get-Content -LiteralPath (Join-Path $t "up-proof-$name.json") -Raw | ConvertFrom-Json
+            $conf=Join-Path $env:GITHUB_WORKSPACE "$name/release/update-channel.json"
+            if ((Get-FileHash -LiteralPath $conf -Algorithm SHA256).Hash.ToLowerInvariant() -cne $proof[$name].productionChannelSha256 -or $proof[$name].productBaseSha -cne $env:BASE_SHA) {throw 'Production channel or product base changed'}
+          }
+          $baseDir=Join-Path $t 'up-stock-build/deliverable'
+          $targetDir=Join-Path $t 'up-target-build/deliverable'
+          $stock=& node scripts/release/verify-candidate.mjs $baseDir $proof.stock.sourceSha windows-standard
+          if ($LASTEXITCODE) {throw 'Wrong old package receipt'}
+          $stock=$stock | ConvertFrom-Json
+          $target=& node scripts/release/verify-candidate.mjs $targetDir $proof.target.sourceSha windows-standard
+          if ($LASTEXITCODE) {throw 'Wrong target package receipt'}
+          $target=$target | ConvertFrom-Json
+          $clientApp=Join-Path $t 'up-client-build/release/milkup-desktop.exe'
+          $targetApp=Join-Path $t 'up-target-build/cargo-target/x86_64-pc-windows-msvc/release/milkup-desktop.exe'
+          foreach($entry in @(@{file=$clientApp;version='2.0.0-beta.10'},@{file=$targetApp;version='2.0.0-beta.11'})){
+            $item=Get-Item -LiteralPath $entry.file
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $item.Length -lt 1MB -or $item.Length -gt 128MB -or $item.VersionInfo.ProductVersion -cne $entry.version) {throw 'Expected reviewed executable and version'}
+          }
+          if ($stock.version -cne '2.0.0-beta.10' -or $target.version -cne '2.0.0-beta.11' -or $target.installer.bytes -ge 32MB) {throw 'Wrong or unbounded fixture installers'}
+          $fixture=Join-Path $t 'up-stage-client'
+          $null=New-Item -ItemType Directory -Path $fixture
+          $clientHash=(Get-FileHash -LiteralPath $clientApp -Algorithm SHA256).Hash.ToLowerInvariant()
+          $targetHash=(Get-FileHash -LiteralPath $targetApp -Algorithm SHA256).Hash.ToLowerInvariant()
+          Copy-Item -LiteralPath $clientApp -Destination (Join-Path $fixture 'milkup-desktop.exe')
+          if ((Get-FileHash -LiteralPath (Join-Path $fixture 'milkup-desktop.exe')).Hash.ToLowerInvariant() -cne $clientHash) {throw 'Fixture copy differs'}
+          @{sourceSha=$proof.client.sourceSha;feature='ci-update-fixture';version='2.0.0-beta.10';sha256=$clientHash;scope='non-distributable'} |
+            ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $fixture 'fixture-manifest.json') -Encoding utf8
+          $binding=Join-Path $fixture 'same-run-binding.json'
+          $bindingProof=[ordered]@{schema=1;scope='isolated-v2-loopback-win-upgrade';runId=$env:GITHUB_RUN_ID;probeSha=$env:GITHUB_SHA;
+            baseSha=$proof.stock.sourceSha;targetSha=$proof.target.sourceSha;clientSha=$proof.client.sourceSha;
+            baseInstallerSha256=$stock.installer.sha256;targetInstallerSha256=$target.installer.sha256;targetBinarySha256=$targetHash;clientBinarySha256=$clientHash}
+          $bindingProof | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $binding -Encoding utf8
+          $env:MILKUP_WINDOWS_UPGRADE_BINDING_SHA256=(Get-FileHash -LiteralPath $binding -Algorithm SHA256).Hash.ToLowerInvariant()
+          $bindLine=ConvertTo-Json -InputObject $bindingProof -Compress
+          Write-Host $bindLine
+          $bindLine | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          $evidence=Join-Path $t 'up-native-evidence'
+          ./scripts/release/run-repair-health-standard.ps1 -Directory $baseDir -SourceSha $env:BASE_SHA -Variant windows-standard -EvidenceDirectory $evidence -InAppUpdateDirectory $targetDir -InAppUpdateFixtureDirectory $fixture
+          $final=& node scripts/release/in-app-update-contract.mjs $evidence $target.installer.path $binding
+          if ($LASTEXITCODE) {throw 'Complete native evidence contract failed'}
+          Write-Host $final
+          $final | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+      - name: Report bounded diagnostic phases, never upload artifacts
+        if: always()
+        run: |
+          $p=Join-Path $env:RUNNER_TEMP 'up-native-evidence/installation.json'
+          if (!(Test-Path -LiteralPath $p -PathType Leaf)) {
+            'No native acceptance record; inspect completed build/preflight steps.' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          if ((Get-Item -LiteralPath $p).Length -gt 2MB) {throw 'Refusing oversized native evidence'}
+          $r=Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
+          $safe=[ordered]@{status=$r.status;sourceSha=$r.sourceSha;forcedCleanup=$r.forcedCleanup;phases=@($r.phases | Select-Object -Last 12 -ExpandProperty name)}
+          $summary=$safe | ConvertTo-Json -Compress
+          Write-Host $summary
+          $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
