@@ -1,0 +1,125 @@
+name: Linux installed Mermaid candidate (no release)
+run-name: Build and smoke the exact isolated Linux Mermaid candidate
+'on':
+  push:
+    branches: [v2]
+    paths: [.github/workflows/linux-mermaid-installed-once.yml]
+permissions:
+  contents: read
+concurrency:
+  group: linux-mermaid-installed-candidate-once
+  cancel-in-progress: false
+jobs:
+  install-smoke:
+    if: >-
+      github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
+      github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
+      !github.event.deleted && !github.event.forced &&
+      github.event.before == 'ed6ef0ee400a107f2da91e55fd95ca4eee7c5f24' &&
+      startsWith(github.event.head_commit.message, '[linux-mermaid-installed-candidate-once]')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Admit exact diagnostic and pin the pristine candidate tree
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" != 0
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = ed6ef0ee400a107f2da91e55fd95ca4eee7c5f24
+          test -z "$(git status --porcelain)"
+          diff -u <(printf '%s\n' $'A\t.github/workflows/linux-mermaid-installed-once.yml' $'A\trelease/linux-mermaid-candidate.patch.gz.b64') \
+            <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
+          sha256sum -c <<'SUM'
+          ae167c404454697cff75cff935b788134d40607a0c21391ad3d332324f6fb515  release/linux-mermaid-candidate.patch.gz.b64
+          SUM
+          base64 --decode release/linux-mermaid-candidate.patch.gz.b64 | gzip --decompress > "$RUNNER_TEMP/mermaid-candidate.patch"
+          (cd "$RUNNER_TEMP" && echo 'dc6f04eafa4eda7d97b4187ecbfc01e8a1125e42963b5ab0526833ece6969637  mermaid-candidate.patch' | sha256sum -c)
+          git worktree add --detach "$RUNNER_TEMP/mermaid-candidate-source" ed6ef0ee400a107f2da91e55fd95ca4eee7c5f24
+          cd "$RUNNER_TEMP/mermaid-candidate-source"
+          git apply --check --index "$RUNNER_TEMP/mermaid-candidate.patch"
+          git apply --index "$RUNNER_TEMP/mermaid-candidate.patch"
+          tree="$(git write-tree)"
+          test "$tree" = 9d9c76b68844697bb09690a1341798f18eab002a
+          source_commit="$(GIT_AUTHOR_NAME='Milkup QA' GIT_AUTHOR_EMAIL='qa@example.invalid' \
+            GIT_COMMITTER_NAME='Milkup QA' GIT_COMMITTER_EMAIL='qa@example.invalid' \
+            GIT_AUTHOR_DATE='2026-12-06T16:05:00Z' GIT_COMMITTER_DATE='2026-12-06T16:05:00Z' \
+            git commit-tree "$tree" -p ed6ef0ee400a107f2da91e55fd95ca4eee7c5f24 -m 'Exact Linux Mermaid QA source')"
+          git reset --hard "$source_commit"
+          test -z "$(git status --porcelain)"
+          echo "Exact diagnostic source commit $source_commit tree $tree"
+          echo "MILKUP_LINUX_MERMAID_SOURCE_SHA=$source_commit" >> "$GITHUB_ENV"
+          echo 'RUSTUP_TOOLCHAIN=1.99.0' >> "$GITHUB_ENV"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.19.0
+      - name: Install authenticated native tools on the ephemeral runner
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libssl-dev pkg-config patchelf \
+            libx11-dev webkitgtk-webdriver xdotool x11-utils fonts-noto-cjk xvfb xauth dbus-x11
+          npm install --global pnpm@11.7.0 --ignore-scripts --no-fund --no-audit
+          rustup toolchain install 1.99.0 --profile minimal
+      - name: Restore locked inputs and build the unsigned exact deb
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/mermaid-candidate-source"
+          test "$(git rev-parse HEAD)" = "$MILKUP_LINUX_MERMAID_SOURCE_SHA"
+          pnpm install --frozen-lockfile --config.manage-package-manager-versions=false
+          npm install --prefix "$RUNNER_TEMP/milkup-math-input" --ignore-scripts --no-audit --no-fund katex@0.19.0
+          node --input-type=module -e "import fs from 'node:fs'; import path from 'node:path'; fs.mkdirSync('plugins/math/node_modules',{recursive:true}); fs.symlinkSync(path.join(process.env.RUNNER_TEMP,'milkup-math-input/node_modules/katex'), 'plugins/math/node_modules/katex', 'dir');"
+          node scripts/check-versions.mjs
+          pnpm --filter @milkup/desktop typecheck
+          node scripts/release/build-candidate.mjs linux-deb "$RUNNER_TEMP/mermaid-deb" "$MILKUP_LINUX_MERMAID_SOURCE_SHA"
+          node scripts/release/verify-candidate.mjs "$RUNNER_TEMP/mermaid-deb/deliverable" "$MILKUP_LINUX_MERMAID_SOURCE_SHA" linux-deb
+      - name: Confirm stock sandbox and install matching binary for GUI smoke
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/mermaid-candidate-source"
+          test -z "${WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS:-}${LD_PRELOAD:-}"
+          cc scripts/ci/linux-webkit-preflight.c -o "$RUNNER_TEMP/milkp-webkit-preflight" $(pkg-config --cflags --libs webkit2gtk-4.1 gtk+-3.0)
+          timeout --signal=TERM --kill-after=5s 40s xvfb-run -a dbus-run-session -- "$RUNNER_TEMP/milkp-webkit-preflight"
+          cc -Wall -Wextra -Werror scripts/ci/linux-window-close.c -o "$RUNNER_TEMP/milkp-window-close" -lX11
+          cargo install tauri-driver --version 2.1.0 --locked
+          test ! -e /usr/bin/milkup-desktop
+          if dpkg-query --status milkup >/dev/null 2>&1; then echo 'Refusing an existing installation'; exit 1; fi
+          mkdir -m 700 "$RUNNER_TEMP/mermaid-smoke-evidence"
+          shopt -s nullglob
+          package=("$RUNNER_TEMP"/mermaid-deb/deliverable/*.deb)
+          test "${#package[@]}" = 1
+          dpkg-deb --extract "${package[0]}" "$RUNNER_TEMP/mermaid-deb-extracted"
+          touch "$RUNNER_TEMP/mermaid-deb-owned"
+          sudo dpkg --install "${package[0]}"
+          cmp "$RUNNER_TEMP/mermaid-deb-extracted/usr/bin/milkup-desktop" /usr/bin/milkup-desktop
+          sha256sum "${package[0]}" /usr/bin/milkup-desktop
+          export MILKUP_LINUX_MERMAID_BINARY_SHA="$(sha256sum /usr/bin/milkup-desktop | cut -d' ' -f1)"
+          export MILKUP_LINUX_MERMAID_INSTALLED_RUN=1 MILKUP_NATIVE_EXCLUSIVE_DISPLAY=1
+          export MILKUP_NATIVE_EVIDENCE_DIR="$RUNNER_TEMP/mermaid-smoke-evidence"
+          export MILKUP_NATIVE_CLOSE_HELPER="$RUNNER_TEMP/milkp-window-close"
+          timeout --signal=TERM --kill-after=10s 400s xvfb-run -a -s '-screen 0 1400x1000x24 -dpi 96' \
+            dbus-run-session -- bash scripts/ci/run-linux-mermaid-installed.sh
+      - name: Clean this run's installation and print bounded QA evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/mermaid-smoke-evidence"
+          if test -f "$out/mermaid-linux-installed.json"; then head -c 22000 "$out/mermaid-linux-installed.json"; fi
+          if test -f "$out/mermaid-driver.log"; then grep -- 'MILKUP_FIXED_MERMAID' "$out/mermaid-driver.log" | tail -n 80 || true; fi
+          if test -f "$RUNNER_TEMP/mermaid-deb-owned"; then
+            sudo dpkg --remove milkup
+            test ! -e /usr/bin/milkup-desktop
+          fi
