@@ -1,0 +1,54 @@
+name: Linux native print headers (no runtime or release)
+run-name: Compile native GTK3 print fixture against authenticated generated headers
+'on':
+  push:
+    branches: [v2]
+    paths: [.github/workflows/webkit-native-print-header-preflight.yml]
+permissions:
+  contents: read
+concurrency:
+  group: webkit-native-print-headers-once
+  cancel-in-progress: false
+jobs:
+  headers:
+    if: >-
+      github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
+      github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
+      !github.event.deleted && !github.event.forced &&
+      github.event.before == 'fc101bae60ea8c7205d6bd6daf4bcf9c515beff9' &&
+      startsWith(github.event.head_commit.message, '[webkit-native-print-headers-once]')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify scoped header-only commit and fixture identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = 'fc101bae60ea8c7205d6bd6daf4bcf9c515beff9'
+          test -z "$(git status --porcelain)"
+          diff -u <(printf '%s\n' \
+            $'A\t.github/workflows/webkit-native-print-header-preflight.yml' \
+            $'A\tscripts/release/webkit-ubuntu-configure/prepare_engine_headers.py' \
+            $'A\tscripts/release/webkit-ubuntu-configure/print-probe.c' \
+            $'A\tscripts/release/webkit-ubuntu-configure/test_prepare_engine_headers.py') \
+            <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
+          printf '%s  %s\n' \
+            cdccb19d86a71290df04b4b62daa29f5003780bdee99b2fc1d6bd23d3e2edae0 \
+            scripts/release/webkit-ubuntu-configure/print-probe.c | sha256sum --check
+      - name: Check generated header and dependency receipt contracts
+        working-directory: scripts/release/webkit-ubuntu-configure
+        run: python3 -B -m unittest -v test_prepare_engine_headers test_trace_423
+      - name: Compile one fixture, not WebKit, within the authenticated SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/milk-print-headers-home"
+          env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+            HOME="$RUNNER_TEMP/milk-print-headers-home" TMPDIR="$RUNNER_TEMP" \
+            python3 -B scripts/release/webkit-ubuntu-configure/prepare_engine_headers.py \
+            "$RUNNER_TEMP/milk-print-headers-sdk"
