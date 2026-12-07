@@ -1,4 +1,6 @@
 """Drive the exact same-run native print fixture inside the no-NIC guest."""
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -63,6 +65,29 @@ def report_geometry(raw, evidence):
     print("MILKUP_GUEST_PDF_GEOMETRY "+raw.strip(),flush=True)
 
 
+def emit_owned_pdf_pair(folder, evidence):
+    """Bounded evidence for two known synthetic files; no arbitrary guest data."""
+    pair={}
+    for name in ("links","no-links"):
+        file=folder/(name+".pdf")
+        with os.fdopen(
+            os.open(file,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC),"rb"
+        ) as stream:
+            info=os.fstat(stream.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_uid==UID
+                    and 1024<=info.st_size<=96*1024 and info.st_nlink==1,
+                    "Synthetic PDF is outside evidence envelope")
+            data=stream.read(96*1024+1)
+            require(len(data)==info.st_size and data.startswith(b"%PDF-")
+                    and hashlib.sha256(data).hexdigest()==evidence[name]["outputSha256"],
+                    "Synthetic PDF changed since the same-run process witness")
+            pair[name]=data
+    for name,data in pair.items():
+        for index, offset in enumerate(range(0,len(data),1536)):
+            part=base64.b64encode(data[offset:offset+1536]).decode("ascii")
+            print(f"MILKUP_GUEST_PDF_BYTES {name} {index:02d} {part}",flush=True)
+
+
 def ordinary_work():
     mark("admit-ordinary-print-process")
     require(os.getuid()==UID and os.getgid()==GID and os.geteuid()==UID,
@@ -92,6 +117,11 @@ def ordinary_work():
         r["webProcessInOwnPidAndNetwork"] is True and r["matchedMappedLibraries"] is True
         and r["exactMainProcessLibraries"] is True for r in evidence.values()),
         "No native exact-process witness for both test cases")
+    # Do not perturb the existing verifier if a sample is outside the export budget.
+    try:
+        emit_owned_pdf_pair(test,evidence)
+    except (OSError, ValueError):
+        print("MILKUP_GUEST_PDF_BYTES_UNAVAILABLE",flush=True)
     mark("verify-pdf-unicode-links-and-pages")
     try:
         measurements=run(["/usr/bin/python3","-I",str(pdf_probe),"verify",str(test)],env=env,limit=45)
