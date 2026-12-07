@@ -1,5 +1,5 @@
 name: Linux exact WebKit guest native PDF fixture (no release)
-run-name: Build and prove same-run WebKit PDF in a disposable offline guest
+run-name: Measure and verify native WebKit PDF link geometry in an offline guest
 'on':
   push:
     branches: [v2]
@@ -7,7 +7,7 @@ run-name: Build and prove same-run WebKit PDF in a disposable offline guest
 permissions:
   contents: read
 concurrency:
-  group: webkit-native-print-gles-pin-once
+  group: webkit-native-print-geometry-once
   cancel-in-progress: false
 jobs:
   native-pdf:
@@ -15,8 +15,8 @@ jobs:
       github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
       github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
       !github.event.deleted && !github.event.forced &&
-      github.event.before == 'ed3231df204d9554921bcfb1bd36cf19193df5c7' &&
-      startsWith(github.event.head_commit.message, '[webkit-native-print-gles-pin-once]')
+      github.event.before == '74191fde56c5db6257948ce483c26cf89a9df128' &&
+      startsWith(github.event.head_commit.message, '[webkit-native-print-geometry-once]')
     runs-on: ubuntu-26.04
     timeout-minutes: 235
     steps:
@@ -30,11 +30,14 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P HEAD)" = ed3231df204d9554921bcfb1bd36cf19193df5c7
+          test "$(git show -s --format=%P HEAD)" = 74191fde56c5db6257948ce483c26cf89a9df128
           test -z "$(git status --porcelain)"
           diff -u <(printf '%s\n' \
             $'M\t.github/workflows/webkit-native-guest-pdf.yml' \
-            $'M\tscripts/release/webkit-ubuntu-configure/prepare_engine_headers.py') \
+            $'M\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/augment_engine_guest_seed.py' \
+            $'M\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/hosted-same-run-draft/pdf_links.py' \
+            $'M\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/run_print_in_guest.py' \
+            $'M\tscripts/release/webkit-ubuntu-configure/native-pdf/guest/runner_qemu_guest.py') \
             <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
       - name: Validate non-execution controls before downloading runtime inputs
         shell: bash
@@ -42,6 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B -c 'from pathlib import Path; from prepare_engine_headers import FIXTURE_SHA, file_digest, require; f = Path("print-probe.c"); require(f.is_file() and not f.is_symlink() and file_digest(f) == FIXTURE_SHA, "Signed engine fixture pin does not match exact source"); print("Pinned engine fixture SHA256:", FIXTURE_SHA)'
+          PYTHONPATH=native-pdf/engine python3 -B -c 'from augment_engine_guest_seed import HERE, PDF_LINKS_SHA, bound; bound(HERE/"hosted-same-run-draft"/"pdf_links.py", PDF_LINKS_SHA, 64*1024); print("Pinned PDF geometry checker SHA256:", PDF_LINKS_SHA)'
           python3 -B -m unittest -v test_trace_423 test_preflight_private_rpath_links
           python3 -B -m unittest discover -s native-pdf/engine -p 'test_*.py' -v
           python3 -B -m unittest discover -s native-pdf/guest -p 'test_boot_media_seed_permissions.py' -v

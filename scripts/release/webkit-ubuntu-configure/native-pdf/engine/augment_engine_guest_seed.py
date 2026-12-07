@@ -12,7 +12,7 @@ from stage_runtime_contract import file_digest, require
 HERE=Path(__file__).resolve().parent
 GUEST="/opt/milkup-print-proof"
 MEDIA="/mnt/milkqa-seed"
-PDF_LINKS_SHA="cb6a5961cd9383cda4aab92c423c6068155f4d8af754ade8996d9bdbbed5893a"
+PDF_LINKS_SHA="fb427acc8aaf394ddc127cca994a93713c095a0c69f544cc73c0e9cb19ab756e"
 SCRIPTS=("stage_runtime_contract.py","deploy_ephemeral_native_stage.py","deploy_guest_private_runtime.py",
          "guest_engine_loader.py","engine_pdf_witness.py","run_print_in_guest.py")
 

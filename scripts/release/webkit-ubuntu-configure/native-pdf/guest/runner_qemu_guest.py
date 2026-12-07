@@ -107,7 +107,7 @@ def run_engine(root,work,base,seal):
         label, _, rest=line.partition(" ")
         if label in {"MILKUP_GUEST_PACKAGE_INSTALL","MILKUP_GUEST_DIRECT_LIBRARIES","MILKUP_GUEST_PRIVATE_WEBKIT",
                      "MILKUP_GUEST_ENGINE_LOADER","MILKUP_GUEST_NATIVE_WEBKIT_PDF","MILKUP_GUEST_APT_FAILURE",
-                     "MILKUP_GUEST_NATIVE_PRINT_FAILURE"}:
+                     "MILKUP_GUEST_NATIVE_PRINT_FAILURE","MILKUP_GUEST_PDF_GEOMETRY"}:
             assert label not in markers
             assert len(rest)<=8192, "Guest typed marker exceeded log budget"
             markers[label]=json.loads(rest)

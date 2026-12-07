@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Research-only URI/rectangle contract. Does not rewrite PDFs."""
-import argparse, hashlib, html, json, pathlib, subprocess, xml.etree.ElementTree as ET
+import argparse, hashlib, html, json, math, pathlib, subprocess, xml.etree.ElementTree as ET
 
 CHINESE = '中文复制验收：春风又绿江南岸，明月何时照我还。'
 PAIRS = '文⽂风⻛又⼜月⽉'
@@ -50,6 +50,35 @@ def inspect(pdf):
 def union(rects):
     return [min(r[0] for r in rects),min(r[1] for r in rects),max(r[2] for r in rects),max(r[3] for r in rects)]
 
+def geometry_probe(results):
+    """Log only bounded coordinates from the owned synthetic fixture pair."""
+    def rect(value):
+        assert len(value) == 4 and all(math.isfinite(v) and abs(v) <= 10000 for v in value)
+        return [round(v, 3) for v in value]
+
+    def document(sample):
+        compact = ''.join(sample['text'].split())
+        return {
+            'sha256': sample['sha256'], 'pages': sample['pages'], 'linkCount': len(sample['links']),
+            'textSha256': hashlib.sha256(sample['text'].encode()).hexdigest(),
+            'exactChineseAndRadicalCopies': [compact.count(CHINESE), compact.count(PAIRS)],
+        }
+
+    sample = results['links']
+    cases = []
+    for c in CASES:
+        words = [[rect(w['rect']) for w in sample['words']
+                  if w['page'] == c['page'] and w['text'] == text][:2] for text in c['words']]
+        targets = [a['rect'] for a in sample['links']
+                   if (a['page'], a['uri']) == (c['page'], c['uri'])]
+        cases.append({'case': c['words'][0], 'page': c['page'], 'words': words,
+                      'rectangleCount': len(targets), 'rectangles': [rect(r) for r in targets[:24]]})
+    return {
+        'scope': 'native-synthetic-pair-measurements-not-acceptance',
+        'files': {k: document(v) for k, v in results.items()}, 'cases': cases,
+    }
+
+
 def verify(sample, linked=True, unicode=True):
     assert sample['pages']==3, 'Exactly three fixture pages required'
     if unicode:
@@ -94,6 +123,9 @@ if __name__=='__main__':
                 assert str(e)=='URI/page set mismatch';rejected=True
             assert rejected, 'Old backend must fail the positive URI contract'
         else:
+            report=json.dumps(geometry_probe(results),separators=(',',':'),allow_nan=False)
+            assert len(report)<=7600, 'Geometry evidence exceeded serial budget'
+            print(report,flush=True)
             verify(results['links']);verify(results['no-links'],linked=False)
             assert results['links']['text']==results['no-links']['text'], 'Annotations must not alter extracted text'
         (a.directory/'result.json').write_text(json.dumps({'status':'passed','scope':a.operation,'pdfSha256':{k:v['sha256'] for k,v in results.items()}},indent=2))

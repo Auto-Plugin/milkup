@@ -51,6 +51,18 @@ def seed_fixture(hash_expected):
     os.chown(ordinary,UID,GID)
 
 
+def report_geometry(raw, evidence):
+    require(isinstance(raw,str) and 0<len(raw)<=7601 and len(raw.splitlines())==1,
+            "Missing or unbounded geometry receipt")
+    report=json.loads(raw)
+    files=report.get("files",{})
+    require(report.get("scope")=="native-synthetic-pair-measurements-not-acceptance"
+            and set(files)==set(evidence)
+            and all(files[k].get("sha256")==evidence[k]["outputSha256"] for k in evidence),
+            "Geometry receipt must bind both real observed PDF hashes")
+    print("MILKUP_GUEST_PDF_GEOMETRY "+raw.strip(),flush=True)
+
+
 def ordinary_work():
     mark("admit-ordinary-print-process")
     require(os.getuid()==UID and os.getgid()==GID and os.geteuid()==UID,
@@ -81,7 +93,13 @@ def ordinary_work():
         and r["exactMainProcessLibraries"] is True for r in evidence.values()),
         "No native exact-process witness for both test cases")
     mark("verify-pdf-unicode-links-and-pages")
-    run(["/usr/bin/python3","-I",str(pdf_probe),"verify",str(test)],env=env,limit=45)
+    try:
+        measurements=run(["/usr/bin/python3","-I",str(pdf_probe),"verify",str(test)],env=env,limit=45)
+    except subprocess.CalledProcessError as error:
+        if error.stdout:
+            report_geometry(error.stdout,evidence)
+        raise
+    report_geometry(measurements,evidence)
     mark("bind-independently-verified-pdf-hashes")
     result=json.loads((test/"result.json").read_text())
     require(result=={"status":"passed","scope":"verify",
