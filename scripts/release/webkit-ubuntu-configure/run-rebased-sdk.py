@@ -15,7 +15,7 @@ from urllib.request import build_opener, HTTPRedirectHandler
 import run as m
 from isolated_configure import run_pipeline
 
-SNAPSHOT = 'https://snapshot.ubuntu.com/ubuntu/20261205T130000Z/'
+SNAPSHOT = 'https://snapshot.ubuntu.com/ubuntu/20261206T050000Z/'
 DEBIAN = 'https://deb.debian.org/debian-security/'
 KEYS = 'https://ftp-master.debian.org/keys/'
 UBUNTU_KEY = 'F6ECB3762474EDA9D21B7022871920D1991BC93C'
@@ -25,8 +25,8 @@ SECURITY_KEYS = {
 }
 RELEASES = {
     'resolute': ('archive.ubuntu.com', '45f95ce276cdba3e41870516a130e03c58b8b7a79e9546b0efe9e526d255740c'),
-    'resolute-updates': ('archive.ubuntu.com', 'eb629db027e59ee92a3eb9fc7f9eb403ff1a4ecfb9b354a1f39968d20a013d87'),
-    'resolute-security': ('security.ubuntu.com', '3dc22ca1e8afc260a2941a48f44abd4be5f781725f51632b6d3572d181bea006'),
+    'resolute-updates': ('archive.ubuntu.com', '7a1295832343234250b0749e2b4a8436d5ac5d1687a788cca3da15f1cb7a4557'),
+    'resolute-security': ('security.ubuntu.com', 'd5888f6dc570291bb5fa648eaf175da963dfda906c8f545deccbc211f098efbb'),
 }
 LOCK_SHA = '0efaa1955d3383eb9c3dca71ab0c0857ab4a9c892647cf886aac675ed311143c'
 PLAN = m.D / 'rebased-sdk-20261206.json'

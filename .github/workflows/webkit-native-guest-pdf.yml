@@ -7,7 +7,7 @@ run-name: Preserve hash-bound synthetic PDFs for independent visible-ink measure
 permissions:
   contents: read
 concurrency:
-  group: webkit-native-print-ink-bytes-once
+  group: webkit-native-print-fresh-ink-once
   cancel-in-progress: false
 jobs:
   native-pdf:
@@ -15,8 +15,8 @@ jobs:
       github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
       github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
       !github.event.deleted && !github.event.forced &&
-      github.event.before == 'ab819516e99583530caa46f6373cda32d58308be' &&
-      startsWith(github.event.head_commit.message, '[webkit-native-print-ink-bytes-once]')
+      github.event.before == '084d6e9217f14d069fe83ce6444379475eeb07bf' &&
+      startsWith(github.event.head_commit.message, '[webkit-native-print-fresh-ink-once]')
     runs-on: ubuntu-26.04
     timeout-minutes: 235
     steps:
@@ -30,12 +30,11 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P HEAD)" = ab819516e99583530caa46f6373cda32d58308be
+          test "$(git show -s --format=%P HEAD)" = 084d6e9217f14d069fe83ce6444379475eeb07bf
           test -z "$(git status --porcelain)"
           diff -u <(printf '%s\n' \
             $'M\t.github/workflows/webkit-native-guest-pdf.yml' \
-            $'M\tscripts/release/webkit-ubuntu-configure/native-pdf/engine/run_print_in_guest.py' \
-            $'M\tscripts/release/webkit-ubuntu-configure/native-pdf/guest/runner_qemu_guest.py') \
+            $'M\tscripts/release/webkit-ubuntu-configure/run-rebased-sdk.py') \
             <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
       - name: Validate non-execution controls before downloading runtime inputs
         shell: bash
