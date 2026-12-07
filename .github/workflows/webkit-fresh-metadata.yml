@@ -1,0 +1,47 @@
+name: Linux signed PDF input metadata preflight (no build)
+run-name: Verify fresh Ubuntu metadata and exact WebKit PDF input locks
+'on':
+  push:
+    branches: [v2]
+    paths: [.github/workflows/webkit-fresh-metadata.yml]
+permissions:
+  contents: read
+concurrency:
+  group: webkit-fresh-metadata-once
+  cancel-in-progress: false
+jobs:
+  metadata-only:
+    if: >-
+      github.repository == 'Auto-Plugin/milkup' && github.ref == 'refs/heads/v2' &&
+      github.event_name == 'push' && github.run_attempt == 1 && !github.event.created &&
+      !github.event.deleted && !github.event.forced &&
+      github.event.before == '3e972bc6f96fbf77da329df9e555337979e81c99' &&
+      startsWith(github.event.head_commit.message, '[webkit-fresh-metadata-once]')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact one-time metadata-only scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = 3e972bc6f96fbf77da329df9e555337979e81c99
+          test -z "$(git status --porcelain)"
+          diff -u <(printf '%s\n' \
+            $'A\t.github/workflows/webkit-fresh-metadata.yml' \
+            $'A\tscripts/release/webkit-ubuntu-configure/verify-fresh-metadata.py') \
+            <(git diff-tree --no-commit-id --name-status --no-renames -r HEAD)
+      - name: Check signed dates and exact SDK, guest, QEMU and Debian source metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/milk-fresh-metadata-home"
+          env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+            HOME="$RUNNER_TEMP/milk-fresh-metadata-home" TMPDIR="$RUNNER_TEMP" \
+            python3 -B scripts/release/webkit-ubuntu-configure/verify-fresh-metadata.py \
+            "$RUNNER_TEMP/milk-fresh-metadata-owned"
