@@ -166,6 +166,7 @@ export function createDesktopDocumentPresentationService(
   let cacheScope = ''
   let continuationScope = ''
   let continuationPasses = 0
+  let continuationErrors = new Map<string, DocumentPresentationFragment>()
   const evict = (key: string) => {
     const entry = fenceCache.get(key)
     if (!entry) return
@@ -184,6 +185,7 @@ export function createDesktopDocumentPresentationService(
     cacheScope = ''
     continuationScope = ''
     continuationPasses = 0
+    continuationErrors.clear()
   }
   const context = createMarkdownWindowContextReader({ source: () => options.current()?.source })
   const provideInternal = async (
@@ -347,9 +349,13 @@ export function createDesktopDocumentPresentationService(
       if (!background && continuationScope !== progressScope) {
         continuationScope = progressScope
         continuationPasses = 0
+        continuationErrors = new Map()
       }
+      // Carry only a validated source diagnostic between paints of this exact window.
+      // A background request or an obsolete window cannot populate its successor.
+      const errors = background ? undefined : continuationErrors
       let nativeUnitAdmitted = false
-      let nativeCacheProgress = false
+      let nativeProgress = false
       let deferredNativeUnit = false
       let resourceLimited = false
       const isPure = (declaration: DesktopDocumentRenderer) =>
@@ -434,6 +440,16 @@ export function createDesktopDocumentPresentationService(
         }
         assertRendererActive()
         const cacheKey = fenceKey(declaration, input)
+        const diagnostic = cacheKey === undefined ? undefined : errors?.get(cacheKey)
+        if (diagnostic) {
+          const result = copyDocumentPresentationResult(
+            { complete: true, fragments: [{ ...diagnostic, from: input.from, to: input.to }] },
+            input,
+            declaration,
+          )
+          acceptedRenderers.set(declaration, assertRendererActive)
+          return result
+        }
         const cached = cacheKey === undefined ? undefined : fenceCache.get(cacheKey)
         if (cached) {
           if (!background) counters.cacheHits++
@@ -509,7 +525,7 @@ export function createDesktopDocumentPresentationService(
                 ) {
                   retainDocumentPngImages(result)
                   fenceCache.set(cacheKey, { result, cost, pure })
-                  nativeCacheProgress ||= pure
+                  nativeProgress ||= pure
                   cacheCost += cost
                   if (background) counters.prefetchReady++
                   trimHistory()
@@ -544,7 +560,26 @@ export function createDesktopDocumentPresentationService(
           : value
         const result = copyDocumentPresentationResult(rebound, input, declaration)
         acceptedRenderers.set(declaration, assertRendererActive)
-        nativeCacheProgress ||= pure && cacheKey !== undefined && fenceCache.has(cacheKey)
+        if (pure && cacheKey !== undefined) {
+          nativeProgress ||= fenceCache.has(cacheKey)
+          const [fragment] = result.fragments
+          if (
+            errors &&
+            errors.size < DOCUMENT_PRESENTATION_LIMITS.fragments &&
+            result.complete &&
+            !result.pending &&
+            result.fragments.length === 1 &&
+            fragment?.layout === 'block' &&
+            fragment.status === 'error' &&
+            fragment.content.type === 'code' &&
+            fragment.content.children.length === 1 &&
+            fragment.content.children[0]?.type === 'text' &&
+            fragment.content.children[0].text === input.source
+          ) {
+            errors.set(cacheKey, fragment)
+            nativeProgress = true
+          }
+        }
         return result
       }
       // Text and mixed-context providers retain their full trusted window. Pure
@@ -686,9 +721,11 @@ export function createDesktopDocumentPresentationService(
                 to: Math.min(range.to, block.to),
               })),
           })
-          const needsNative = unit.providers.some(
-            (provider) => isPure(provider) && !fenceCache.has(fenceKey(provider, input)!),
-          )
+          const needsNative = unit.providers.some((provider) => {
+            if (!isPure(provider)) return false
+            const key = fenceKey(provider, input)!
+            return !fenceCache.has(key) && !errors?.has(key)
+          })
           if (needsNative && nativeUnitAdmitted) {
             complete = false
             deferredNativeUnit = true
@@ -743,6 +780,11 @@ export function createDesktopDocumentPresentationService(
       // Transfer only accepted images to the view. All provider results, including
       // conflicting/over-budget/stale candidates, release their initial ownership.
       retainDocumentPngImages(result)
+      const continueAfterPaint =
+        deferredNativeUnit &&
+        nativeProgress &&
+        (background || ++continuationPasses < DOCUMENT_PRESENTATION_LIMITS.fragments)
+      if (!continueAfterPaint) errors?.clear()
       return {
         request,
         result,
@@ -750,11 +792,7 @@ export function createDesktopDocumentPresentationService(
         // Progress is monotonic within this window: retained active units are
         // never evicted to admit another one. Each pass starts one new native
         // unit, and the existing fragment ceiling bounds the whole sequence.
-        ...(deferredNativeUnit &&
-        nativeCacheProgress &&
-        (background || ++continuationPasses < DOCUMENT_PRESENTATION_LIMITS.fragments)
-          ? { continueAfterPaint: true }
-          : {}),
+        ...(continueAfterPaint ? { continueAfterPaint: true } : {}),
         ...(resourceLimited ? { resourceLimited: true } : {}),
       }
     } finally {

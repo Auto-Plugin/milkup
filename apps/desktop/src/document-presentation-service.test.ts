@@ -731,6 +731,225 @@ describe('viewport-prioritized bounded fence presentation', () => {
     }
     expect(release).toHaveBeenCalledTimes(2)
   })
+  describe('Mermaid source diagnostics during progressive paint', () => {
+    const fence = (body: string) => '```mermaid\n' + body + '\n```'
+    const bad = fence('milkupInvalidGrammarNativeProbe\nA --> B')
+    const good = fence(
+      'flowchart LR\nA[Start] --> B[End]\nstyle A fill:#1eb3d6\nstyle B fill:#e05ca8',
+    )
+    const documentText = (...fences: string[]) =>
+      ['# Fixed response fixture', ...fences, 'Save sentinel'].join('\n\n')
+    function setup(text: string) {
+      let current = fixture(text)
+      let generation = 1
+      let documentIdentity = current.doc
+      let beforeResult: (() => void | Promise<void>) | undefined
+      const render = vi.fn(
+        async (
+          _p: string,
+          _r: string,
+          input: DocumentPresentationRequest,
+        ): Promise<DocumentPresentationResult> => {
+          await beforeResult?.()
+          const failed = input.source.includes('InvalidGrammar')
+          const message = 'Unknown diagram: ' + input.source.split('\n')[1]
+          return {
+            complete: true,
+            fragments: [
+              {
+                from: input.from,
+                to: input.to,
+                layout: 'block',
+                ...(failed ? { status: 'error' as const, message } : {}),
+                accessibleText: failed ? message : 'flowchart',
+                content: failed
+                  ? { type: 'code', children: [{ type: 'text', text: input.source }] }
+                  : createDocumentPngImage({ bytes: tinyPng, width: 1, height: 1, release() {} }),
+              },
+            ],
+          }
+        },
+      )
+      const service = createDesktopDocumentPresentationService({
+        current: () => ({ source: current.source, identity: current.doc, documentIdentity }),
+        theme: () => 'light',
+        renderers: () => [{ ...fenceDeclaration, fenceLanguages: ['mermaid'] }],
+        rendererGeneration: () => generation,
+        cacheableFence: () => true,
+        render,
+      })
+      const pass = async (signal = new AbortController().signal) => {
+        const response = await service.provide(current.window, { signal })
+        try {
+          return {
+            again: response.continueAfterPaint === true,
+            fragments: response.result.fragments.map(({ from, to, status, message, content }) => ({
+              from,
+              to,
+              status,
+              message,
+              type: content.type,
+            })),
+          }
+        } finally {
+          disposeDocumentPngImages(response.result)
+        }
+      }
+      return {
+        service,
+        render,
+        pass,
+        replace(text: string) {
+          current = fixture(text)
+          documentIdentity = current.doc
+        },
+        edit(text: string) {
+          const version = current.source.version + 1
+          current = fixture(text)
+          current.source = new MemoryDocumentSource({
+            documentId: 'doc',
+            version,
+            document: current.doc,
+          })
+          current.window.sourceVersion = version
+        },
+        revoke() {
+          generation++
+        },
+        before(fn?: typeof beforeResult) {
+          beforeResult = fn
+        },
+      }
+    }
+    it('publishes the original bad-before-good fixture in two paints and caches only the PNG', async () => {
+      const text = documentText(bad, good)
+      const f = setup(text)
+      try {
+        const first = await f.pass()
+        expect(first.fragments).toEqual([
+          {
+            from: text.indexOf(bad),
+            to: text.indexOf(bad) + bad.length,
+            status: 'error',
+            message: 'Unknown diagram: milkupInvalidGrammarNativeProbe',
+            type: 'code',
+          },
+        ])
+        expect(f.service.diagnostics().cacheEntries).toBe(0)
+        expect(first.again).toBe(true)
+        const second = await f.pass()
+        expect(second.again).toBe(false)
+        expect(second.fragments).toEqual([
+          ...first.fragments,
+          {
+            from: text.indexOf(good),
+            to: text.indexOf(good) + good.length,
+            status: undefined,
+            message: undefined,
+            type: 'host-png-image',
+          },
+        ])
+        expect(f.render).toHaveBeenCalledTimes(2)
+        expect(f.service.diagnostics().cacheEntries).toBe(1)
+      } finally {
+        f.service.clear()
+      }
+    })
+    it('rebinds duplicate diagnostics and images, makes progress past two different errors, and recovers after edits', async () => {
+      const other = fence('anotherInvalidGrammar')
+      const text = documentText(bad, bad, other, good, good)
+      const f = setup(text)
+      try {
+        expect((await f.pass()).again).toBe(true)
+        expect((await f.pass()).again).toBe(true)
+        const end = await f.pass()
+        expect(end.again).toBe(false)
+        expect(end.fragments.map(({ from, to }) => text.slice(from, to))).toEqual([
+          bad,
+          bad,
+          other,
+          good,
+          good,
+        ])
+        expect(end.fragments.map((x) => x.message)).toEqual([
+          'Unknown diagram: milkupInvalidGrammarNativeProbe',
+          'Unknown diagram: milkupInvalidGrammarNativeProbe',
+          'Unknown diagram: anotherInvalidGrammar',
+          undefined,
+          undefined,
+        ])
+        expect(f.render).toHaveBeenCalledTimes(3)
+        f.replace(documentText(good))
+        expect((await f.pass()).fragments.map((x) => x.type)).toEqual(['host-png-image'])
+        f.replace(documentText(bad))
+        const single = await f.pass()
+        expect(single.again).toBe(false)
+        expect(single.fragments.map((x) => x.status)).toEqual(['error'])
+        expect(f.service.diagnostics().cacheEntries).toBe(0)
+      } finally {
+        f.service.clear()
+      }
+    })
+    it.each(['edit', 'switch', 'generation'] as const)(
+      'expires carried diagnostics on %s between paints',
+      async (change) => {
+        const text = documentText(bad, good)
+        const f = setup(text)
+        try {
+          expect((await f.pass()).again).toBe(true)
+          if (change === 'edit') f.edit(documentText(good, good))
+          if (change === 'switch') f.replace(text)
+          if (change === 'generation') f.revoke()
+          const next = await f.pass()
+          expect(f.render).toHaveBeenCalledTimes(2)
+          if (change === 'edit') {
+            expect(next.again).toBe(false)
+            expect(next.fragments.map((x) => x.type)).toEqual(['host-png-image', 'host-png-image'])
+          } else {
+            expect(next.again).toBe(true)
+            expect(next.fragments.map((x) => x.status)).toEqual(['error'])
+          }
+        } finally {
+          f.service.clear()
+        }
+      },
+    )
+    it.each(['abort', 'switch', 'generation'] as const)(
+      'discards a late diagnostic on %s',
+      async (change) => {
+        const f = setup(documentText(bad, good))
+        const controller = new AbortController()
+        let finish!: () => void
+        let started!: () => void
+        const active = new Promise<void>((resolve) => {
+          started = resolve
+        })
+        f.before(
+          () =>
+            new Promise<void>((resolve) => {
+              finish = resolve
+              started()
+            }),
+        )
+        try {
+          const first = f.pass(controller.signal)
+          await active
+          if (change === 'abort') controller.abort()
+          if (change === 'switch') f.replace(documentText(bad))
+          if (change === 'generation') f.revoke()
+          finish()
+          if (change === 'generation') expect((await first).fragments).toEqual([])
+          else await expect(first).rejects.toThrow()
+          f.before()
+          expect((await f.pass()).fragments.map((x) => x.status)).toEqual(['error'])
+          expect(f.render).toHaveBeenCalledTimes(2)
+          expect(f.service.diagnostics().cacheEntries).toBe(0)
+        } finally {
+          f.service.clear()
+        }
+      },
+    )
+  })
   it('does not make automatic native batches retry a renderer error', async () => {
     const f = threeFences()
     const render = vi.fn(async (_p: string, _r: string, input: DocumentPresentationRequest) => ({
