@@ -1,5 +1,5 @@
 import { build } from 'esbuild'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
 
@@ -9,6 +9,7 @@ const manifest = JSON.parse(await readFile(resolve(root, 'plugin.json'), 'utf8')
 if (manifest.host !== 'worker' || manifest.main !== './dist/plugin.js') {
   throw new Error('The standalone outline package requires its Worker dist/plugin.js entry')
 }
+const sdkEntry = await realpath(fileURLToPath(import.meta.resolve('@milkup/plugin-sdk')))
 const result = await build({
   absWorkingDir: root,
   entryPoints: ['src/plugin.ts'],
@@ -16,14 +17,15 @@ const result = await build({
   format: 'esm',
   platform: 'browser',
   target: 'es2022',
-  outfile: 'dist/plugin.js',
+  outfile: manifest.main,
+  legalComments: 'eof',
   write: false,
   metafile: true,
 })
 const inputs = Object.keys(result.metafile.inputs)
 for (const input of inputs) {
   const normalized = input.replaceAll('\\', '/')
-  if (!normalized.startsWith('src/') && !normalized.includes('/@milkup/plugin-sdk/')) {
+  if (!normalized.startsWith('src/') && (await realpath(resolve(root, input))) !== sdkEntry) {
     throw new Error(`Plugin bundle imported a non-public dependency: ${input}`)
   }
 }

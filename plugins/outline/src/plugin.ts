@@ -21,6 +21,7 @@ interface Session {
   version: number
   generation: number
   alive: boolean
+  navigation: AbortController
   status: Status
   store?: SdkTemporaryStore
   storeReady?: Promise<SdkTemporaryStore>
@@ -86,7 +87,11 @@ const plugin = definePlugin({
             for (const ordinal of foldedAncestors)
               await current.records!.setCollapsed(ordinal, false)
           })
-        await host.ui.revealLine(item.line)
+        assertCurrent(current)
+        await host.ui.revealLocation(
+          { documentId: current.documentId, version: current.version, from: item.from },
+          { signal: current.navigation.signal },
+        )
         assertCurrent(current)
         current.activeLine = item.line
         current.followActive = true
@@ -147,9 +152,10 @@ export default plugin
 function renderPanel(context: SdkPluginRendererContext): SdkRendererOutput {
   const node = context.node
   if (node?.phase === 'dispose') {
-    void stopSession()
+    if (node.documentId === undefined || node.documentId === session?.documentId) void stopSession()
     return ''
   }
+  if (!host) return ''
   const documentId = node?.documentId ?? session?.documentId ?? ''
   const sameDocument = documentId === session?.documentId
   const version = node?.documentVersion ?? (sameDocument ? (session?.version ?? 0) : 0)
@@ -207,6 +213,7 @@ function beginSession(
     version,
     generation: ++generation,
     alive: true,
+    navigation: new AbortController(),
     status: 'starting',
     queue: Promise.resolve(),
     scannedLines: 0,
@@ -244,6 +251,7 @@ function stopSession(): Promise<void> {
   session = undefined
   if (!current) return cleanupQueue
   current.alive = false
+  current.navigation.abort()
   if (current.startTimer !== undefined) clearTimeout(current.startTimer)
   if (current.refreshTimer !== undefined) clearTimeout(current.refreshTimer)
   clearScanProgress(current)
@@ -287,6 +295,20 @@ async function buildIndex(current: Session): Promise<void> {
       let done = false
       for await (const event of scanner) {
         if (!isCurrent(current) || current.status !== 'scanning') return
+        // Each scan range opens against the host's active document. A switch or
+        // edit can reach the scanner before its panel lifecycle update arrives.
+        if (
+          event.documentId !== current.documentId ||
+          event.version !== current.version ||
+          (event.type === 'done' && event.reason === 'invalidated')
+        ) {
+          current.status = 'invalidated'
+          current.navigation.abort()
+          scheduleRefresh(current)
+          if (event.type !== 'done') await scanner.cancel().catch(() => undefined)
+          delete current.scanner
+          return
+        }
         current.totalLines = event.totalLineCount
         if (event.type === 'batch') {
           await enqueue(current, async () => {
@@ -311,11 +333,6 @@ async function buildIndex(current: Session): Promise<void> {
         if (event.type === 'done') {
           done = true
           delete current.scanner
-          if (event.reason === 'invalidated') {
-            current.status = 'invalidated'
-            scheduleRefresh(current)
-            return
-          }
           if (event.reason === 'cancelled') {
             current.status = 'cancelled'
             scheduleRefresh(current)

@@ -7,7 +7,8 @@ outline registration or outline-specific document access.
 ## Features and limits
 
 - H1–H6 hierarchy, per-heading collapse/expand, and collapse/expand all controls.
-- Click a heading to navigate without changing document text.
+- Click a heading to navigate to its source offset in the indexed document version.
+  Changing documents, editing or disabling the plugin cancels outstanding navigation.
 - On hosts with controlled-tree keyboard support, use one tree Tab stop, arrow
   keys for visible-row navigation and folding, and Home/End to request the first
   or last visible heading across virtual ranges. The host retains focus only
@@ -52,11 +53,9 @@ Copy this entire directory to any location outside the Milkup checkout. Keep
 `package.json`, `tsconfig.json`, `plugin.json`, `src/*.ts` and `scripts/build.mjs`.
 Tests are development-only and are not needed to build the package.
 
-Outline is version **1.3.4**. Its manifest accepts SDK `>=0.2.0 <0.4.0`;
-the source package's `0.2.0` development dependency records its original SDK
-baseline. The example below builds against the public **0.3.7** archive without
-changing the plugin's version or importing host source. The SDK is distributed
-as a local archive at this stage, not published to npm:
+Outline 1.3.5 uses the public SDK 0.3.8. Its manifest requires
+`>=0.3.8 <0.4.0` for version-bound source navigation. The v2 checkout
+provides the SDK as a local archive.
 
 ```sh
 # Run once in the host checkout to produce the public SDK distribution.
@@ -66,7 +65,7 @@ npm pack --ignore-scripts --pack-destination /absolute/sdk-output
 # Run in the copied standalone plugin directory. This installs the public SDK
 # archive and the declared TypeScript/esbuild tools; no workspace links are needed.
 # Replace the development SDK dependency in this external copy and retain its lock.
-npm install --save-dev --save-exact /absolute/sdk-output/milkup-plugin-sdk-0.3.7.tgz
+npm install --save-dev --save-exact /absolute/sdk-output/milkup-plugin-sdk-0.3.8.tgz
 npm run check
 npm run build
 
@@ -80,7 +79,7 @@ The build checks that imports come only from local plugin source or the public S
 then rejects any residual imports in the ESM output. Outputs:
 
 - `dist/plugin.js`: one self-contained ESM module with its default plugin export.
-- `dist/milkup.outline-1.3.4.milkup-plugin`: JSON archive containing the manifest and
+- `dist/milkup.outline-1.3.5.milkup-plugin`: JSON archive containing the manifest and
   UTF-8 module, using the host's standard `milkup-plugin` version 1 archive format.
 - `dist/build-meta.json`: esbuild input/output inventory for auditing dependencies.
 
@@ -95,7 +94,7 @@ claim that the original source package supplies a frozen dependency lock.
 ## Install, enable, disable, uninstall
 
 1. In Milkup choose `菜单 > 插件 > 安装本地插件`.
-2. Select `dist/milkup.outline-1.3.4.milkup-plugin`.
+2. Select `dist/milkup.outline-1.3.5.milkup-plugin`.
 3. Review the manifest and enable `Milkup Outline`.
 4. Open a Markdown document and use the sidebar panel.
 5. Disable the plugin in the same manager to remove its UI and stop its Worker.
