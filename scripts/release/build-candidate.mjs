@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFile, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { checkChannel } from './update-readiness.mjs'
 import { inspectWindowsInstaller } from './prepare-recovery-kit.mjs'
+import { prepareOfflineRuntime } from './prepare-offline-runtime.mjs'
+import { verifyCandidate } from './verify-candidate.mjs'
+import { verifyOfflineRuntimeMember } from './verify-offline-runtime-member.mjs'
 
 export const variants = Object.freeze({
   'windows-standard': {
@@ -34,6 +37,7 @@ export function candidateConfig(name) {
   const variant = variants[name]
   assert.ok(variant, 'Unknown distribution variant')
   const bundle = { active: true, targets: variant.bundles, createUpdaterArtifacts: false }
+  if (name === 'windows-offline') bundle.useLocalToolsDir = true
   if (variant.platform === 'win32') {
     bundle.windows = {
       webviewInstallMode: { type: variant.runtime, silent: true },
@@ -116,11 +120,12 @@ export async function buildCandidate(name, output, expectedSha) {
   const version = JSON.parse(await readFile('package.json', 'utf8')).version
   assert.match(version, /^[0-9A-Za-z.+-]+$/)
   const channel = checkChannel(JSON.parse(await readFile('release/update-channel.json', 'utf8')))
+  const targetDir = path.join(output, 'cargo-target')
+  const offline = name === 'windows-offline' ? await prepareOfflineRuntime(output, targetDir) : null
   run(process.execPath, ['scripts/check-versions.mjs'])
   run(process.execPath, ['scripts/ci/prepare-bundled-plugins.mjs'])
   const overlay = path.join(output, 'tauri-candidate.json')
   await writeFile(overlay, JSON.stringify(candidateConfig(name), null, 2) + '\n')
-  const targetDir = path.join(output, 'cargo-target')
   run(
     'pnpm',
     [
@@ -149,15 +154,19 @@ export async function buildCandidate(name, output, expectedSha) {
   const stat = await lstat(found[0])
   assert.ok(stat.size > 0 && stat.size <= 512 * 1024 * 1024, 'Unexpected installer size')
   const destination = `milkup-${version}-${name}-${expectedSha.slice(0, 12)}${variant.extension}`
-  const payload = path.join(output, 'deliverable')
-  await mkdir(payload)
-  await copyFile(found[0], path.join(payload, destination))
+  const offlineRuntime = offline
+    ? await verifyOfflineRuntimeMember(found[0], offline.extractor, offline.pin)
+    : null
   const sha256 = createHash('sha256')
     .update(await readFile(found[0]))
     .digest('hex')
   let outerInstallerVersion = null
   if (variant.platform === 'win32') {
-    const inspected = inspectWindowsInstaller(path.join(payload, destination))
+    const shell =
+      spawnSync('where.exe', ['pwsh.exe'], { windowsHide: true }).status === 0
+        ? 'pwsh.exe'
+        : 'powershell.exe'
+    const inspected = inspectWindowsInstaller(found[0], shell)
     assert.equal(
       inspected.productVersion,
       version,
@@ -166,6 +175,11 @@ export async function buildCandidate(name, output, expectedSha) {
     assert.equal(inspected.sha256, sha256, 'PE inspector observed different installer bytes')
     outerInstallerVersion = inspected.productVersion
   }
+  if (offlineRuntime)
+    assert.equal(offlineRuntime.archiveSha256, sha256, 'Offline archive changed after inspection')
+  const payload = path.join(output, 'pending-deliverable')
+  await mkdir(payload)
+  await copyFile(found[0], path.join(payload, destination))
   const record = {
     schema: 1,
     status: 'built-not-installed',
@@ -173,6 +187,7 @@ export async function buildCandidate(name, output, expectedSha) {
     version,
     variant: name,
     outerInstallerVersion,
+    ...(offlineRuntime && { offlineRuntime }),
     architecture: 'x86_64',
     runtime: variant.runtime,
     channel,
@@ -193,6 +208,8 @@ export async function buildCandidate(name, output, expectedSha) {
   }
   await writeFile(path.join(payload, 'manifest.json'), JSON.stringify(record, null, 2) + '\n')
   await writeFile(path.join(payload, 'SHA256SUMS.txt'), `${sha256}  ${destination}\n`)
+  await verifyCandidate(payload, expectedSha, name)
+  await rename(payload, path.join(output, 'deliverable'))
   console.log(JSON.stringify(record, null, 2))
   return record
 }

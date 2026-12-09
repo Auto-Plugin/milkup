@@ -83,7 +83,7 @@ jobs:
       - name: Source and release contracts
         run: |
           node scripts/check-versions.mjs
-          node --test scripts/release/distribution.test.mjs scripts/release/recovery.test.mjs scripts/check-updater-vendor.test.mjs
+          node --test scripts/release/distribution.test.mjs scripts/release/recovery.test.mjs scripts/check-updater-vendor.test.mjs scripts/release/prepare-offline-runtime.test.mjs scripts/release/verify-offline-runtime-member.test.mjs
           node scripts/release/update-readiness.mjs --candidate
           pnpm --filter @milkup/desktop typecheck
       - name: Pinned Windows packaging tools
@@ -95,6 +95,22 @@ jobs:
           $evidence = Join-Path $env:RUNNER_TEMP 'distribution-tools'
           New-Item -ItemType Directory -Path $evidence | Out-Null
           ./scripts/ci/prepare-windows-nsis-tools.ps1 -EvidenceDirectory $evidence
+      - name: Prepare the offline Windows archive inspector
+        if: matrix.variant == 'windows-offline'
+        shell: pwsh
+        run: |
+          $tools = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'offline-archive-tools') -ErrorAction Stop
+          $msi = Join-Path $tools.FullName '7z2606-x64.msi'
+          Invoke-WebRequest 'https://www.7-zip.org/a/7z2606-x64.msi' -OutFile $msi
+          if ((Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash -ne '6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f') { throw 'Unexpected 7-Zip MSI digest' }
+          & (Join-Path $env:ProgramFiles '7-Zip/7z.exe') e -bd "-o$($tools.FullName)" -- $msi _7z.exe _7z.dll
+          if ($LASTEXITCODE -ne 0) { throw '7-Zip tool extraction failed' }
+          foreach ($name in '7z.exe', '7z.dll') { Rename-Item -LiteralPath (Join-Path $tools.FullName "_$name") -NewName $name -ErrorAction Stop }
+          $exe = Join-Path $tools.FullName '7z.exe'
+          node --input-type=module -e "import { verifyPinnedExtractor } from './scripts/release/in-app-probe/nsis-target-member-proof.mjs'; await verifyPinnedExtractor(process.argv[1])" $exe
+          if ($LASTEXITCODE -ne 0) { throw '7-Zip executable or DLL digest mismatch' }
+          "MILKUP_7Z_EXE=$exe" >> $env:GITHUB_ENV
+          "MILKUP_NSIS_DIR=$(Join-Path $env:LOCALAPPDATA 'tauri/NSIS')" >> $env:GITHUB_ENV
       - name: Build selected native candidate
         env:
           VARIANT: ${{ matrix.variant }}
