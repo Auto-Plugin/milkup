@@ -1,5 +1,6 @@
 import {
   copyDocumentPresentationRequest,
+  type ChangeSet,
   type DocumentRendererDeclaration,
   DOCUMENT_PRESENTATION_LIMITS,
   type DocumentPresentationRequest,
@@ -277,9 +278,9 @@ interface Job {
 interface FragmentImages {
   fragment: DocumentPresentationFragment
   response: DocumentPresentationResponse
-  readonly signature: string
-  readonly context: PaintContext
-  readonly generation: number
+  signature: string
+  context: PaintContext
+  generation: number
   readonly images: OwnedDocumentSvgImage[]
   failed: boolean
 }
@@ -338,6 +339,13 @@ export class DocumentPresentation {
       timer: ReturnType<typeof setTimeout>
     }
   >()
+  private editedPngs:
+    | {
+        identity: object
+        slots: { from: number; to: number; owner: FragmentImages }[]
+        timer: ReturnType<typeof setTimeout>
+      }
+    | undefined
   private imageGeneration = 0
   private imageRevision = 0
   private readonly observer: MutationObserver
@@ -618,8 +626,117 @@ export class DocumentPresentation {
       }
     return { fromLine, toLine }
   }
+  /** A memory-editor transaction proves continuity between these two snapshots.
+   * Only keep decoded resources off-DOM. The new request still authorizes every
+   * displayed fragment, including its offsets, fence mode and interaction handlers. */
+  retainPngDecodesForEdit(previousIdentity: object, changes: ChangeSet): void {
+    if (!this.cache && !this.editedPngs) return
+    const current = this.snapshot()
+    if (!this.config?.retainHostPng?.() || current.mode === 'source') {
+      this.clearEditedPngs()
+      return
+    }
+    if (this.editedPngs && this.editedPngs.identity !== previousIdentity) this.clearEditedPngs()
+    const slots = this.editedPngs?.slots ?? []
+    if (!this.editedPngs && this.cache?.identity === previousIdentity) {
+      const { response } = this.cache
+      for (const [fragment, owner] of this.fragmentImages) {
+        const image = owner.images[0]
+        if (
+          owner.response !== response ||
+          owner.failed ||
+          fragment.layout !== 'block' ||
+          fragment.content.type !== 'host-png-image' ||
+          image?.state !== 'decoded' ||
+          !this.content.contains(image.element) ||
+          !response.request.blocks.some(
+            (block) =>
+              block.from === fragment.from && block.to === fragment.to && isMermaidFence(block),
+          )
+        )
+          continue
+        image.captureViewState?.()
+        image.element.remove()
+        image.syncVisibility?.()
+        slots.push({ from: fragment.from, to: fragment.to, owner })
+        this.fragmentImages.delete(fragment)
+      }
+    }
+    for (let index = slots.length - 1; index >= 0; index--) {
+      const slot = slots[index]!
+      if (changes.changes.some((change) => change.from <= slot.to && change.to >= slot.from)) {
+        slot.owner.images[0]!.dispose()
+        slots.splice(index, 1)
+      } else {
+        slot.from = changes.mapPosition(slot.from)
+        slot.to = changes.mapPosition(slot.to)
+      }
+    }
+    if (!slots.length) this.clearEditedPngs()
+    else if (this.editedPngs) this.editedPngs.identity = current.sourceIdentity
+    else
+      this.editedPngs = {
+        identity: current.sourceIdentity,
+        slots,
+        timer: setTimeout(() => this.clearEditedPngs(), imageDecodeDeadlineMs),
+      }
+  }
+  private clearEditedPngs(): void {
+    if (!this.editedPngs) return
+    clearTimeout(this.editedPngs.timer)
+    for (const { owner } of this.editedPngs.slots) owner.images[0]!.dispose()
+    this.editedPngs = undefined
+  }
+  private reuseConfirmedPngs(response: DocumentPresentationResponse): void {
+    const retained = this.editedPngs
+    if (!retained) return
+    const context = this.paintContext()
+    if (retained.identity === context.sourceIdentity && this.config?.retainHostPng?.()) {
+      for (const fragment of response.result.fragments) {
+        if (
+          fragment.layout !== 'block' ||
+          fragment.status === 'error' ||
+          fragment.content.type !== 'host-png-image'
+        )
+          continue
+        const index = retained.slots.findIndex(
+          (slot) => slot.from === fragment.from && slot.to === fragment.to,
+        )
+        if (index < 0) continue
+        const owner = retained.slots[index]!.owner
+        const before = owner.response.request
+        const after = response.request
+        if (
+          owner.fragment.content !== fragment.content ||
+          owner.images[0]?.state !== 'decoded' ||
+          before.documentId !== after.documentId ||
+          before.width !== after.width ||
+          before.theme !== after.theme ||
+          before.target !== after.target ||
+          before.source.slice(
+            owner.fragment.from - before.from,
+            owner.fragment.to - before.from,
+          ) !== after.source.slice(fragment.from - after.from, fragment.to - after.from) ||
+          !after.blocks.some(
+            (block) =>
+              block.from === fragment.from && block.to === fragment.to && isMermaidFence(block),
+          )
+        )
+          continue
+        retained.slots.splice(index, 1)
+        owner.fragment = fragment
+        owner.response = response
+        owner.context = context
+        owner.generation = this.imageGeneration
+        owner.signature = JSON.stringify(fragment)
+        this.fragmentImages.set(fragment, owner)
+      }
+    }
+    this.clearEditedPngs()
+  }
   /** Refresh provider data without withdrawing an unchanged, validated presentation. */
   refresh(): void {
+    this.clearEditedPngs()
     clearTimeout(this.scrollQuietTimer)
     clearTimeout(this.scrollLimitTimer)
     this.scrollQuietTimer = undefined
@@ -646,6 +763,7 @@ export class DocumentPresentation {
     this.schedule()
   }
   invalidate(): void {
+    this.clearEditedPngs()
     clearTimeout(this.scrollQuietTimer)
     clearTimeout(this.scrollLimitTimer)
     this.scrollQuietTimer = undefined
@@ -664,6 +782,7 @@ export class DocumentPresentation {
     this.schedule()
   }
   destroy(): void {
+    this.clearEditedPngs()
     clearTimeout(this.scrollQuietTimer)
     clearTimeout(this.scrollLimitTimer)
     this.releaseReferencePointer()
@@ -890,6 +1009,11 @@ export class DocumentPresentation {
     if (this.scrollQuietTimer !== undefined) return
     this.hasReferencePointer()
     const current = this.snapshot()
+    if (
+      this.editedPngs &&
+      (this.editedPngs.identity !== current.sourceIdentity || current.mode === 'source')
+    )
+      this.clearEditedPngs()
     if (this.preparationRetry && !this.preparationRetry.matches()) this.cancelPreparationRetry()
     if (
       this.observedIdentity !== current.sourceIdentity ||
@@ -912,6 +1036,7 @@ export class DocumentPresentation {
     }
     const window = this.window(current)
     if (!window) {
+      this.clearEditedPngs()
       this.mermaidControls?.clear()
       if (this.saved.size || this.painted || this.fragmentImages.size) this.restore()
       this.fallback('当前源码范围超出预览预算，保留 Markdown 源码。')
@@ -993,6 +1118,7 @@ export class DocumentPresentation {
     const expirePreparation = () => {
       if (this.valid(job)) {
         this.releaseReferencePointer()
+        this.clearEditedPngs()
         job.preparationTimedOut = true
         this.failedKey = key
         const count = this.preparationFailures?.key === key ? this.preparationFailures.count + 1 : 1
@@ -1062,6 +1188,7 @@ export class DocumentPresentation {
             },
           }
           transferred = true
+          this.reuseConfirmedPngs(this.cache.response)
           this.paint(this.cache.response)
           continueAfterPaint = response.continueAfterPaint === true
         } finally {
@@ -1074,6 +1201,7 @@ export class DocumentPresentation {
           this.releaseReferencePointer()
           this.failedKey = key
           this.retryAfter = Date.now() + 1000
+          this.clearEditedPngs()
           this.clearCache()
           this.restore(false, true)
           this.fallback('预览不可用，保留 Markdown 源码。')

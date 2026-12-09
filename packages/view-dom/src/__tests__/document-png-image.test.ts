@@ -846,6 +846,347 @@ for (const windowed of [false, true]) {
   })
 }
 
+const editingText =
+  '# Title\r\n\r\n```mermaid\r\ngraph LR; A-->B\r\n```\r\n\r\n```mermaid\r\ngraph LR; C-->D\r\n```\r\nend'
+
+function editingProvider() {
+  const images = new Map<string, ReturnType<typeof createDocumentPngImage>>()
+  let wait: Promise<void> | undefined
+  let mode: 'live' | 'preview' | 'source' = 'preview'
+  const provide = vi.fn<DocumentPresentationConfig['provide']>(
+    async ({
+      sourceIdentity: _id,
+      sourceVersion,
+      visibleFrom: _from,
+      visibleTo: _to,
+      documentVersion: _version,
+      ...window
+    }) => {
+      await wait
+      const blocks = Array.from(
+        window.source.matchAll(/^```mermaid\r?\n[^\r\n]+\r?\n```(?=\r?$)/gmu),
+        (match) => ({
+          from: window.from + match.index!,
+          to: window.from + match.index! + match[0].length,
+          kind: 'fence' as const,
+          info: 'mermaid',
+          complete: true,
+          contentRanges: [],
+        }),
+      )
+      const fragments = blocks.map((block) => {
+        const source = window.source.slice(block.from - window.from, block.to - window.from)
+        let image = images.get(source)
+        if (!image) {
+          const release = vi.fn()
+          releases.push(release)
+          image = createDocumentPngImage({
+            bytes: png(16, 12),
+            width: 16,
+            height: 12,
+            title: source,
+            release,
+          })
+          images.set(source, image)
+        }
+        retainDocumentPngImages(image)
+        return {
+          from: block.from,
+          to: block.to,
+          layout: 'block' as const,
+          accessibleText: source,
+          content: image,
+        }
+      })
+      return {
+        declarations: [
+          { id: 'private-image-test', contexts: ['fence'] as const, fenceLanguages: ['mermaid'] },
+        ],
+        request: {
+          ...window,
+          documentId: 'image-test',
+          version: sourceVersion,
+          contextKnown: true,
+          protectedRanges: [],
+          blocks,
+          theme: 'light',
+          target: 'screen',
+        },
+        result: { complete: true, fragments },
+      }
+    },
+  )
+  return {
+    config: {
+      provide,
+      retainHostPng: () => true,
+      selectionIndependent: () => true,
+      hostPngFenceMode: () => mode,
+    },
+    hold(promise?: Promise<void>) {
+      wait = promise
+    },
+    setMode(next: typeof mode) {
+      mode = next
+    },
+    dispose() {
+      for (const image of images.values()) disposeDocumentPngImages(image)
+      images.clear()
+    },
+  }
+}
+
+it('reuses confirmed PNG decodes for unaffected fences after typing, including shifted ranges', async () => {
+  const host = editingProvider()
+  try {
+    const view = (await make(false, host.config, editingText)) as EditorView
+    expect(decodes).toHaveLength(2)
+    for (const call of decodes) call.resolve()
+    await settle()
+    const mounted = () => Array.from(view.contentDOM.querySelectorAll('img'))
+    const original = mounted()
+    expect(original).toEqual(decodes.map((call) => call.image))
+    const select = (offset: number) =>
+      view.updateState(view.state.applyTransaction({ selection: Selection.cursor(offset) }))
+    const beforeCursor = host.config.provide.mock.calls.length
+    select('# Title'.length)
+    view.inputDOM.focus()
+    await settle()
+    expect(mounted()).toEqual(original)
+    const calls = host.config.provide.mock.calls.length
+    expect(calls).toBe(beforeCursor)
+    const type = (text: string) => {
+      view.inputDOM.value = text
+      view.inputDOM.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    const samples = []
+    for (const word of [' a', ' b', ' c', ' d', ' e']) {
+      const before = decodes.length
+      type(word)
+      await settle()
+      const visible = mounted()
+      samples.push({
+        visible: visible.length,
+        original: visible.filter((image) => original.includes(image)).length,
+        newDecodes: decodes.length - before,
+      })
+      for (const call of decodes.slice(before)) call.resolve()
+      await settle()
+    }
+    expect(samples).toEqual(Array(5).fill({ visible: 2, original: 2, newDecodes: 0 }))
+    expect(host.config.provide.mock.calls.length).toBeGreaterThan(calls)
+    expect(view.state.doc.text).toBe(editingText.replace('Title', 'Title a b c d e'))
+    const offset = view.state.doc.text.indexOf('A-->B') + 1
+    select(offset)
+    type('X')
+    await settle()
+    expect(mounted()).toEqual([original[1]])
+    expect(decodes).toHaveLength(3)
+    decodes[2]!.resolve()
+    await settle()
+    expect(mounted()).toEqual([decodes[2]!.image, original[1]])
+    expect(view.state.doc.text).toContain('AX-->B')
+    view.updateState(view.state.undo())
+    await settle()
+    for (const call of decodes) call.resolve()
+    await settle()
+    expect(view.state.doc.text).toBe(editingText.replace('Title', 'Title a b c d e'))
+    expect(mounted().map((img) => img.alt)).toEqual(original.map((img) => img.alt))
+  } finally {
+    host.dispose()
+  }
+})
+
+it('withdraws prior pixels until the new edit is confirmed and restores source on rejection', async () => {
+  const host = editingProvider()
+  try {
+    const view = (await make(false, host.config, editingText)) as EditorView
+    for (const call of decodes) call.resolve()
+    await settle()
+    const original = Array.from(view.contentDOM.querySelectorAll('img'))
+    expect(original).toHaveLength(2)
+    let fail!: (reason: Error) => void
+    host.hold(
+      new Promise<void>((_, reject) => {
+        fail = reject
+      }),
+    )
+    view.inputDOM.value = '!'
+    view.inputDOM.dispatchEvent(new Event('input', { bubbles: true }))
+    await settle()
+    expect(view.contentDOM.querySelectorAll('img')).toHaveLength(0)
+    expect(view.contentDOM.textContent).toContain('graph LR; A-->B')
+    const buttons = document.querySelectorAll<HTMLButtonElement>('[data-document-png-scale]')
+    expect(Array.from(buttons).every((button) => button.parentElement?.hidden)).toBe(true)
+    fail(new Error('current version rejected'))
+    await settle()
+    expect(view.contentDOM.dataset.documentPresentationStatus).toBe('fallback')
+    expect(view.contentDOM.querySelectorAll('img')).toHaveLength(0)
+    expect(revoked).toEqual(expect.arrayContaining(created))
+    expect(view.state.doc.text).toBe(editingText + '!')
+  } finally {
+    host.dispose()
+  }
+})
+
+it('ignores late edit responses and isolates an equal-text document switch', async () => {
+  const host = editingProvider()
+  try {
+    const view = (await make(false, host.config, editingText)) as EditorView
+    for (const call of decodes) call.resolve()
+    await settle()
+    const mounted = () => Array.from(view.contentDOM.querySelectorAll('img'))
+    const initial = mounted()
+    expect(initial).toHaveLength(2)
+    const queue = async (value: string) => {
+      let finish!: () => void
+      host.hold(
+        new Promise<void>((resolve) => {
+          finish = resolve
+        }),
+      )
+      view.inputDOM.value = value
+      view.inputDOM.dispatchEvent(new Event('input', { bubbles: true }))
+      await settle()
+      return finish
+    }
+    const first = await queue('x')
+    const second = await queue('y')
+    first()
+    await settle()
+    expect(mounted()).toEqual([])
+    second()
+    await settle()
+    expect(mounted()).toEqual(initial)
+    expect(decodes).toHaveLength(2)
+    const third = await queue('z')
+    const count = host.config.provide.mock.calls.length
+    const text = view.state.doc.text
+    host.hold()
+    view.updateState(
+      new EditorState({ doc: new MemoryTextDocument(text), selection: view.state.selection }),
+    )
+    await settle()
+    expect(host.config.provide.mock.calls.length).toBeGreaterThan(count)
+    expect(mounted()).toEqual([])
+    expect(decodes).toHaveLength(4)
+    for (const call of decodes.slice(2)) call.resolve()
+    await settle()
+    const next = mounted()
+    expect(next).toEqual(decodes.slice(2).map((call) => call.image))
+    third()
+    await settle()
+    expect(mounted()).toEqual(next)
+    expect(view.state.doc.text).toBe(editingText + 'xyz')
+  } finally {
+    host.dispose()
+  }
+})
+
+it('applies the current fence mode and native image errors to a reused PNG after an edit', async () => {
+  const host = editingProvider()
+  try {
+    const view = (await make(false, host.config, editingText)) as EditorView
+    for (const call of decodes) call.resolve()
+    await settle()
+    view.inputDOM.value = '!'
+    view.inputDOM.dispatchEvent(new Event('input'))
+    await settle()
+    const first = decodes[0]!.image
+    const second = decodes[1]!.image
+    const mounted = () => Array.from(view.contentDOM.querySelectorAll('img'))
+    expect(mounted()).toEqual([first, second])
+    const inside = editingText.indexOf('A-->B') + 1
+    view.inputDOM.focus()
+    view.updateState(view.state.applyTransaction({ selection: Selection.cursor(inside) }))
+    await settle()
+    expect(mounted()).toEqual([first, second])
+    host.setMode('live')
+    view.refreshDocumentPresentation()
+    await settle()
+    expect(mounted()).toEqual([second])
+    host.setMode('source')
+    view.refreshDocumentPresentation()
+    await settle()
+    expect(mounted()).toEqual([])
+    host.setMode('preview')
+    view.refreshDocumentPresentation()
+    await settle()
+    expect(mounted()).toEqual([first, second])
+    first.dispatchEvent(new Event('error'))
+    await settle()
+    expect(mounted()).toEqual([second])
+    expect(view.contentDOM.textContent).toContain('graph LR; A-->B')
+    expect(view.contentDOM.dataset.documentPresentationStatus).toBe('fallback')
+    expect(view.state.doc.text).toBe(editingText + '!')
+  } finally {
+    host.dispose()
+  }
+})
+
+it('requires a new decode when the current fence has identical bytes but a different PNG handle', async () => {
+  const host = editingProvider()
+  try {
+    const view = (await make(false, host.config, editingText)) as EditorView
+    for (const call of decodes) call.resolve()
+    await settle()
+    host.dispose()
+    view.inputDOM.value = '!'
+    view.inputDOM.dispatchEvent(new Event('input'))
+    await settle()
+    expect(view.contentDOM.querySelectorAll('img')).toHaveLength(0)
+    expect(decodes).toHaveLength(4)
+    for (const call of decodes.slice(2)) call.resolve()
+    await settle()
+    expect(Array.from(view.contentDOM.querySelectorAll('img'))).toEqual(
+      decodes.slice(2).map((call) => call.image),
+    )
+  } finally {
+    host.dispose()
+  }
+})
+
+it('does not extend the decoded PNG lifetime across repeated unconfirmed edits', async () => {
+  vi.useFakeTimers()
+  const host = editingProvider()
+  try {
+    const view = (await make(false, host.config, editingText)) as EditorView
+    for (const call of decodes) call.resolve()
+    await settle()
+    const images = [...created]
+    let finish!: () => void
+    host.hold(
+      new Promise<void>((resolve) => {
+        finish = resolve
+      }),
+    )
+    const type = (value: string) => {
+      view.inputDOM.value = value
+      view.inputDOM.dispatchEvent(new Event('input'))
+    }
+    type('1')
+    await settle()
+    expect(view.contentDOM.querySelector('img')).toBeNull()
+    expect(documentPngResourceStats().decodedOwners).toBe(2)
+    await vi.advanceTimersByTimeAsync(6000)
+    type('2')
+    await settle()
+    await vi.advanceTimersByTimeAsync(4001)
+    expect(documentPngResourceStats().decodedOwners).toBe(0)
+    expect(revoked).toEqual(expect.arrayContaining(images))
+    finish()
+    await settle()
+    expect(decodes).toHaveLength(4)
+    expect(view.contentDOM.querySelector('img')).toBeNull()
+    for (const call of decodes.slice(2)) call.resolve()
+    await settle()
+    expect(view.contentDOM.querySelectorAll('img')).toHaveLength(2)
+  } finally {
+    host.dispose()
+    vi.useRealTimers()
+  }
+})
+
 const pendingFence = '```mermaid\ngraph LR; A-->B\n```'
 const pendingDocument = `${pendingFence}\nuntouched tail`
 function pendingProvider(): DocumentPresentationConfig {

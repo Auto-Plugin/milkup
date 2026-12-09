@@ -519,6 +519,9 @@ export class EditorView {
       this.renderSelectionAndCursor()
     } else if (selectionChanged(previousState, state)) {
       this.renderSelectionAndCursor()
+    } else if (previousState.doc !== state.doc) {
+      // Equal text and selection can still belong to a different presentation source.
+      this.documentPresentation.selectionChanged()
     }
 
     if (selectionChanged(previousState, state) && shouldScrollSelectionIntoView(transactions)) {
@@ -842,6 +845,7 @@ export class EditorView {
 
     // Restore cached source children before remapping them. A later selection
     // refresh must not reinstall preview-owned nodes with old source offsets.
+    this.documentPresentation.retainPngDecodesForEdit(previousState.doc, transactions[0]!.changes!)
     this.documentPresentation.selectionChanged()
     const changedNumber = lineNumbers[0]!
     const oldLine = previousState.doc.line(changedNumber)
