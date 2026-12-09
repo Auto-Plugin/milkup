@@ -376,7 +376,7 @@ export class SourceDocumentView {
       this.renderCompositionText()
       return
     }
-    this.readInputProxy()
+    this.readInputProxy(input.inputType)
   }
   private readonly handleCompositionStartEvent = (): void => {
     this.compositionGeneration = this.documentGeneration
@@ -1933,8 +1933,9 @@ export class SourceDocumentView {
     this.markdownWarmupTimer = undefined
   }
 
-  private readInputProxy(): void {
-    if (!this.editable) {
+  private readInputProxy(inputType: string): void {
+    // Native textarea history can restore cancelled preedit. Document history belongs to the host.
+    if (!this.editable || inputType === 'historyUndo' || inputType === 'historyRedo') {
       this.inputDOM.value = ''
       return
     }

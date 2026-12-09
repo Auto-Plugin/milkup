@@ -1653,14 +1653,18 @@ describe('SourceDocumentView', () => {
 
   it('keeps task-list syntax rendered after the cursor enters the item', async () => {
     const parent = document.createElement('main')
+    let text = '- [ ] pending'
+    const source = new RecordingDocumentSource({ documentId: 'source-doc', text })
+    const onEdit = vi.fn((edit: { from: number; to: number; insert: string }) => {
+      text = text.slice(0, edit.from) + edit.insert + text.slice(edit.to)
+      source.updateText(text)
+    })
     const view = new SourceDocumentView({
       parent,
-      source: new MemoryDocumentSource({
-        documentId: 'source-doc',
-        text: '- [ ] pending',
-      }),
+      source,
       mode: 'live',
       editable: true,
+      onEdit,
       markdownContextLines: 0,
     })
 
@@ -1671,9 +1675,15 @@ describe('SourceDocumentView', () => {
     await flushPromises()
 
     const line = view.contentDOM.querySelector<HTMLElement>('.milkup-line')
-    expect(line?.querySelector('.milkup-task-marker')).not.toBeNull()
-    expect(line?.textContent).not.toContain('[ ]')
-    expect(line?.querySelector('.milkup-list-marker')?.textContent).toBe('•')
+    const checkbox = line?.querySelector<HTMLButtonElement>('[role="checkbox"]')
+    expect(checkbox?.getAttribute('aria-checked')).toBe('false')
+    expect(line?.textContent).toBe('pending')
+    expect(line?.querySelector('.milkup-list-marker')).toBeNull()
+    checkbox!.click()
+    await view.flushPendingEdits()
+    expect(onEdit).toHaveBeenCalledTimes(1)
+    expect(onEdit).toHaveBeenCalledWith(expect.objectContaining({ from: 3, to: 4, insert: 'x' }))
+    expect((await source.readLineWindow(1, 1)).lines[0]?.text).toBe('- [x] pending')
   })
 
   it('creates a selection while dragging through a rendered source window', async () => {

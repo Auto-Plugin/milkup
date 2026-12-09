@@ -2278,9 +2278,13 @@ describe('renderPlainTextLines', () => {
     taskContent?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }))
 
     const taskLine = view.contentDOM.querySelector<HTMLElement>('.milkup-line[data-line="1"]')
-    expect(taskLine?.querySelector('.milkup-task-marker')).not.toBeNull()
-    expect(taskLine?.textContent).not.toContain('[ ]')
-    expect(taskLine?.querySelector('.milkup-list-marker')?.textContent).toBe('•')
+    const checkbox = taskLine?.querySelector<HTMLButtonElement>('[role="checkbox"]')
+    expect(checkbox?.getAttribute('aria-checked')).toBe('false')
+    expect(taskLine?.textContent).toBe('pending')
+    expect(taskLine?.querySelector('.milkup-list-marker')).toBeNull()
+    checkbox!.click()
+    expect(view.state.doc.text).toBe('- [x] pending\n1. ordered')
+    expect(view.state.undo().doc.text).toBe(text)
   })
 
   it('hides heading markers when the cursor is outside the heading', () => {

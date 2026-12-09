@@ -242,6 +242,34 @@ for (const kind of ['ordinary', 'windowed'] as const)
     })
   }
 
+for (const kind of ['ordinary', 'windowed'] as const)
+  it.each(['historyUndo', 'historyRedo'])(
+    `${kind} discards native proxy %s after cancellation`,
+    async (inputType) => {
+      const s = await setup(kind, 'live', 'ab', Selection.cursor(1))
+      const input = s.view.inputDOM
+      input.dispatchEvent(new CompositionEvent('compositionstart'))
+      input.dispatchEvent(new CompositionEvent('compositionend', { data: '你' }))
+      await s.flush()
+      const committed = s.current()
+      expect(committed.doc.text).toBe('a你b')
+      input.dispatchEvent(new CompositionEvent('compositionstart'))
+      input.dispatchEvent(new CompositionEvent('compositionupdate', { data: 'q' }))
+      input.dispatchEvent(new CompositionEvent('compositionend', { data: '' }))
+      input.value = 'q'
+      input.dispatchEvent(new InputEvent('input', { inputType }))
+      await s.flush()
+      expect(input.value).toBe('')
+      expect(s.current()).toBe(committed)
+      expect(s.current().undo().doc.text).toBe('ab')
+      if (kind === 'windowed') expect(s.edits).toHaveLength(1)
+      input.value = '!'
+      input.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data: '!' }))
+      await s.flush()
+      expect(s.current().doc.text).toBe('a你!b')
+    },
+  )
+
 // Real WebKitGTK 2.52.6 / IBus trace: external preedit emits no DOM start/update;
 // input(insertFromComposition, isComposing=true) precedes compositionend by 17ms.
 for (const kind of ['ordinary', 'windowed'] as const)

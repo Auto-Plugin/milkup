@@ -96,10 +96,70 @@ test('live table and task-list clicks preserve visual cursor mapping', async ({ 
     .first()
     .click({ position: { x: 5, y: 5 } })
   const taskLine = page.locator('.milkup-block-list').filter({ hasText: 'pending' })
-  await expect(taskLine).toContainText('• pending')
-  await expect(taskLine).not.toContainText('[ ]')
-  await expect(taskLine.locator('.milkup-task-marker')).toHaveCount(1)
+  await expect(taskLine).toHaveText('pending')
+  await expect(taskLine.locator('.milkup-list-marker')).toHaveCount(0)
   await expect(page.locator('.milkup-input-proxy')).toBeFocused()
+  const checkbox = taskLine.getByRole('checkbox')
+  await expect(checkbox).not.toBeChecked()
+  await checkbox.click()
+  await expect(checkbox).toBeChecked()
+  await expect(checkbox).toBeFocused()
+  await page.keyboard.press('Space')
+  await expect(checkbox).not.toBeChecked()
+})
+
+test('Chromium paints preedit without committing it until composition ends', async ({ page }) => {
+  await page.goto('/')
+  const input = page.locator('.milkup-input-proxy')
+  await input.focus()
+  await page.keyboard.press('Control+Home')
+  const line = page.locator('.milkup-line').first()
+  const original = await line.innerText()
+  expect(original).toBeTruthy()
+
+  const ime = await page.context().newCDPSession(page)
+  const preedit = page.locator('.milkup-composition')
+  await ime.send('Input.imeSetComposition', { text: 'ni', selectionStart: 2, selectionEnd: 2 })
+  await expect(preedit).toHaveText('ni')
+  await expect(input).toBeFocused()
+  await expect(line).toHaveText(original)
+  await expect(page.locator('[data-stat="can-undo"]')).toHaveText('false')
+
+  // Keep the overlay, its underline and the source beneath it in both images.
+  // Only the glyph fill changes, so an empty or occluded overlay fails here.
+  const visible = await preedit.screenshot({ animations: 'disabled' })
+  await preedit.evaluate((element) =>
+    element.style.setProperty('-webkit-text-fill-color', 'transparent'),
+  )
+  const hidden = await preedit.screenshot({ animations: 'disabled' })
+  await preedit.evaluate((element) => element.style.removeProperty('-webkit-text-fill-color'))
+  expect(hidden.equals(visible)).toBe(false)
+  expect((await preedit.screenshot({ animations: 'disabled' })).equals(visible)).toBe(true)
+
+  await ime.send('Input.insertText', { text: '你' })
+  await expect(preedit).toHaveCount(0)
+  await expect(line).toHaveText('你' + original)
+  await ime.send('Input.imeSetComposition', { text: 'q', selectionStart: 1, selectionEnd: 1 })
+  await expect(preedit).toHaveText('q')
+  await ime.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 })
+  await expect(preedit).toHaveCount(0)
+  await expect(line).toHaveText('你' + original)
+  // Playground leaves this shortcut to the native textarea. Chromium puts the
+  // cancelled 'q' back in the proxy as historyUndo; it must not enter Markdown.
+  await input.evaluate((element) =>
+    element.addEventListener(
+      'input',
+      (event) => {
+        element.dataset.historyInput = (event as InputEvent).inputType
+      },
+      { once: true },
+    ),
+  )
+  await page.keyboard.press('Control+z')
+  await expect(input).toHaveAttribute('data-history-input', 'historyUndo')
+  await expect(input).toHaveValue('')
+  await expect(line).toHaveText('你' + original)
+  await ime.detach()
 })
 
 test('browser selection rendering follows keyboard selection changes', async ({ page }) => {

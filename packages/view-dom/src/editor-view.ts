@@ -189,7 +189,7 @@ export class EditorView {
       this.renderCompositionText()
       return
     }
-    this.readInputProxy()
+    this.readInputProxy(input.inputType)
   }
   private readonly handleScrollEvent = (): void => {
     this.renderVirtualViewportOnScroll()
@@ -1174,8 +1174,9 @@ export class EditorView {
     this.updateState(this.currentState.applyTransaction(transaction), [transaction])
   }
 
-  private readInputProxy(): void {
-    if (!this.editable) {
+  private readInputProxy(inputType: string): void {
+    // Native textarea history can restore cancelled preedit. Document history belongs to the host.
+    if (!this.editable || inputType === 'historyUndo' || inputType === 'historyRedo') {
       this.inputDOM.value = ''
       return
     }
