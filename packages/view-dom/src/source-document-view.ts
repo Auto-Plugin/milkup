@@ -8,7 +8,7 @@ import {
 import { DocumentPresentation, type DocumentPresentationConfig } from './document-presentation'
 import { mapLineSourceRanges } from './source-range-mapping'
 import { renderCompositionOverlay } from './composition-overlay'
-import { isUnfinishedBulletMarker, presentedTaskMarkerLength } from './list-presentation'
+import { isLiteralBulletMarker, presentedTaskMarkerLength } from './list-presentation'
 import {
   applyPresentation,
   validatePresentation,
@@ -368,11 +368,15 @@ export class SourceDocumentView {
   private readonly handleInputEvent = (event: Event): void => {
     // Establish document ownership even when external preedit has no DOM start
     // event. Do not queue a second edit for the input preceding compositionend.
-    if ((event as InputEvent).isComposing && this.editable) {
+    const input = event as InputEvent
+    if (this.editable && (input.isComposing || this.composing)) {
       if (!this.composing) this.handleCompositionStartEvent()
+      // Some IMEs update only the native textarea between start and end.
+      this.compositionText = this.inputDOM.value || (input.data ?? '')
+      this.renderCompositionText()
       return
     }
-    void this.trackVisibleEditTask(() => this.readInputProxy())
+    this.readInputProxy()
   }
   private readonly handleCompositionStartEvent = (): void => {
     this.compositionGeneration = this.documentGeneration
@@ -946,6 +950,8 @@ export class SourceDocumentView {
     options.signal?.throwIfAborted()
     options.assertCurrent?.()
     const revision = ++this.navigationRevision
+    const selectionRevision = this.selectionGeneration
+    const editRevision = this.editRevision
     const source = this.currentSource
     const documentId = source.documentId
     const version = source.version
@@ -964,6 +970,12 @@ export class SourceDocumentView {
     }
     await this.scrollToLine(lineNumber, { assertCurrent })
     assertCurrent()
+    // A deferred reveal can finish after the user has typed or clicked inside the line.
+    if (selectionRevision !== this.selectionGeneration || editRevision !== this.editRevision) {
+      if (options.signal || options.assertCurrent)
+        throw new DOMException('Selection changed during navigation', 'AbortError')
+      return
+    }
     if (
       this.destroyed ||
       source !== this.currentSource ||
@@ -1921,7 +1933,7 @@ export class SourceDocumentView {
     this.markdownWarmupTimer = undefined
   }
 
-  private async readInputProxy(): Promise<void> {
+  private readInputProxy(): void {
     if (!this.editable) {
       this.inputDOM.value = ''
       return
@@ -1937,9 +1949,12 @@ export class SourceDocumentView {
       return
     }
 
+    // Capture this native input before another key or IME session changes the textarea.
     this.inputDOM.value = ''
-    const range = this.getSelectedRange()
-    await this.applyTextInput(range.from, range.to, text)
+    void this.trackVisibleEditTask(() => {
+      const range = this.getSelectedRange()
+      return this.applyTextInput(range.from, range.to, text)
+    })
   }
 
   private async commitComposition(data: string): Promise<void> {
@@ -1954,7 +1969,7 @@ export class SourceDocumentView {
   }
 
   private handleEditingKey(event: KeyboardEvent): boolean {
-    if (isCompositionKeyEvent(event)) {
+    if (this.composing || isCompositionKeyEvent(event)) {
       return false
     }
 
@@ -2423,66 +2438,71 @@ export class SourceDocumentView {
   }
 
   private toggleTask(task: HTMLButtonElement): void {
-    // A stale DOM marker must never address text moved by an unfinished edit.
     if (
       !this.editable ||
       !this.onEdit ||
       this.composing ||
       this.destroyed ||
       this.mode === 'source' ||
-      this.taskTogglePending ||
-      this.pendingVisibleEdit ||
-      this.activeVisibleEditTasks.size > 0
+      this.taskTogglePending
     )
       return
-    const source = this.currentSource,
-      version = source.version,
-      revision = this.editRevision
-    const from = Number(task.dataset.from),
-      to = Number(task.dataset.to)
-    const window = this.renderedSourceWindow
-    if (
-      !window ||
-      !Number.isInteger(from) ||
-      !Number.isInteger(to) ||
-      from < window.from ||
-      to > window.to
-    )
-      return
-    const edit = taskMarkerEdit(from, readLineWindowRangeText(window, from, to))
+    const generation = this.documentGeneration
+    const revision = this.editRevision
+    const from = Number(task.dataset.from)
+    const to = Number(task.dataset.to)
+    const row = this.findRenderedSourceLineAtPosition(from)
+    if (!row || !Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to > row.to) return
+    const edit = taskMarkerEdit(from, row.text.slice(from - row.from, to - row.from))
     if (!edit) return
     const focused = this.ownerDocument.activeElement === task
     this.taskTogglePending = true
     syncTaskAvailability(this.contentDOM, false)
     void this.trackVisibleEditTask(async () => {
-      try {
-        await this.editCommitQueue
-        if (
-          !this.editable ||
-          this.destroyed ||
-          this.mode === 'source' ||
-          source !== this.currentSource ||
-          version !== source.version ||
-          revision !== this.editRevision
-        )
-          return
-        await this.applyVisibleEdit(
-          edit.from,
-          edit.to,
-          edit.insert,
-          'isolate',
-          this.currentSelection(),
-        )
-        await this.flushPendingVisibleEdit()
-        await this.renderVisibleWindow()
-      } finally {
-        this.taskTogglePending = false
-        syncTaskAvailability(this.contentDOM, this.editable && !!this.onEdit)
-        if (focused && !this.destroyed && this.currentSource.documentId === source.documentId)
-          this.contentDOM
-            .querySelector<HTMLButtonElement>(`.milkup-task-marker[data-from="${from}"]`)
-            ?.focus({ preventScroll: true })
-      }
+      // Clicks may arrive while an optimistic typing batch is still pending.
+      await this.flushPendingVisibleEdit()
+      if (generation !== this.documentGeneration || revision !== this.editRevision) return
+      const committed = this.currentSource
+      const version = committed.version
+      if (row.number > committed.lineCount) return
+      const result = await committed.readLineWindow(row.number, row.number)
+      const current = result.lines[0]
+      if (
+        !this.editable ||
+        this.composing ||
+        this.destroyed ||
+        this.mode === 'source' ||
+        committed !== this.currentSource ||
+        version !== committed.version ||
+        generation !== this.documentGeneration ||
+        revision !== this.editRevision ||
+        current?.from !== row.from ||
+        current.text !== row.text
+      )
+        return
+      await this.applyVisibleEdit(
+        edit.from,
+        edit.to,
+        edit.insert,
+        'isolate',
+        this.currentSelection(),
+        false,
+      )
+      await this.flushPendingVisibleEdit()
+      await this.renderVisibleWindow()
+    }).finally(() => {
+      this.taskTogglePending = false
+      if (this.destroyed) return
+      syncTaskAvailability(this.contentDOM, this.editable && !!this.onEdit)
+      const active = this.ownerDocument.activeElement
+      if (
+        focused &&
+        generation === this.documentGeneration &&
+        (active === task || active === this.ownerDocument.body)
+      )
+        this.contentDOM
+          .querySelector<HTMLButtonElement>(`.milkup-task-marker[data-from="${from}"]`)
+          ?.focus({ preventScroll: true })
     })
   }
 
@@ -2498,7 +2518,8 @@ export class SourceDocumentView {
       return
     }
 
-    const editedLine = this.findRenderedLineAtPosition(from)
+    const editedLine =
+      this.findRenderedSourceLineAtPosition(from) ?? this.findRenderedLineAtPosition(from)
     const liveTableEdit = !!this.localTable()
     const structuralEdit = insert.includes('\n') || editedLine === undefined || to > editedLine.to
     if (structuralEdit) this.measuredHeights.clear()
@@ -3655,17 +3676,20 @@ export class SourceDocumentView {
     }
 
     const delta = insert.length - (to - from)
-    const mapped = Array.from(lineDOM.querySelectorAll<HTMLElement>('[data-from][data-to]'))
-      .filter((element) => !element.classList.contains('milkup-marker-hidden'))
-      .find((element) => {
+    // The language picker edits the hidden opener. Its option labels are UI,
+    // so they must never become the editable text of the row.
+    const fenceSource = lineDOM.querySelector<HTMLElement>(
+      ':scope > .milkup-code-source.milkup-marker-hidden',
+    )
+    const mapped =
+      fenceSource ??
+      Array.from(lineDOM.querySelectorAll<HTMLElement>('[data-from][data-to]')).find((element) => {
+        if (element.classList.contains('milkup-marker-hidden')) return false
         const elementFrom = Number(element.dataset.from)
         const elementTo = Number(element.dataset.to)
-        return (
-          Number.isInteger(elementFrom) &&
-          Number.isInteger(elementTo) &&
-          from >= elementFrom &&
-          to <= elementTo
-        )
+        // Typing just after an empty task belongs to its content, not its control.
+        if (element.classList.contains('milkup-task-marker') && from === to) return false
+        return from >= elementFrom && to <= elementTo
       })
 
     if (mapped) {
@@ -3699,8 +3723,8 @@ export class SourceDocumentView {
         }
       }
     } else {
-      const text = lineDOM.textContent?.replace(/\u200b/g, '') ?? line.text
-      lineDOM.textContent = text.slice(0, from - line.from) + insert + text.slice(to - line.from)
+      lineDOM.textContent =
+        line.text.slice(0, from - line.from) + insert + line.text.slice(to - line.from)
     }
 
     lineDOM.dataset.to = String(line.to + delta)
@@ -3826,7 +3850,10 @@ function renderLiveLine(
       ),
     )
   } else if (listItem) {
-    lineDOM.classList.toggle('milkup-block-list', !isUnfinishedBulletMarker(line.text))
+    lineDOM.classList.toggle(
+      'milkup-block-list',
+      !isLiteralBulletMarker(line.text, options.editable !== false),
+    )
     lineDOM.replaceChildren(
       ...renderListItemLinePieces(document, line, selection, listItem, options.editable !== false),
     )
@@ -4134,6 +4161,7 @@ function renderListItemLinePieces(
     return renderInlineDecorations(document, line, selection, line.from, line.to)
   }
 
+  const checkbox = pieces.find((piece) => piece.kind === 'taskMarker')
   const rendered: Node[] = []
   let position = line.from
 
@@ -4143,10 +4171,13 @@ function renderListItemLinePieces(
     }
 
     if (piece.kind === 'marker') {
+      if (checkbox && piece.to <= checkbox.from) {
+        // The checkbox replaces the bullet and its separator in the live row.
+        position = checkbox.from
+        continue
+      }
       const marker = createMappedSpan(document, line, piece.from, piece.to, 'milkup-list-marker')
       marker.textContent = formatListMarker(sourceSlice(line, piece.from, piece.to))
-      if (pieces.some((piece) => piece.kind === 'taskMarker'))
-        marker.classList.add('milkup-marker-hidden')
       rendered.push(marker)
     } else if (piece.kind === 'taskMarker') {
       const task = createTaskMarker(
@@ -4179,7 +4210,7 @@ function collectListItemLinePieces(
   listItem: SyntaxNode,
   editingSelection?: Selection,
 ): readonly InlinePiece[] {
-  if (isUnfinishedBulletMarker(line.text)) {
+  if (isLiteralBulletMarker(line.text, editingSelection !== undefined)) {
     return [{ from: line.from, to: line.to, kind: 'content' }]
   }
   const pieces: InlinePiece[] = []
@@ -4199,7 +4230,7 @@ function collectListItemLinePieces(
       continue
     }
 
-    const taskMarker = taskMarkerRange(line, range.from, range.to, editingSelection)
+    const taskMarker = taskMarkerRange(line, range.from, range.to)
 
     if (taskMarker && rangesIntersect(taskMarker.from, taskMarker.to, line.from, line.to)) {
       pieces.push({
@@ -4448,9 +4479,8 @@ function taskMarkerRange(
   line: SourceLine,
   from: number,
   to: number,
-  editingSelection?: Selection,
 ): { readonly from: number; readonly to: number } | undefined {
-  const length = presentedTaskMarkerLength(sourceSlice(line, from, to), from, editingSelection)
+  const length = presentedTaskMarkerLength(sourceSlice(line, from, to))
   return length === undefined ? undefined : { from, to: from + length }
 }
 
@@ -4482,18 +4512,15 @@ function listSyntaxContentStart(
   lineFrom: number,
   editingSelection?: Selection,
 ): number | undefined {
+  if (isLiteralBulletMarker(lineText, editingSelection !== undefined)) return undefined
   const prefix = /^(\s*)(?:[-+*]|\d{1,9}[.)])[ \t]+/u.exec(lineText)
   if (!prefix) return undefined
   const from = prefix[0].length
-  return (
-    lineFrom +
-    from +
-    (presentedTaskMarkerLength(lineText.slice(from), lineFrom + from, editingSelection) ?? 0)
-  )
+  return lineFrom + from + (presentedTaskMarkerLength(lineText.slice(from)) ?? 0)
 }
 
 function isCompositionKeyEvent(event: KeyboardEvent): boolean {
-  return event.isComposing || event.key === 'Process'
+  return event.isComposing || event.key === 'Process' || event.keyCode === 229
 }
 
 type InlinePieceKind = 'content' | 'marker' | 'syntax' | 'taskMarker'
@@ -4656,6 +4683,7 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 function listEditingPrefix(line: string): RegExpExecArray | null {
+  if (isLiteralBulletMarker(line, true)) return null
   return /^([ \t]*)(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/u.exec(line)
 }
 function indentRemovalLength(text: string): number {

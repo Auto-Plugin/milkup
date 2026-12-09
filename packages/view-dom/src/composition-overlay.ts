@@ -14,6 +14,9 @@ export function renderCompositionOverlay(
   composition.className = 'milkup-composition'
   composition.setAttribute('aria-hidden', 'true')
   composition.textContent = text
+  composition.style.position = 'absolute'
+  composition.style.whiteSpace = 'pre'
+  composition.style.pointerEvents = 'none'
   composition.style.left = cursor.style.left
   composition.style.top = cursor.style.top
   composition.style.minHeight = cursor.style.height
@@ -26,6 +29,7 @@ export function renderCompositionOverlay(
   if (window) {
     const style = window.getComputedStyle(line ?? content)
     for (const property of [
+      'color',
       'font-family',
       'font-size',
       'font-weight',

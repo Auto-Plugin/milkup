@@ -8,7 +8,7 @@ import {
 } from './code-presentation'
 import { DocumentPresentation, type DocumentPresentationConfig } from './document-presentation'
 import { mapLineSourceRanges } from './source-range-mapping'
-import { isUnfinishedBulletMarker, presentedTaskMarkerLength } from './list-presentation'
+import { isLiteralBulletMarker, presentedTaskMarkerLength } from './list-presentation'
 import { createControlledRendererNodes } from './controlled-renderer'
 import { ImagePasteSession, ImagePresentation } from './image-presentation'
 import {
@@ -181,8 +181,12 @@ export class EditorView {
   private readonly handleInputEvent = (event: Event): void => {
     // WebKitGTK external preedit can omit compositionstart/update and send a
     // composing input before compositionend. The end event owns this commit.
-    if ((event as InputEvent).isComposing && this.editable) {
+    const input = event as InputEvent
+    if (this.editable && (input.isComposing || this.composing)) {
       if (!this.composing) this.handleCompositionStartEvent()
+      // Some IMEs update only the native textarea between start and end.
+      this.compositionText = this.inputDOM.value || (input.data ?? '')
+      this.renderCompositionText()
       return
     }
     this.readInputProxy()
@@ -1285,7 +1289,7 @@ export class EditorView {
   }
 
   private handleEditingKey(event: KeyboardEvent): boolean {
-    if (isCompositionKeyEvent(event)) {
+    if (this.composing || isCompositionKeyEvent(event)) {
       return false
     }
 
@@ -1870,7 +1874,7 @@ function isTextEditingKey(event: KeyboardEvent): boolean {
 }
 
 function isCompositionKeyEvent(event: KeyboardEvent): boolean {
-  return event.isComposing || event.key === 'Process'
+  return event.isComposing || event.key === 'Process' || event.keyCode === 229
 }
 
 export interface EditorMarkdownParseState {
@@ -2154,7 +2158,10 @@ function renderMarkdownLine(
       }),
     )
   } else if (listItem) {
-    lineDOM.classList.toggle('milkup-block-list', !isUnfinishedBulletMarker(line.text))
+    lineDOM.classList.toggle(
+      'milkup-block-list',
+      !isLiteralBulletMarker(line.text, mode !== 'preview' && options.editable !== false),
+    )
     lineDOM.replaceChildren(
       ...renderListItemLineDecorations(
         document,
@@ -2582,6 +2589,7 @@ function renderListItemLineDecorations(
     return renderInlineDecorations(document, source, selection, from, to)
   }
 
+  const checkbox = pieces.find((piece) => piece.kind === 'taskMarker')
   const rendered: Node[] = []
   let pos = from
 
@@ -2591,13 +2599,16 @@ function renderListItemLineDecorations(
     }
 
     if (piece.kind === 'marker') {
+      if (checkbox && piece.to <= checkbox.from) {
+        // The checkbox replaces the bullet and its separator in the live row.
+        pos = checkbox.from
+        continue
+      }
       const marker = document.createElement('span')
       marker.className = 'milkup-list-marker'
       marker.dataset.from = String(piece.from)
       marker.dataset.to = String(piece.to)
       marker.textContent = formatListMarker(source.slice(piece.from, piece.to))
-      if (pieces.some((piece) => piece.kind === 'taskMarker'))
-        marker.classList.add('milkup-marker-hidden')
       rendered.push(marker)
     } else if (piece.kind === 'taskMarker') {
       const task = createTaskMarker(
@@ -2635,7 +2646,7 @@ function collectListItemLinePieces(
   to: number,
   editingSelection?: Selection,
 ): readonly InlinePiece[] {
-  if (isUnfinishedBulletMarker(source.slice(from, to))) {
+  if (isLiteralBulletMarker(source.slice(from, to), editingSelection !== undefined)) {
     return [{ from, to, kind: 'content' }]
   }
   const pieces: InlinePiece[] = []
@@ -2652,7 +2663,7 @@ function collectListItemLinePieces(
 
   for (const range of listItem.contentRanges ?? []) {
     if (rangesIntersect(range.from, range.to, from, to)) {
-      const taskMarker = taskMarkerRange(source, range.from, range.to, editingSelection)
+      const taskMarker = taskMarkerRange(source, range.from, range.to)
 
       if (taskMarker && rangesIntersect(taskMarker.from, taskMarker.to, from, to)) {
         pieces.push({
@@ -2821,9 +2832,8 @@ function taskMarkerRange(
   source: string,
   from: number,
   to: number,
-  editingSelection?: Selection,
 ): { readonly from: number; readonly to: number } | undefined {
-  const length = presentedTaskMarkerLength(source.slice(from, to), from, editingSelection)
+  const length = presentedTaskMarkerLength(source.slice(from, to))
   return length === undefined ? undefined : { from, to: from + length }
 }
 
@@ -2835,7 +2845,8 @@ function normalizeListSyntaxPosition(
   position: number,
   editingSelection?: Selection,
 ): number {
-  if (isUnfinishedBulletMarker(source.slice(lineFrom, lineTo))) return position
+  if (isLiteralBulletMarker(source.slice(lineFrom, lineTo), editingSelection !== undefined))
+    return position
   const contentRange = (listItem.contentRanges ?? []).find((range) =>
     rangesIntersect(range.from, range.to, lineFrom, lineTo),
   )
@@ -2844,7 +2855,7 @@ function normalizeListSyntaxPosition(
     return position
   }
 
-  const taskMarker = taskMarkerRange(source, contentRange.from, contentRange.to, editingSelection)
+  const taskMarker = taskMarkerRange(source, contentRange.from, contentRange.to)
   const contentStart = taskMarker ? taskMarker.to : contentRange.from
 
   if (position < contentStart) {
@@ -2859,6 +2870,7 @@ function normalizeListSyntaxPosition(
 }
 
 function listEditingPrefix(line: string): RegExpExecArray | null {
+  if (isLiteralBulletMarker(line, true)) return null
   return /^([ \t]*)(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/u.exec(line)
 }
 
@@ -3428,7 +3440,7 @@ function buildRenderedLineProjection(
       listItem,
       from,
       to,
-      editable,
+      mode !== 'preview' && editable,
     )
   }
 
