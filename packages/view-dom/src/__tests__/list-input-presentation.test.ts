@@ -104,8 +104,8 @@ describe('ordinary empty-task projection fallback', () => {
       const state = view.state
       const cursor = () => view.cursorLayerDOM.querySelector<HTMLElement>('.milkup-cursor')!
       const task = () => view.contentDOM.querySelector<HTMLButtonElement>('[role="checkbox"]')
-      const expectReadOnlyProjection = () => {
-        expect(task()?.disabled).toBe(true)
+      const expectProjection = (disabled: boolean) => {
+        expect(task()?.disabled).toBe(disabled)
         expect(task()?.getAttribute('aria-checked')).toBe(String(check !== ' '))
         expect(cursor().dataset.offset).toBe('0')
         expect(cursor().style.left).toBe('0px')
@@ -114,17 +114,11 @@ describe('ordinary empty-task projection fallback', () => {
         expect(view.coordinateToPosition({ x: 8, y: 0 }, { charWidth: 8 })).toBe(text.length)
       }
 
-      expectReadOnlyProjection()
+      expectProjection(true)
       view.setEditable(true)
-      expect(task()).toBeNull()
-      expect(cursor().dataset.offset).toBe('3')
-      expect(cursor().style.left).toBe('24px')
-      expect(view.positionToRect(text.length, { charWidth: 8 }).left).toBe(24)
-      expect(view.coordinateToPosition({ x: 0, y: 0 }, { charWidth: 8 })).toBe(2)
-      expect(view.coordinateToPosition({ x: 8, y: 0 }, { charWidth: 8 })).toBe(3)
-
+      expectProjection(false)
       view.setEditable(false)
-      expectReadOnlyProjection()
+      expectProjection(true)
       expect(view.state).toBe(state)
     },
   )
@@ -224,7 +218,7 @@ for (const kind of ['ordinary', 'windowed'] as const) {
   describe(`${kind} list input presentation`, () => {
     for (const bullet of ['-', '*', '+'])
       for (const check of [' ', 'x', 'X'])
-        it(`waits for both separators while typing ${bullet} [${check}] one key at a time`, async () => {
+        it(`renders only hyphen-space lists while typing ${bullet} [${check}] one key at a time`, async () => {
           const s = await setup(kind)
           let expected = ''
           for (const character of `${bullet} [${check}] `) {
@@ -233,25 +227,21 @@ for (const kind of ['ordinary', 'windowed'] as const) {
             expect(s.current().doc.text).toBe(expected)
             expect(s.current().selection.main.head).toBe(expected.length)
             const line = s.view.contentDOM.querySelector<HTMLElement>('[data-line="1"]')!
-            if (expected.length === 1) {
-              expect(line.textContent).toBe(bullet)
-              expect(line.classList.contains('milkup-block-list')).toBe(false)
-              expect(line.querySelector('.milkup-list-marker')).toBeNull()
-            } else {
-              expect(line.querySelector('.milkup-list-marker')?.textContent).toBe('•')
-            }
+            const marker = line.querySelector('.milkup-list-marker')
             const task = line.querySelector<HTMLElement>('[role="checkbox"]')
-            if (expected.length < 6) {
+            if (bullet !== '-' || expected.length === 1) {
+              expect(line.textContent).toBe(expected)
+              expect(line.classList.contains('milkup-block-list')).toBe(false)
+              expect(marker).toBeNull()
               expect(task).toBeNull()
-              if (expected.length > 2) expect(line.textContent).toContain(expected.slice(2))
+            } else if (expected.length < 5) {
+              expect(marker?.textContent).toBe('•')
+              expect(task).toBeNull()
+              expect(line.textContent).toContain(expected.slice(2))
             } else {
+              expect(marker).toBeNull()
               expect(task?.getAttribute('aria-checked')).toBe(String(check !== ' '))
-              expect([task?.dataset.from, task?.dataset.to]).toEqual(['2', '6'])
-              expect(
-                line
-                  .querySelector('.milkup-list-marker')
-                  ?.classList.contains('milkup-marker-hidden'),
-              ).toBe(true)
+              expect([task?.dataset.from, task?.dataset.to]).toEqual(['2', String(expected.length)])
             }
           }
         })
@@ -307,13 +297,17 @@ for (const kind of ['ordinary', 'windowed'] as const) {
       await s.key('Backspace')
       expect(s.current().doc.text).toBe('- [ ]')
       expect(s.current().selection.main.head).toBe(5)
-      expect(s.view.contentDOM.querySelector('[role="checkbox"]')).toBeNull()
+      expect(s.view.contentDOM.querySelector('[role="checkbox"]')?.getAttribute('data-to')).toBe(
+        '5',
+      )
       await s.replaceState(s.current().undo())
       expect(s.current().doc.text).toBe('- [ ] ')
       expect(s.current().selection).toEqual(Selection.range(6, 5))
       expect(s.view.contentDOM.querySelector('[role="checkbox"]')).not.toBeNull()
       await s.replaceState(s.current().redo())
-      expect(s.view.contentDOM.querySelector('[role="checkbox"]')).toBeNull()
+      expect(s.view.contentDOM.querySelector('[role="checkbox"]')?.getAttribute('data-to')).toBe(
+        '5',
+      )
       await s.key(' ')
       const selection = s.current().selection
       s.view.contentDOM.querySelector<HTMLElement>('[role="checkbox"]')!.click()
@@ -359,16 +353,18 @@ for (const kind of ['ordinary', 'windowed'] as const) {
       s.view.inputDOM.dispatchEvent(new CompositionEvent('compositionend', { data: ' ' }))
       await s.flush()
       expect(s.current().doc.text).toBe('- ')
-      await s.type('[ ]')
+      await s.type('[ ')
       s.view.inputDOM.dispatchEvent(new CompositionEvent('compositionstart'))
-      s.view.inputDOM.value = ' '
-      s.view.inputDOM.dispatchEvent(new CompositionEvent('compositionupdate', { data: ' ' }))
-      expect(s.current().doc.text).toBe('- [ ]')
+      s.view.inputDOM.value = ']'
+      s.view.inputDOM.dispatchEvent(new CompositionEvent('compositionupdate', { data: ']' }))
+      expect(s.current().doc.text).toBe('- [ ')
       expect(s.view.contentDOM.querySelector('[role="checkbox"]')).toBeNull()
-      s.view.inputDOM.dispatchEvent(new CompositionEvent('compositionend', { data: ' ' }))
+      s.view.inputDOM.dispatchEvent(new CompositionEvent('compositionend', { data: ']' }))
       await s.flush()
-      expect(s.current().doc.text).toBe('- [ ] ')
-      expect(s.view.contentDOM.querySelector('[role="checkbox"]')).not.toBeNull()
+      expect(s.current().doc.text).toBe('- [ ]')
+      expect(
+        s.view.contentDOM.querySelector('[role="checkbox"]')?.getAttribute('aria-checked'),
+      ).toBe('false')
     })
 
     it.each(['source', 'code'] as const)(
@@ -394,7 +390,7 @@ for (const kind of ['ordinary', 'windowed'] as const) {
       },
     )
 
-    it('requires horizontal whitespace immediately after the closing task bracket', async () => {
+    it('keeps a bracket followed directly by a word literal', async () => {
       const s = await setup(kind)
       await s.type('- [x]word ')
       expect(s.view.contentDOM.querySelector('[role="checkbox"]')).toBeNull()
@@ -413,12 +409,16 @@ for (const kind of ['ordinary', 'windowed'] as const) {
         if (s.view instanceof SourceDocumentView) await s.view.flushPendingEdits()
       }
       await keyWithoutWindowRefresh('End')
-      expect(s.view.contentDOM.querySelector('[role="checkbox"]')).toBeNull()
-      expect(s.view.contentDOM.querySelector('[data-line="1"]')?.textContent).toContain('[ ]')
+      expect(
+        s.view.contentDOM.querySelector('[role="checkbox"]')?.getAttribute('aria-checked'),
+      ).toBe('false')
+      expect(s.view.contentDOM.querySelector('[data-line="1"]')?.textContent).not.toContain('[ ]')
       await keyWithoutWindowRefresh('Home')
       expect(s.view.contentDOM.querySelector('[role="checkbox"]')).not.toBeNull()
       await keyWithoutWindowRefresh('End')
-      expect(s.view.contentDOM.querySelector('[role="checkbox"]')).toBeNull()
+      expect(
+        s.view.contentDOM.querySelector('[role="checkbox"]')?.getAttribute('aria-checked'),
+      ).toBe('false')
       await keyWithoutWindowRefresh('ArrowDown')
       expect(s.view.contentDOM.querySelector('[role="checkbox"]')).not.toBeNull()
       expect(s.current().doc).toBe(doc)
@@ -435,22 +435,20 @@ for (const kind of ['ordinary', 'windowed'] as const) {
           s.view.updateState(s.view.state.applyTransaction({ selection }))
         else s.view.setSelection(selection)
       }
-      selectWithoutSourceUpdate(Selection.cursor(5))
-      await vi.waitFor(() =>
-        expect(s.view.contentDOM.querySelector('[role="checkbox"]')).toBeNull(),
-      )
-      selectWithoutSourceUpdate(Selection.range(5, 2))
-      await vi.waitFor(() =>
-        expect(s.view.contentDOM.querySelector('[role="checkbox"]')).not.toBeNull(),
-      )
-      selectWithoutSourceUpdate(Selection.cursor(5))
-      await vi.waitFor(() =>
-        expect(s.view.contentDOM.querySelector('[role="checkbox"]')).toBeNull(),
-      )
-      selectWithoutSourceUpdate(Selection.cursor(0))
-      await vi.waitFor(() =>
-        expect(s.view.contentDOM.querySelector('[role="checkbox"]')).not.toBeNull(),
-      )
+      for (const selection of [
+        Selection.cursor(5),
+        Selection.range(5, 2),
+        Selection.cursor(5),
+        Selection.cursor(0),
+      ]) {
+        selectWithoutSourceUpdate(selection)
+        const actual = s.view instanceof EditorView ? s.view.state.selection : s.view.selection
+        expect(actual).toEqual(selection)
+        expect(
+          s.view.contentDOM.querySelector('[role="checkbox"]')?.getAttribute('aria-checked'),
+        ).toBe('true')
+        expect(s.view.contentDOM.querySelector('.milkup-list-marker')).toBeNull()
+      }
       expect(s.current().doc).toBe(doc)
       expect(s.edits).toHaveLength(0)
     })
@@ -462,12 +460,70 @@ for (const kind of ['ordinary', 'windowed'] as const) {
       expect(task()?.getAttribute('aria-checked')).toBe('true')
       expect(task()?.disabled).toBe(true)
       s.view.setEditable(true)
-      await vi.waitFor(() => expect(task()).toBeNull())
+      await vi.waitFor(() => expect(task()?.disabled).toBe(false))
       s.view.setEditable(false)
       await vi.waitFor(() => expect(task()?.disabled).toBe(true))
       expect(task()?.getAttribute('aria-checked')).toBe('true')
       expect(s.current().doc).toBe(doc)
       expect(s.edits).toHaveLength(0)
+    })
+
+    it('loads alternate bullets and toggles a task without changing its delimiter or line endings', async () => {
+      const original = '* plain\r\n+ [ ] 中文\r\n-\t[X]\ttab'
+      const s = await setup(kind, original, 'live', Selection.cursor(0))
+      const line = (number: number) =>
+        s.view.contentDOM.querySelector<HTMLElement>(`[data-line="${number}"]`)!
+      expect(line(1).querySelector('.milkup-list-marker')?.textContent).toBe('•')
+      const box = () => line(2).querySelector<HTMLButtonElement>('[role="checkbox"]')!
+      expect(box().getAttribute('aria-checked')).toBe('false')
+      expect(line(2).querySelector('.milkup-list-marker')).toBeNull()
+      expect(line(3).querySelector('[role="checkbox"]')?.getAttribute('aria-checked')).toBe('true')
+      box().click()
+      await s.flush()
+      expect(s.current().doc.text).toBe(original.replace('+ [ ]', '+ [x]'))
+      expect(box().getAttribute('aria-checked')).toBe('true')
+      box().dispatchEvent(
+        new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }),
+      )
+      await s.flush()
+      expect(s.current().doc.text).toBe(original)
+      await s.select(Selection.cursor('* plain'.length))
+      await s.key('Enter')
+      expect(s.current().doc.text).toMatch(/^\* plain\r?\n\* \r\n/u)
+      expect(line(2).querySelector('.milkup-list-marker')?.textContent).toBe('•')
+    })
+
+    it('keeps identical typed and loaded markers independent across a preceding edit', async () => {
+      const s = await setup(kind, '* item\n', 'live', Selection.cursor(7))
+      await s.type('* item')
+      const markers = () =>
+        Array.from(s.view.contentDOM.querySelectorAll('.milkup-list-marker')).map(
+          (el) => el.closest<HTMLElement>('[data-line]')!.dataset.line,
+        )
+      expect(markers()).toEqual(['1'])
+      // Use navigation keys so the host does not replace the bound source.
+      await s.key('ArrowUp')
+      await s.key('End')
+      await s.key('!')
+      expect(s.current().doc.text).toBe('* item!\n* item')
+      expect(markers()).toEqual(['1'])
+      expect(s.view.contentDOM.querySelector('[data-line="2"]')?.textContent).toBe('* item')
+    })
+
+    it('keeps an inserted tab after a fresh hyphen literal and opens the same bytes as Markdown', async () => {
+      const s = await setup(kind, '-', 'live', Selection.cursor(1))
+      s.view.inputDOM.value = '\t'
+      s.view.inputDOM.dispatchEvent(
+        new InputEvent('input', { inputType: 'insertText', data: '\t' }),
+      )
+      await s.flush()
+      await s.type('[x] tab')
+      expect(s.current().doc.text).toBe('-\t[x] tab')
+      expect(s.view.contentDOM.querySelector('.milkup-list-marker, [role="checkbox"]')).toBeNull()
+      const opened = await setup(kind, s.current().doc.text)
+      expect(
+        opened.view.contentDOM.querySelector('[role="checkbox"]')?.getAttribute('aria-checked'),
+      ).toBe('true')
     })
 
     it('retains ordered-marker compatibility and loaded tab-delimited tasks', async () => {

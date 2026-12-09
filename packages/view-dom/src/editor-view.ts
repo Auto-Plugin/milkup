@@ -8,7 +8,13 @@ import {
 } from './code-presentation'
 import { DocumentPresentation, type DocumentPresentationConfig } from './document-presentation'
 import { mapLineSourceRanges } from './source-range-mapping'
-import { isLiteralBulletMarker, presentedTaskMarkerLength } from './list-presentation'
+import {
+  isLiteralBulletMarker,
+  listEditingPrefix,
+  mapTypedListMarkers,
+  presentedTaskMarkerLength,
+  typedListMarker,
+} from './list-presentation'
 import { createControlledRendererNodes } from './controlled-renderer'
 import { ImagePasteSession, ImagePresentation } from './image-presentation'
 import {
@@ -168,6 +174,8 @@ export class EditorView {
   private get editable(): boolean {
     return this.requestedEditable && this.mode !== 'preview'
   }
+  private typedListMarkers: ReadonlySet<number> = new Set()
+  private readonly markersByDocument = new WeakMap<EditorState['doc'], ReadonlySet<number>>()
   private destroyed = false
   private asyncInputGeneration = 0
   private readonly imagePaste: ImagePasteSession
@@ -493,6 +501,28 @@ export class EditorView {
     if (state.doc !== previousState.doc) {
       this.asyncInputGeneration += 1
       this.imagePaste.abort()
+      if (transactions.some(transactionChangesDocument)) {
+        for (const transaction of transactions) {
+          const changes = transaction.changes
+          if (!changes || changes.empty) continue
+          const input =
+            transactions.length === 1 && changes.changes.length === 1
+              ? changes.changes[0]
+              : undefined
+          const keyboard =
+            transaction.origin?.type === 'input.type' &&
+            (!transaction.origin.id || transaction.origin.id === 'input.composition')
+          const added =
+            input && keyboard && this.mode === 'live'
+              ? typedListMarker(previousState.doc.lineAt(input.from), input)
+              : undefined
+          this.typedListMarkers = mapTypedListMarkers(this.typedListMarkers, changes, added)
+        }
+      } else {
+        // Core undo/redo restores immutable document objects. A newly opened document starts clean.
+        this.typedListMarkers = this.markersByDocument.get(state.doc) ?? new Set()
+      }
+      if (this.typedListMarkers.size) this.markersByDocument.set(state.doc, this.typedListMarkers)
     }
     if (
       state.selection.main.anchor !== previousState.selection.main.anchor ||
@@ -579,7 +609,7 @@ export class EditorView {
       pos,
       this.presentationMetrics(metrics),
       this.markdownParseState.cache.root,
-      this.editable,
+      this.typedListMarkers,
     )
   }
 
@@ -590,7 +620,7 @@ export class EditorView {
       coordinate,
       this.presentationMetrics(metrics),
       this.markdownParseState.cache.root,
-      this.editable,
+      this.typedListMarkers,
     )
   }
 
@@ -615,7 +645,7 @@ export class EditorView {
       this.mode,
       this.currentState.selection.main.head,
       this.markdownParseState.cache.root,
-      this.editable,
+      this.typedListMarkers,
     )
 
     if (measuredRect) {
@@ -639,7 +669,7 @@ export class EditorView {
       ...(options?.scrollPadding === undefined ? {} : { scrollPadding: options.scrollPadding }),
       metrics: this.presentationMetrics(options?.metrics),
       root: this.markdownParseState.cache.root,
-      editable: this.editable,
+      typedListMarkers: this.typedListMarkers,
     })
 
     this.dom.scrollTop = nextScrollTop
@@ -688,7 +718,7 @@ export class EditorView {
           : renderMarkdownLines(this.ownerDocument, this.currentState, this.mode, {
               root: this.markdownParseState.cache.root,
               controlledRenderers: this.controlledRenderers,
-              editable: this.editable,
+              typedListMarkers: this.typedListMarkers,
             })),
       )
     })
@@ -696,14 +726,14 @@ export class EditorView {
       ...renderSelectionOverlay(this.ownerDocument, this.currentState, this.mode, {
         root: this.markdownParseState.cache.root,
         metrics: this.presentationMetrics(),
-        editable: this.editable,
+        typedListMarkers: this.typedListMarkers,
       }),
     )
     this.cursorLayerDOM.replaceChildren(
       ...renderCursorOverlay(this.ownerDocument, this.currentState, this.mode, {
         root: this.markdownParseState.cache.root,
         metrics: this.presentationMetrics(),
-        editable: this.editable,
+        typedListMarkers: this.typedListMarkers,
       }),
     )
     this.alignSelectionOverlayToDOM()
@@ -719,14 +749,14 @@ export class EditorView {
       ...renderSelectionOverlay(this.ownerDocument, this.currentState, this.mode, {
         root: this.markdownParseState.cache.root,
         metrics: this.presentationMetrics(),
-        editable: this.editable,
+        typedListMarkers: this.typedListMarkers,
       }),
     )
     this.cursorLayerDOM.replaceChildren(
       ...renderCursorOverlay(this.ownerDocument, this.currentState, this.mode, {
         root: this.markdownParseState.cache.root,
         metrics: this.presentationMetrics(),
-        editable: this.editable,
+        typedListMarkers: this.typedListMarkers,
       }),
     )
     this.alignSelectionOverlayToDOM()
@@ -758,7 +788,7 @@ export class EditorView {
         highlight.from,
         highlight.to,
         this.markdownParseState.cache.root,
-        this.editable,
+        this.typedListMarkers,
       )
 
       if (rects.length === 0) {
@@ -822,7 +852,7 @@ export class EditorView {
         this.mode,
         this.markdownParseState.cache.root.children ?? [],
         line.number,
-        { controlledRenderers: this.controlledRenderers, editable: this.editable },
+        { controlledRenderers: this.controlledRenderers, typedListMarkers: this.typedListMarkers },
       )
       const scrollLeft = previousLineDOM.scrollLeft
       previousLineDOM.replaceWith(nextLineDOM)
@@ -899,7 +929,10 @@ export class EditorView {
           this.mode,
           this.markdownParseState.cache.root.children ?? [],
           lineNumber,
-          { controlledRenderers: this.controlledRenderers, editable: this.editable },
+          {
+            controlledRenderers: this.controlledRenderers,
+            typedListMarkers: this.typedListMarkers,
+          },
         ),
         scrollLeft: previous.scrollLeft,
       })
@@ -1042,7 +1075,7 @@ export class EditorView {
         from,
         to,
         this.markdownParseState.cache.root,
-        this.editable,
+        this.typedListMarkers,
       )
 
       if (rects.length === 0) {
@@ -1090,7 +1123,7 @@ export class EditorView {
         this.mode,
         position,
         this.markdownParseState.cache.root,
-        this.editable,
+        this.typedListMarkers,
       )
 
       if (!rect) {
@@ -1442,7 +1475,7 @@ export class EditorView {
 
     const line = this.currentState.doc.lineAt(range.head)
     const offset = range.head - line.from
-    const prefix = listEditingPrefix(line.text)
+    const prefix = listEditingPrefix(line, this.typedListMarkers)
     if (!this.codeBlockAt(range.head) && prefix && offset === prefix[0].length) {
       const remove = prefix[1] ? indentRemovalLength(prefix[1]) : prefix[0].length
       return this.applyBlockChanges(
@@ -1779,7 +1812,7 @@ export class EditorView {
       line.from,
       line.to,
       position,
-      this.editable ? this.currentState.selection : undefined,
+      this.mode === 'live' ? this.typedListMarkers : undefined,
     )
   }
 
@@ -1823,7 +1856,7 @@ export class EditorView {
         : (/^[ \t]*/u.exec(line.text.slice(0, range.from - line.from))?.[0] ?? '')
       return this.insertText(`\n${indent}`, 'input.enter')
     }
-    const prefix = listEditingPrefix(line.text)
+    const prefix = listEditingPrefix(line, this.typedListMarkers)
     if (prefix && range.from >= line.from + prefix[0].length) {
       if (range.empty && line.text.slice(prefix[0].length).trim() === '') {
         const remove = prefix[1] ? indentRemovalLength(prefix[1]) : line.text.length
@@ -1844,7 +1877,7 @@ export class EditorView {
     const first = doc.lineAt(range.from)
     const last = doc.lineAt(range.empty ? range.to : Math.max(range.from, range.to - 1))
     const code = this.codeBlockAt(range.from)
-    const list = !code && listEditingPrefix(first.text)
+    const list = !code && listEditingPrefix(first, this.typedListMarkers)
     if (!code && !list && first.number === last.number && !/^[ \t]+/u.test(first.text)) return false
     if (
       !outdent &&
@@ -2045,6 +2078,7 @@ export interface RenderMarkdownLinesOptions {
   readonly controlledRenderers?: readonly ControlledRenderer[]
   readonly markdownSyntax?: readonly ControlledMarkdownSyntax[]
   readonly editable?: boolean
+  readonly typedListMarkers?: ReadonlySet<number> | undefined
 }
 
 export function renderMarkdownLines(
@@ -2168,7 +2202,11 @@ function renderMarkdownLine(
   } else if (listItem) {
     lineDOM.classList.toggle(
       'milkup-block-list',
-      !isLiteralBulletMarker(line.text, mode !== 'preview' && options.editable !== false),
+      !isLiteralBulletMarker(
+        line.text,
+        line.from,
+        mode === 'live' ? options.typedListMarkers : undefined,
+      ),
     )
     lineDOM.replaceChildren(
       ...renderListItemLineDecorations(
@@ -2178,7 +2216,7 @@ function renderMarkdownLine(
         listItem,
         line.from,
         line.to,
-        mode !== 'preview' && options.editable !== false,
+        mode === 'live' ? options.typedListMarkers : undefined,
       ),
     )
   } else {
@@ -2583,15 +2621,9 @@ function renderListItemLineDecorations(
   listItem: SyntaxNode,
   from: number,
   to: number,
-  editable: boolean,
+  typedListMarkers?: ReadonlySet<number>,
 ): readonly Node[] {
-  const pieces = collectListItemLinePieces(
-    source,
-    listItem,
-    from,
-    to,
-    editable ? selection : undefined,
-  )
+  const pieces = collectListItemLinePieces(source, listItem, from, to, typedListMarkers)
 
   if (pieces.length === 0) {
     return renderInlineDecorations(document, source, selection, from, to)
@@ -2652,9 +2684,9 @@ function collectListItemLinePieces(
   listItem: SyntaxNode,
   from: number,
   to: number,
-  editingSelection?: Selection,
+  typedListMarkers?: ReadonlySet<number>,
 ): readonly InlinePiece[] {
-  if (isLiteralBulletMarker(source.slice(from, to), editingSelection !== undefined)) {
+  if (isLiteralBulletMarker(source.slice(from, to), from, typedListMarkers)) {
     return [{ from, to, kind: 'content' }]
   }
   const pieces: InlinePiece[] = []
@@ -2851,9 +2883,9 @@ function normalizeListSyntaxPosition(
   lineFrom: number,
   lineTo: number,
   position: number,
-  editingSelection?: Selection,
+  typedListMarkers?: ReadonlySet<number>,
 ): number {
-  if (isLiteralBulletMarker(source.slice(lineFrom, lineTo), editingSelection !== undefined))
+  if (isLiteralBulletMarker(source.slice(lineFrom, lineTo), lineFrom, typedListMarkers))
     return position
   const contentRange = (listItem.contentRanges ?? []).find((range) =>
     rangesIntersect(range.from, range.to, lineFrom, lineTo),
@@ -2875,11 +2907,6 @@ function normalizeListSyntaxPosition(
   }
 
   return position
-}
-
-function listEditingPrefix(line: string): RegExpExecArray | null {
-  if (isLiteralBulletMarker(line, true)) return null
-  return /^([ \t]*)(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/u.exec(line)
 }
 
 function indentRemovalLength(text: string): number {
@@ -3166,7 +3193,7 @@ function buildListItemLineProjection(
   listItem: SyntaxNode,
   from: number,
   to: number,
-  editable: boolean,
+  typedListMarkers?: ReadonlySet<number>,
 ): LineProjection {
   const segments: LineProjectionSegment[] = []
   let visualPos = 0
@@ -3194,13 +3221,7 @@ function buildListItemLineProjection(
     visualPos = visualTo
   }
 
-  for (const piece of collectListItemLinePieces(
-    source,
-    listItem,
-    from,
-    to,
-    editable ? selection : undefined,
-  )) {
+  for (const piece of collectListItemLinePieces(source, listItem, from, to, typedListMarkers)) {
     if (piece.kind === 'content') {
       const contentProjection = buildLineProjection(source, selection, piece.from, piece.to)
 
@@ -3343,10 +3364,17 @@ function positionToVisualLineOffset(
   mode: ViewMode,
   pos: number,
   root?: SyntaxNode,
-  editable = true,
+  typedListMarkers?: ReadonlySet<number>,
 ): PositionLineOffset {
   const line = state.doc.lineAt(pos)
-  const projection = buildRenderedLineProjection(state, mode, line.from, line.to, root, editable)
+  const projection = buildRenderedLineProjection(
+    state,
+    mode,
+    line.from,
+    line.to,
+    root,
+    typedListMarkers,
+  )
 
   return Object.freeze({
     line,
@@ -3361,9 +3389,9 @@ function visualLineLength(
   from: number,
   to: number,
   root?: SyntaxNode,
-  editable = true,
+  typedListMarkers?: ReadonlySet<number>,
 ): number {
-  const projection = buildRenderedLineProjection(state, mode, from, to, root, editable)
+  const projection = buildRenderedLineProjection(state, mode, from, to, root, typedListMarkers)
 
   return projection === undefined ? Math.max(0, to - from) : projection.visualLength
 }
@@ -3375,7 +3403,7 @@ function lineVisualOffsetToSourcePosition(
   to: number,
   visualOffset: number,
   root?: SyntaxNode,
-  editable = true,
+  typedListMarkers?: ReadonlySet<number>,
 ): number {
   const lineLength = Math.max(0, to - from)
 
@@ -3383,7 +3411,7 @@ function lineVisualOffsetToSourcePosition(
     return to
   }
 
-  const projection = buildRenderedLineProjection(state, mode, from, to, root, editable)
+  const projection = buildRenderedLineProjection(state, mode, from, to, root, typedListMarkers)
 
   if (projection === undefined) {
     return from + clamp(visualOffset, 0, lineLength)
@@ -3398,7 +3426,7 @@ function buildRenderedLineProjection(
   from: number,
   to: number,
   root?: SyntaxNode,
-  editable = true,
+  typedListMarkers?: ReadonlySet<number>,
 ): LineProjection | undefined {
   if (mode === 'source' || to <= from) {
     return undefined
@@ -3448,7 +3476,7 @@ function buildRenderedLineProjection(
       listItem,
       from,
       to,
-      mode !== 'preview' && editable,
+      mode === 'live' ? typedListMarkers : undefined,
     )
   }
 
@@ -3469,10 +3497,10 @@ function positionToRectForMode(
   pos: number,
   metrics?: Partial<ViewMetrics>,
   root?: SyntaxNode,
-  editable = true,
+  typedListMarkers?: ReadonlySet<number>,
 ): ViewRect {
   const resolvedMetrics = resolveViewMetrics(metrics)
-  const { line, offset } = positionToVisualLineOffset(state, mode, pos, root, editable)
+  const { line, offset } = positionToVisualLineOffset(state, mode, pos, root, typedListMarkers)
   const left = offset * resolvedMetrics.charWidth
   const top = (line.number - 1) * resolvedMetrics.lineHeight
 
@@ -3500,7 +3528,7 @@ function coordinateToPositionForMode(
   coordinate: ViewCoordinate,
   metrics?: Partial<ViewMetrics>,
   root?: SyntaxNode,
-  editable = true,
+  typedListMarkers?: ReadonlySet<number>,
 ): number {
   const resolvedMetrics = resolveViewMetrics(metrics)
   const lineNumber = clamp(
@@ -3509,14 +3537,22 @@ function coordinateToPositionForMode(
     state.doc.lineCount,
   )
   const line = state.doc.line(lineNumber)
-  const lineLength = visualLineLength(state, mode, line.from, line.to, root, editable)
+  const lineLength = visualLineLength(state, mode, line.from, line.to, root, typedListMarkers)
   const offset = clamp(Math.round(coordinate.x / resolvedMetrics.charWidth), 0, lineLength)
 
   if (mode === 'source') {
     return line.from + offset
   }
 
-  return lineVisualOffsetToSourcePosition(state, mode, line.from, line.to, offset, root, editable)
+  return lineVisualOffsetToSourcePosition(
+    state,
+    mode,
+    line.from,
+    line.to,
+    offset,
+    root,
+    typedListMarkers,
+  )
 }
 
 function resolveViewMetrics(metrics?: Partial<ViewMetrics>): ViewMetrics {
@@ -3553,9 +3589,9 @@ function domRectForSourcePosition(
   mode: ViewMode,
   position: number,
   root?: SyntaxNode,
-  editable = true,
+  typedListMarkers?: ReadonlySet<number>,
 ): ViewRect | undefined {
-  const { line, offset } = positionToVisualLineOffset(state, mode, position, root, editable)
+  const { line, offset } = positionToVisualLineOffset(state, mode, position, root, typedListMarkers)
   const lineDOM = contentDOM.querySelector<HTMLElement>(`.milkup-line[data-line="${line.number}"]`)
 
   if (!lineDOM) {
@@ -3587,7 +3623,7 @@ function domRectsForSourceRange(
   from: number,
   to: number,
   root?: SyntaxNode,
-  editable = true,
+  typedListMarkers?: ReadonlySet<number>,
 ): readonly ViewRect[] {
   const rects: ViewRect[] = []
   const rangeFrom = clamp(from, 0, state.doc.length)
@@ -3617,8 +3653,14 @@ function domRectsForSourceRange(
       continue
     }
 
-    const startOffset = positionToVisualLineOffset(state, mode, lineFrom, root, editable).offset
-    const endOffset = positionToVisualLineOffset(state, mode, lineTo, root, editable).offset
+    const startOffset = positionToVisualLineOffset(
+      state,
+      mode,
+      lineFrom,
+      root,
+      typedListMarkers,
+    ).offset
+    const endOffset = positionToVisualLineOffset(state, mode, lineTo, root, typedListMarkers).offset
     rects.push(...domRectsForLineVisualRange(document, lineDOM, layerDOM, startOffset, endOffset))
   }
 
@@ -3646,7 +3688,7 @@ function scrollPositionIntoViewForMode(
   config: ScrollPositionIntoViewConfig & {
     readonly mode: ViewMode
     readonly root?: SyntaxNode
-    readonly editable?: boolean
+    readonly typedListMarkers?: ReadonlySet<number> | undefined
   },
 ): number {
   const viewportHeight =
@@ -3658,7 +3700,7 @@ function scrollPositionIntoViewForMode(
     config.position,
     config.metrics,
     config.root,
-    config.editable,
+    config.typedListMarkers,
   )
   const visibleTop = config.currentScrollTop + scrollPadding
   const visibleBottom = config.currentScrollTop + viewportHeight - scrollPadding
@@ -3771,6 +3813,7 @@ export interface RenderOverlayOptions {
   readonly metrics?: Partial<ViewMetrics>
   readonly root?: SyntaxNode
   readonly editable?: boolean
+  readonly typedListMarkers?: ReadonlySet<number> | undefined
 }
 
 export function renderCursorOverlay(
@@ -3787,7 +3830,7 @@ export function renderCursorOverlay(
         mode,
         position,
         options.root,
-        options.editable,
+        options.typedListMarkers,
       )
       const cursor = document.createElement('div')
       cursor.className = 'milkup-cursor'
@@ -3819,9 +3862,15 @@ export function renderSelectionOverlay(
           mode,
           range.from,
           options.root,
-          options.editable,
+          options.typedListMarkers,
         )
-        const to = positionToVisualLineOffset(state, mode, range.to, options.root, options.editable)
+        const to = positionToVisualLineOffset(
+          state,
+          mode,
+          range.to,
+          options.root,
+          options.typedListMarkers,
+        )
         const selection = document.createElement('div')
         selection.className = 'milkup-selection'
         selection.dataset.index = String(index)

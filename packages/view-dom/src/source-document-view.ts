@@ -8,7 +8,13 @@ import {
 import { DocumentPresentation, type DocumentPresentationConfig } from './document-presentation'
 import { mapLineSourceRanges } from './source-range-mapping'
 import { renderCompositionOverlay } from './composition-overlay'
-import { isLiteralBulletMarker, presentedTaskMarkerLength } from './list-presentation'
+import {
+  isLiteralBulletMarker,
+  listEditingPrefix,
+  mapTypedListMarkers,
+  presentedTaskMarkerLength,
+  typedListMarker,
+} from './list-presentation'
 import {
   applyPresentation,
   validatePresentation,
@@ -191,6 +197,9 @@ export class SourceDocumentView {
   private get editable(): boolean {
     return this.requestedEditable && this.mode !== 'preview'
   }
+  private typedListMarkers: ReadonlySet<number> = new Set()
+  private committingInput = false
+  private listSourceVersion: number
   private taskTogglePending = false
   private navigationRevision = 0
   private destroyed = false
@@ -433,7 +442,7 @@ export class SourceDocumentView {
     event.preventDefault()
     void this.trackVisibleEditTask(() => {
       const range = this.getSelectedRange()
-      return this.applyTextInput(range.from, range.to, text, 'isolate')
+      return this.applyTextInput(range.from, range.to, text, 'isolate', true, false)
     })
   }
   private readonly handleCopyEvent = (event: ClipboardEvent): void => {
@@ -531,6 +540,7 @@ export class SourceDocumentView {
   constructor(config: SourceDocumentViewConfig) {
     this.ownerDocument = config.document ?? config.parent.ownerDocument
     this.currentSource = config.source
+    this.listSourceVersion = config.source.version
     this.mode = config.mode ?? 'source'
     this.requestedEditable = config.editable ?? false
     this.onEdit = config.onEdit
@@ -801,6 +811,14 @@ export class SourceDocumentView {
     this.imagePaste.abort()
     this.navigationRevision += 1
     const documentChanged = source.documentId !== this.currentSource.documentId
+    // A whole-source replacement has no change map. Only keep local markers
+    // across our own committed edits or a refresh of the same source revision.
+    if (
+      this.typedListMarkers.size &&
+      (documentChanged || (!this.committingInput && source.version !== this.listSourceVersion))
+    )
+      this.typedListMarkers = new Set()
+    this.listSourceVersion = source.version
 
     this.measuredHeights.clear()
     this.currentSource = source
@@ -1509,7 +1527,7 @@ export class SourceDocumentView {
                 this.mode === 'preview'
                   ? Selection.cursor(Number.MAX_SAFE_INTEGER)
                   : this.currentSelection(),
-              editable: this.editable,
+              typedListMarkers: this.mode === 'live' ? this.typedListMarkers : undefined,
             }),
           ),
       ),
@@ -1814,6 +1832,7 @@ export class SourceDocumentView {
     text: string,
     historyGroup?: 'isolate',
     focusInput = true,
+    typed = true,
   ): Promise<void> {
     const table = this.localTable()
     await this.applyVisibleEdit(
@@ -1828,6 +1847,7 @@ export class SourceDocumentView {
       historyGroup,
       undefined,
       focusInput,
+      typed,
     )
   }
 
@@ -2514,6 +2534,7 @@ export class SourceDocumentView {
     historyGroup?: 'isolate',
     selectionAfter = Selection.cursor(from + insert.length),
     focusInput = true,
+    typed = false,
   ): Promise<void> {
     if (!this.onEdit) {
       return
@@ -2536,6 +2557,17 @@ export class SourceDocumentView {
     // Return preview-owned source nodes before changing their text or ranges.
     this.documentPresentation.selectionChanged()
     const { text: deletedText, lineNumber } = await this.readVisibleEditRange(from, to)
+    const added =
+      typed && this.mode === 'live' && editedLine
+        ? typedListMarker(editedLine, { from, to, insert })
+        : undefined
+    if (this.typedListMarkers.size || added !== undefined) {
+      this.typedListMarkers = mapTypedListMarkers(
+        this.typedListMarkers,
+        ChangeSet.replace(from, to, insert),
+        added,
+      )
+    }
     const edit: SourceDocumentEdit = {
       from,
       to,
@@ -2585,7 +2617,7 @@ export class SourceDocumentView {
                 this.mode === 'preview'
                   ? Selection.cursor(Number.MAX_SAFE_INTEGER)
                   : this.currentSelection(),
-              editable: this.editable,
+              typedListMarkers: this.mode === 'live' ? this.typedListMarkers : undefined,
             }),
           )
       } else this.applyOptimisticRenderedLineEdit(editedLine, from, to, insert)
@@ -2689,7 +2721,7 @@ export class SourceDocumentView {
             this.mode === 'preview'
               ? Selection.cursor(Number.MAX_SAFE_INTEGER)
               : this.currentSelection(),
-          editable: this.editable,
+          typedListMarkers: this.mode === 'live' ? this.typedListMarkers : undefined,
         }),
       )
     } else {
@@ -2744,6 +2776,7 @@ export class SourceDocumentView {
       return
     }
 
+    this.typedListMarkers = new Set()
     this.markdownCache.clear()
     this.renderedSourceWindow = undefined
     await this.renderVisibleWindow().catch(() => undefined)
@@ -2842,7 +2875,12 @@ export class SourceDocumentView {
           return
         }
 
-        await this.onEdit(edit)
+        this.committingInput = true
+        try {
+          await this.onEdit(edit)
+        } finally {
+          this.committingInput = false
+        }
       })
 
     return this.editCommitQueue
@@ -3099,7 +3137,7 @@ export class SourceDocumentView {
       ? listSyntaxContentStart(
           line.text,
           line.from,
-          this.editable ? this.currentSelection() : undefined,
+          this.mode === 'live' ? this.typedListMarkers : undefined,
         )
       : undefined
 
@@ -3190,7 +3228,7 @@ export class SourceDocumentView {
     const context = await this.blockContext(range.from)
     if (!context) return
     const { line, code, closing, newline } = context
-    const prefix = listEditingPrefix(line.text)
+    const prefix = listEditingPrefix(line, this.typedListMarkers)
     if (!code && prefix && range.from >= line.from + prefix[0].length && range.to <= line.to) {
       if (range.from === range.to && line.text.slice(prefix[0].length).trim() === '') {
         const remove = prefix[1] ? indentRemovalLength(prefix[1]) : line.text.length
@@ -3230,7 +3268,7 @@ export class SourceDocumentView {
     if (
       this.onFocusNavigation &&
       !context.code &&
-      !listEditingPrefix(first.text) &&
+      !listEditingPrefix(first, this.typedListMarkers) &&
       // Source-mode pipe rows do not have a live table context. Preserve their
       // existing structural Tab path rather than treating them as prose.
       !pipeLine(first.text) &&
@@ -3287,7 +3325,7 @@ export class SourceDocumentView {
     if (await this.deleteTableText(-1)) return
     const range = this.getSelectedRange()
     const visible = this.findRenderedSourceLineAtPosition(range.from)
-    const prefix = visible ? listEditingPrefix(visible.text) : null
+    const prefix = visible ? listEditingPrefix(visible, this.typedListMarkers) : null
     const before = visible?.text.slice(0, range.from - visible.from) ?? ''
     if (
       range.from !== range.to ||
@@ -3301,7 +3339,7 @@ export class SourceDocumentView {
       if (!context) return
       const { line, code } = context
       const offset = range.from - line.from
-      const prefix = listEditingPrefix(line.text)
+      const prefix = listEditingPrefix(line, this.typedListMarkers)
       if (!code && prefix && offset === prefix[0].length) {
         const remove = prefix[1] ? indentRemovalLength(prefix[1]) : prefix[0].length
         const changes = ChangeSet.delete(line.from, line.from + remove)
@@ -3750,7 +3788,7 @@ export class SourceDocumentView {
             this.mode === 'preview'
               ? Selection.cursor(Number.MAX_SAFE_INTEGER)
               : this.currentSelection(),
-          editable: this.editable,
+          typedListMarkers: this.mode === 'live' ? this.typedListMarkers : undefined,
         })
       : undefined
   }
@@ -3786,7 +3824,7 @@ function renderLiveLine(
   options: {
     readonly cursorPosition?: number
     readonly selection?: Selection
-    readonly editable?: boolean
+    readonly typedListMarkers?: ReadonlySet<number> | undefined
   } = {},
 ): HTMLElement {
   const lineDOM = createLineElement(document, line)
@@ -3853,10 +3891,10 @@ function renderLiveLine(
   } else if (listItem) {
     lineDOM.classList.toggle(
       'milkup-block-list',
-      !isLiteralBulletMarker(line.text, options.editable !== false),
+      !isLiteralBulletMarker(line.text, line.from, options.typedListMarkers),
     )
     lineDOM.replaceChildren(
-      ...renderListItemLinePieces(document, line, selection, listItem, options.editable !== false),
+      ...renderListItemLinePieces(document, line, selection, listItem, options.typedListMarkers),
     )
   } else {
     lineDOM.replaceChildren(
@@ -4154,9 +4192,9 @@ function renderListItemLinePieces(
   line: SourceLine,
   selection: Selection,
   listItem: SyntaxNode,
-  editable: boolean,
+  typedListMarkers?: ReadonlySet<number>,
 ): readonly Node[] {
-  const pieces = collectListItemLinePieces(line, listItem, editable ? selection : undefined)
+  const pieces = collectListItemLinePieces(line, listItem, typedListMarkers)
 
   if (pieces.length === 0) {
     return renderInlineDecorations(document, line, selection, line.from, line.to)
@@ -4209,9 +4247,9 @@ function renderListItemLinePieces(
 function collectListItemLinePieces(
   line: SourceLine,
   listItem: SyntaxNode,
-  editingSelection?: Selection,
+  typedListMarkers?: ReadonlySet<number>,
 ): readonly InlinePiece[] {
-  if (isLiteralBulletMarker(line.text, editingSelection !== undefined)) {
+  if (isLiteralBulletMarker(line.text, line.from, typedListMarkers)) {
     return [{ from: line.from, to: line.to, kind: 'content' }]
   }
   const pieces: InlinePiece[] = []
@@ -4511,9 +4549,9 @@ function listContinuationPrefix(lineText: string): string | undefined {
 function listSyntaxContentStart(
   lineText: string,
   lineFrom: number,
-  editingSelection?: Selection,
+  typedListMarkers?: ReadonlySet<number>,
 ): number | undefined {
-  if (isLiteralBulletMarker(lineText, editingSelection !== undefined)) return undefined
+  if (isLiteralBulletMarker(lineText, lineFrom, typedListMarkers)) return undefined
   const prefix = /^(\s*)(?:[-+*]|\d{1,9}[.)])[ \t]+/u.exec(lineText)
   if (!prefix) return undefined
   const from = prefix[0].length
@@ -4683,10 +4721,6 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max)
 }
 
-function listEditingPrefix(line: string): RegExpExecArray | null {
-  if (isLiteralBulletMarker(line, true)) return null
-  return /^([ \t]*)(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/u.exec(line)
-}
 function indentRemovalLength(text: string): number {
   return /^(?:\t| {1,2})/u.exec(text)?.[0].length ?? 0
 }
