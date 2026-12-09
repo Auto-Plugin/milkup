@@ -40,25 +40,34 @@ const state: DesktopPluginManagerState = {
 }
 
 describe('Mermaid settings detail navigation', () => {
-  it('keeps the strategy and keyboard focus through repeated repaint and Back', () => {
+  it('keeps focus and detail navigation stable as legacy mode values change', () => {
     document.body.innerHTML = '<div id="manager"></div>'
     const target = document.getElementById('manager')!
+    const modeControl = '[data-mermaid-render-mode], [data-mermaid-fence-mode]'
+    const detailsButton = '[data-plugin-action="details"][data-plugin-id="milkup.diagrams"]'
     renderDesktopPluginManagerElement(target, state)
-    expect(target.querySelector('[data-mermaid-render-mode]')).toBeNull()
-    revealDesktopPluginDetails(target, 'milkup.diagrams', 'details')
-    const select = target.querySelector<HTMLSelectElement>('[data-mermaid-render-mode]')!
-    expect(select.value).toBe('live')
-    select.focus()
-    renderDesktopPluginManagerElement(target, { ...state, mermaidRenderMode: 'source' })
-    expect(document.activeElement).toBe(target.querySelector('[data-mermaid-render-mode]'))
-    expect((document.activeElement as HTMLSelectElement).value).toBe('source')
-    renderDesktopPluginManagerElement(target, { ...state, mermaidRenderMode: 'preview' })
-    expect((document.activeElement as HTMLSelectElement).value).toBe('preview')
+    expect(target.querySelector(detailsButton)).not.toBeNull()
+    expect(target.querySelector(modeControl)).toBeNull()
+
+    expect(revealDesktopPluginDetails(target, 'milkup.diagrams', 'details')).toBe(true)
+    const heading = target.querySelector('#plugin-detail-title')!
+    expect(heading.textContent).toBe('Diagrams')
+    expect(document.activeElement).toBe(heading)
+    const back = target.querySelector<HTMLButtonElement>('[data-plugin-action="back"]')!
+    back.focus()
+    for (const mermaidRenderMode of ['live', 'source', 'preview'] as const) {
+      renderDesktopPluginManagerElement(target, { ...state, mermaidRenderMode })
+      expect(target.querySelector('#plugin-detail-title')?.textContent).toBe('Diagrams')
+      expect(target.querySelector(modeControl)).toBeNull()
+      expect(document.activeElement).toBe(target.querySelector('[data-plugin-action="back"]'))
+    }
+
     target.querySelector<HTMLButtonElement>('[data-plugin-action="back"]')!.click()
-    expect(target.querySelector('[data-mermaid-render-mode]')).toBeNull()
-    revealDesktopPluginDetails(target, 'milkup.diagrams', 'details')
-    expect(target.querySelector<HTMLSelectElement>('[data-mermaid-render-mode]')!.value).toBe(
-      'preview',
-    )
+    expect(target.querySelector('#plugin-detail-title')).toBeNull()
+    expect(target.querySelector(modeControl)).toBeNull()
+    expect(document.activeElement).toBe(target.querySelector(detailsButton))
+    expect(revealDesktopPluginDetails(target, 'milkup.diagrams', 'details')).toBe(true)
+    expect(target.querySelector(modeControl)).toBeNull()
+    expect(document.activeElement).toBe(target.querySelector('#plugin-detail-title'))
   })
 })

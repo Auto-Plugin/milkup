@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { createMermaidFenceModes } from './mermaid-fence-modes'
 import {
   createMermaidRenderSettings,
   mermaidRenderSettingsKey,
@@ -12,8 +13,8 @@ describe('Mermaid plugin render settings', () => {
       'live',
     )
   })
-  it('persists each strategy across recreation without writing application settings', () => {
-    const values = new Map<string, string>()
+  it('keeps compatibility values local to each instance and preserves legacy storage', () => {
+    const values = new Map([[mermaidRenderSettingsKey, 'preview']])
     const storage = {
       getItem: (key: string) => values.get(key) ?? null,
       setItem: (key: string, value: string) => {
@@ -24,32 +25,49 @@ describe('Mermaid plugin render settings', () => {
     for (const mode of ['source', 'preview', 'live'] as const) {
       settings.set(mode)
       expect(settings.get()).toBe(mode)
-      expect(createMermaidRenderSettings(storage).get()).toBe(mode)
+      expect(createMermaidRenderSettings(storage).get()).toBe('live')
     }
-    expect([...values.keys()]).toEqual([mermaidRenderSettingsKey])
+    expect([...values]).toEqual([[mermaidRenderSettingsKey, 'preview']])
   })
-  it('does not publish a failed save and survives unreadable storage', () => {
-    const settings = createMermaidRenderSettings({
-      getItem() {
+  it('supports local mode changes when preference storage is unavailable', () => {
+    const storage = {
+      getItem: vi.fn(() => {
         throw new Error('denied')
-      },
-      setItem() {
+      }),
+      setItem: vi.fn(() => {
         throw new Error('full')
-      },
-    })
-    expect(() => settings.set('source')).toThrow('full')
+      }),
+    }
+    const settings = createMermaidRenderSettings(storage)
     expect(settings.get()).toBe('live')
+    settings.set('source')
+    expect(settings.get()).toBe('source')
+    expect(storage.getItem).not.toHaveBeenCalled()
+    expect(storage.setItem).not.toHaveBeenCalled()
   })
   it('rejects invalid runtime values', () => {
     const settings = createMermaidRenderSettings()
     expect(() => settings.set('invalid' as 'source')).toThrow()
     expect(settings.get()).toBe('live')
   })
-  it('renders a plugin-specific accessible control with selected persisted mode', () => {
-    const html = renderMermaidRenderSettings('preview')
-    expect(html).toContain('aria-label="Mermaid 渲染策略"')
-    expect(html).toContain('<option value="preview" selected>渲染</option>')
-    expect(html).toContain('仅影响 Mermaid 代码块，不改变文档模式')
-    expect(html).not.toContain('data-view-mode-selector')
+  it.each(['source', 'preview', 'live'] as const)(
+    'leaves the plugin details settings slot empty for legacy mode %s',
+    (mode) => {
+      expect(renderMermaidRenderSettings(mode)).toBe('')
+    },
+  )
+  it('keeps the chosen mode on its own fence in the active document', () => {
+    const modes = createMermaidFenceModes()
+    const first = { documentId: 'doc', version: 1, from: 0, to: 20 }
+    const second = { ...first, from: 30, to: 50 }
+    modes.synchronize(first)
+    expect(modes.set(first, 'source')).toBe(true)
+    expect(modes.get(second)).toBeUndefined()
+    expect(modes.set(second, 'preview')).toBe(true)
+    expect(modes.get(first)).toBe('source')
+    expect(modes.get(second)).toBe('preview')
+    expect(modes.set(first, 'live')).toBe(true)
+    expect(modes.get(first)).toBeUndefined()
+    expect(modes.get(second)).toBe('preview')
   })
 })
