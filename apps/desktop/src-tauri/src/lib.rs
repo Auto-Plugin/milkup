@@ -31,6 +31,7 @@ mod frontend_mermaid_guard;
 mod frontend_mermaid_document;
 mod frontend_mermaid_audit;
 mod native_search;
+mod official_releases;
 pub mod output;
 mod piece_tree;
 mod plugin_catalog;
@@ -1084,6 +1085,7 @@ pub fn run() {
         .manage(LargeFileRegistry(Mutex::new(HashMap::new())))
         .manage(native_search::NativeSearchRegistry::default())
         .manage(updates::UpdateService::default())
+        .manage(official_releases::OfficialReleases::default())
         .manage(workspace::WorkspaceRegistry::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1157,6 +1159,8 @@ pub fn run() {
             workspace::workspace_open_large_file,
             workspace::workspace_validate_open,
             workspace::workspace_finish_open,
+            official_releases::official_release_check,
+            official_releases::official_release_open,
             updates::begin_application_update_check,
             updates::cancel_application_update_check,
             updates::check_application_update,

@@ -44,7 +44,7 @@ function fixture() {
 afterEach(() => vi.useRealTimers())
 
 describe('host application updates controller', () => {
-  it('does no work on construction or state reads and starts once after migration', async () => {
+  it('does no work on construction or state reads and coalesces concurrent explicit checks', async () => {
     const f = fixture()
     expect(f.controller.state).toMatchObject({
       phase: 'idle',
@@ -52,19 +52,11 @@ describe('host application updates controller', () => {
       currentVersion: '2.0.0',
     })
     expect(f.adapter.check).not.toHaveBeenCalled()
-    await Promise.all([f.controller.start(), f.controller.start(), f.controller.check()])
-    await f.controller.start()
+    await Promise.all([f.controller.check(), f.controller.check()])
     expect(f.adapter.check).toHaveBeenCalledTimes(1)
     expect(f.controller.state).toMatchObject({ phase: 'available', hasUpdate: true, release })
     expect(f.adapter.stage).not.toHaveBeenCalled()
     f.controller.dispose()
-  })
-
-  it('does not duplicate an explicit check when startup is called later', async () => {
-    const f = fixture()
-    await f.controller.check()
-    await f.controller.start()
-    expect(f.adapter.check).toHaveBeenCalledTimes(1)
   })
 
   it.each(['offline', 'signature rejected', 'check timed out'])(
@@ -72,7 +64,7 @@ describe('host application updates controller', () => {
     async (message) => {
       const f = fixture()
       f.adapter.check.mockRejectedValueOnce(Error(message))
-      await f.controller.start()
+      await f.controller.check()
       expect(f.controller.state).toMatchObject({
         phase: 'error',
         error: message,
@@ -242,7 +234,7 @@ describe('host application updates controller', () => {
     const f = fixture()
     const check = deferred<PluginReleaseCheckResult>()
     f.adapter.check.mockReturnValueOnce(check.promise)
-    const pending = f.controller.start()
+    const pending = f.controller.check()
     f.controller.dispose()
     const notifications = f.changed.mock.calls.length
     expect(f.dispose).toHaveBeenCalledTimes(1)
