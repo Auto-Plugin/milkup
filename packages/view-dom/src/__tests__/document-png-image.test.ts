@@ -204,7 +204,11 @@ function provider(width = 160, height = 96): DocumentPresentationConfig {
     },
   }
 }
-async function make(windowed: boolean, config = provider(), text = sourceText) {
+async function make(
+  windowed: boolean,
+  config: DocumentPresentationConfig | null = provider(),
+  text = sourceText,
+) {
   const parent = document.createElement('main')
   document.body.append(parent)
   const doc = new MemoryTextDocument(text)
@@ -213,13 +217,13 @@ async function make(windowed: boolean, config = provider(), text = sourceText) {
         parent,
         mode: 'live',
         source: new MemoryDocumentSource({ documentId: 'image-test', document: doc }),
-        documentPresentation: config,
+        ...(config && { documentPresentation: config }),
       })
     : new EditorView({
         parent,
         mode: 'live',
         state: new EditorState({ doc, selection: Selection.cursor(doc.length) }),
-        documentPresentation: config,
+        ...(config && { documentPresentation: config }),
       })
   views.push(view)
   if (view instanceof SourceDocumentView) {
@@ -246,6 +250,39 @@ async function unchanged(view: EditorView | SourceDocumentView) {
 function destroy(view: EditorView | SourceDocumentView) {
   view.destroy()
   views.splice(views.indexOf(view), 1)
+}
+
+async function pendingPartialPng(windowed: boolean) {
+  const base = provider()
+  let finish!: () => Promise<void>
+  let fail!: (error: Error) => void
+  const provide = vi.fn<DocumentPresentationConfig['provide']>(base.provide)
+  provide
+    .mockImplementationOnce(async (window, options) => {
+      const partial = await base.provide(window, options)
+      return {
+        ...partial,
+        result: { ...partial.result, complete: false },
+        continueAfterPaint: true,
+      }
+    })
+    .mockImplementationOnce(
+      (window, options) =>
+        new Promise((resolve, reject) => {
+          finish = async () => resolve(await base.provide(window, options))
+          fail = reject
+        }),
+    )
+  const view = await make(windowed, null)
+  view.setDocumentPresentation({ provide })
+  await settle()
+  expect(provide).toHaveBeenCalledTimes(2)
+  const signal = provide.mock.calls[1]![1].signal
+  expect(signal.aborted).toBe(false)
+  expect(decodes).toHaveLength(1)
+  const first = decodes[0]!
+  expect(view.contentDOM.querySelector('img')).toBeNull()
+  return { view, provide, first, signal, finish, fail }
 }
 
 for (const windowed of [false, true]) {
@@ -497,6 +534,71 @@ for (const windowed of [false, true]) {
     expect(created).toEqual([])
     for (const release of releases) expect(release).toHaveBeenCalledTimes(1)
   })
+
+  for (const outcome of ['provider error', 'image error']) {
+    it(`shows a partial PNG and restores source on a later failure (${outcome}, ${windowed})`, async () => {
+      const { view, provide, first, fail } = await pendingPartialPng(windowed)
+      first.resolve()
+      await settle()
+      expect(view.contentDOM.querySelector('img')).toBe(first.image)
+      expect(provide).toHaveBeenCalledTimes(2)
+      const notice = () =>
+        view.dom.querySelector('[data-document-presentation-notice]')?.textContent
+      expect(notice()).toContain('正在逐步生成图表预览')
+      if (outcome === 'image error') first.image.dispatchEvent(new Event('error'))
+      else fail(new Error('Continuation failed'))
+      await settle()
+      expect(view.contentDOM.querySelector('img')).toBeNull()
+      expect(view.contentDOM.dataset.documentPresentationStatus).toBe('fallback')
+      expect(notice()).toBe('预览不可用，保留 Markdown 源码。')
+      visibleSource(view)
+      await unchanged(view)
+    })
+  }
+
+  for (const firstPaint of ['pending', 'visible']) {
+    it(`keeps the new document when a partial PNG continuation returns late (${firstPaint}, ${windowed})`, async () => {
+      const { view, signal, first, finish } = await pendingPartialPng(windowed)
+      if (firstPaint === 'visible') {
+        first.resolve()
+        await settle()
+        expect(view.contentDOM.querySelector('img')).toBe(first.image)
+      }
+      const changedText = sourceText + ' changed'
+      if (view instanceof SourceDocumentView) {
+        view.updateSource(
+          new MemoryDocumentSource({ documentId: 'next-document', text: changedText }),
+        )
+        await view.revealSelection(2, Selection.cursor(changedText.length))
+      } else {
+        view.updateState(
+          new EditorState({
+            doc: new MemoryTextDocument(changedText),
+            selection: Selection.cursor(changedText.length),
+          }),
+        )
+      }
+      await settle()
+      expect(signal.aborted).toBe(true)
+      const next = decodes.at(-1)!
+      expect(next).not.toBe(first)
+      next.resolve()
+      await settle()
+      expect(view.contentDOM.querySelector('img')).toBe(next.image)
+      const decodeCount = decodes.length
+      if (firstPaint === 'pending') first.resolve()
+      await finish()
+      await settle()
+      expect(first.image.isConnected).toBe(false)
+      expect(view.contentDOM.querySelector('img')).toBe(next.image)
+      expect(decodes).toHaveLength(decodeCount)
+      expect(releases.at(-1)).toHaveBeenCalledTimes(1)
+      expect(view.contentDOM.textContent).toContain('changed')
+      if (view instanceof SourceDocumentView)
+        expect((await view.source.readLineWindow(1, 2)).text).toBe(changedText)
+      else expect(view.state.doc.text).toBe(changedText)
+    })
+  }
 
   it(`replacement keeps the previous PNG until the new image decodes then releases it (${windowed})`, async () => {
     let width = 160

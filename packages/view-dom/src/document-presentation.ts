@@ -947,16 +947,18 @@ export class DocumentPresentation {
       this.job.identity === current.sourceIdentity &&
       (!this.job.controller.signal.aborted || this.job.preparationTimedOut)
     ) {
-      // A decoded PNG in the current partial can become visible while the
-      // next fence is still rendering. Keep that continuation running.
+      // A partial PNG can decode or fail while the next fence is rendering.
+      // Repaint its current owner without restarting the continuation.
       if (
         !this.job.controller.signal.aborted &&
         this.cache?.key === key &&
         this.cache.identity === current.sourceIdentity &&
         this.cache.response.continueAfterPaint &&
         this.painted?.response === this.cache.response &&
-        this.painted.imageRevision < this.successfulImageRevision &&
-        this.cache.response.result.fragments.some((fragment) => fragment.content.type === 'host-png-image')
+        this.painted.imageRevision !== this.imageRevision &&
+        this.cache.response.result.fragments.some(
+          (fragment) => fragment.content.type === 'host-png-image',
+        )
       ) {
         this.paint(this.cache.response)
       }
@@ -1679,7 +1681,8 @@ export class DocumentPresentation {
           if (owner) line.dataset.presentationOwner = String(owner.fromLine)
         } else line.style.minHeight = '1em'
       }
-      if (!response.result.complete)
+      // Keep a specific fallback visible while the next fence is still rendering.
+      if (!response.result.complete && !(response.continueAfterPaint && this.notice))
         this.fallback(
           response.resourceLimited
             ? '当前预览已达到资源上限；请滚动到未显示的图表继续预览，源码已保留。'
