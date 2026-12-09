@@ -1912,7 +1912,7 @@ const hostContextActions = createHostContextActions({
   clipboard: {
     readText: () => navigator.clipboard.readText(),
     writeText: (text) => navigator.clipboard.writeText(text),
-    ...(typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write
+    ...(typeof ClipboardItem !== 'undefined' && typeof navigator.clipboard?.write === 'function'
       ? { writeTextDeferred: writeDesktopClipboardItem }
       : {}),
   },
