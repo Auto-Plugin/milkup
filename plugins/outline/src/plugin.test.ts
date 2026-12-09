@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type {
+  SdkPluginUiHost,
   SdkDocumentScanEvent,
   SdkDocumentScanHeading,
   SdkDocumentScanner,
@@ -65,11 +66,14 @@ function storage() {
   }
   return { store, pages, get, set, dispose, maximumValueBytes: () => maximumValueBytes }
 }
+let hostDocument = { documentId: 'doc', version: 1 }
+
 function scanResult(
   items: readonly SdkDocumentScanHeading[],
   totalLines: number,
   request: SdkDocumentScanRequest,
   reason = 'complete' as 'complete' | 'cancelled' | 'invalidated' | 'truncated',
+  source = hostDocument,
 ): SdkDocumentScanner {
   const fromLine = request.fromLine ?? 1
   const toLine = Math.min(totalLines, request.toLine ?? totalLines)
@@ -77,8 +81,7 @@ function scanResult(
   const scannedLineCount = Math.max(0, toLine - fromLine + 1)
   const common = {
     scanId: 'test',
-    documentId: 'doc',
-    version: 1,
+    ...source,
     scannedLineCount,
     totalLineCount: totalLines,
     resultCount: selected.length,
@@ -103,7 +106,7 @@ function setup(
 ) {
   const stores: ReturnType<typeof storage>[] = []
   const scan = vi.fn(customScan ?? ((request) => scanResult(items, lines, request)))
-  const revealLine = vi.fn(async (_line: number) => {})
+  const revealLocation = vi.fn<SdkPluginUiHost['revealLocation']>(async () => {})
   const requestUpdate = vi.fn(async () => {})
   const createTemporaryStore = vi.fn(async () => {
     const value = storage()
@@ -126,15 +129,15 @@ function setup(
         createTemporaryStore,
       },
       ui: {
-        revealLine,
+        revealLine: unexpectedHostCall,
         requestUpdate,
-        revealLocation: unexpectedHostCall,
+        revealLocation,
         open: unexpectedHostCall,
         notify: unexpectedHostCall,
       },
     },
   })
-  return { scan, revealLine, stores, requestUpdate, createTemporaryStore, lifecycle }
+  return { scan, revealLocation, stores, requestUpdate, createTemporaryStore, lifecycle }
 }
 function render(
   documentId = 'doc',
@@ -143,6 +146,7 @@ function render(
   virtual?: { from: number; to: number },
   mode: 'source' | 'live' = 'live',
 ): unknown {
+  hostDocument = { documentId, version }
   return plugin.renderers['outline-panel']({
     node: {
       phase: 'update',
@@ -349,7 +353,10 @@ describe('complete paged outline index', () => {
     )
     const tail = action(render(), 'outline.gotoHeading', 'Tail')
     await plugin.commands['outline.gotoHeading']({}, tail)
-    expect(env.revealLine).toHaveBeenCalledWith(17000)
+    expect(env.revealLocation).toHaveBeenCalledWith(
+      { documentId: 'doc', version: 1, from: fixture.at(-1)!.from },
+      { signal: expect.any(AbortSignal) },
+    )
     render('doc', 1, 17000)
     await vi.waitFor(() => expect(activeTitle(render())).toBe('Tail'))
     render('doc', 1, 8000, undefined, 'source')
@@ -414,6 +421,26 @@ describe('complete paged outline index', () => {
     await complete('doc', 2)
     expect(env.createTemporaryStore).toHaveBeenCalledTimes(2)
     await vi.waitFor(() => expect(env.stores[0]!.dispose).toHaveBeenCalledTimes(1))
+  })
+
+  it.each([
+    { documentId: 'other', version: 1 },
+    { documentId: 'doc', version: 2 },
+  ])('rejects a range from a different document or version: %j', async (source) => {
+    const foreign = scanResult(
+      [heading('Foreign', 1)],
+      1,
+      {
+        query: { kind: 'markdownHeadings' },
+      },
+      'complete',
+      source,
+    )
+    setup([], 1, () => foreign)
+    render()
+    await vi.waitFor(() => expect(foreign.cancel).toHaveBeenCalled())
+    expect(text(render())).not.toContain('Foreign')
+    expect(rows(render())).toHaveLength(0)
   })
 
   it('discards old scans after quick document changes and disposes each temporary index', async () => {
@@ -631,17 +658,19 @@ describe('complete paged outline index', () => {
   it('does not accept a delayed old-document navigation as current selection', async () => {
     const env = setup([heading('First', 1), heading('Second', 5)], 10)
     const pending = gate()
-    env.revealLine.mockImplementation(async () => pending.promise)
+    env.revealLocation.mockImplementation(async () => pending.promise)
     render()
     await complete()
     const command = plugin.commands['outline.gotoHeading'](
       {},
       action(render(), 'outline.gotoHeading', 'Second'),
     )
-    await vi.waitFor(() => expect(env.revealLine).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(env.revealLocation).toHaveBeenCalledTimes(1))
     render('new', 1, 1)
+    const signal = env.revealLocation.mock.calls[0]![1]?.signal
     pending.resolve()
     await expect(command).rejects.toThrow('过期')
+    expect(signal?.aborted).toBe(true)
     await complete('new')
     expect(activeTitle(render('new'))).toBe('First')
   })

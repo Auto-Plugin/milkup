@@ -6,6 +6,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import path from 'node:path'
+import { installedOutlineRegression } from './installed-outline-regression.mjs'
 import { captureStartup } from './startup-diagnostics.mjs'
 
 assert.equal(process.platform, 'win32', 'Windows installed-package acceptance only')
@@ -267,10 +268,62 @@ try {
       entry.status = 'passed'
       await saveResult()
     }
+  if (process.argv.includes('--outline-cards')) {
+    assert.equal(
+      process.env.GITHUB_ACTIONS,
+      'true',
+      'Requires the disposable installed-smoke account',
+    )
+    assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted')
+    const visible = (selector) =>
+      until(
+        () =>
+          execute(
+            'const e=document.querySelector(arguments[0]);return !!e && !e.disabled && e.getClientRects().length > 0',
+            selector,
+          ),
+        'visible installed control: ' + selector,
+      )
+    const clickElement = async (selector) => {
+      const element = await request('POST', `/session/${session}/element`, {
+        using: 'css selector',
+        value: selector,
+      })
+      await request(
+        'POST',
+        `/session/${session}/element/${element['element-6066-11e4-a52e-4f735466cecf']}/click`,
+        {},
+      )
+    }
+    const click = async (selector) => {
+      await visible(selector)
+      await clickElement(selector)
+    }
+    const select = async (selector, value) => {
+      await visible(selector)
+      await clickElement(selector + ` option[value="${value}"]`)
+    }
+    result.outlineRegression = { status: 'started', steps: [] }
+    await saveResult()
+    await installedOutlineRegression(
+      { open, close, keys, state, execute, until, savedBytes, visible, select, click },
+      work,
+      async (name, observed) => {
+        result.outlineRegression.steps.push({ name, at: new Date().toISOString(), ...observed })
+        await saveResult()
+        await writeFile(
+          path.join(evidence, 'outline-' + name + '.png'),
+          Buffer.from(await request('GET', `/session/${session}/screenshot`), 'base64'),
+        )
+      },
+    )
+    result.outlineRegression.status = 'passed'
+  }
   result.status = 'passed'
 } catch (error) {
   result.status = 'failed'
   result.error = String(error)
+  if (result.outlineRegression?.status === 'started') result.outlineRegression.status = 'failed'
   const launch = result.launches.at(-1)
   if (launch?.pid) {
     result.failureStartup = await captureStartup(launch, evidence, 'product-failure')

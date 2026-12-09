@@ -4,11 +4,14 @@
 // MILKUP_PLUGIN_ARCHIVE, MILKUP_PLUGIN_ARCHIVE_SHA256, MILKUP_P7_OUTLINE_VERSION.
 // MILKUP_P7_OUTLINE_CASE=ordinary|large|dense; PHASE=performance|keyboard|scroll|lifecycle|smoke.
 // --preflight writes fixtures/provenance without launching anything.
+// --installed-deb additionally binds the dpkg installation to MILKUP_CANDIDATE_DIR
+// and MILKUP_CANDIDATE_SHA; use an exclusive disposable desktop/profile for UI runs.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { installedDebReceipt } from '../helpers/installed-deb-receipt.mjs'
 import { startProduction } from '../helpers/native-production.mjs'
 import { nativeFixture, action, x } from '../helpers/native-updates-fixture.mjs'
 
@@ -34,9 +37,18 @@ const archiveBytes = await readFile(archivePath),
   archive = JSON.parse(archiveBytes)
 assert.equal(sha(archiveBytes), required('MILKUP_PLUGIN_ARCHIVE_SHA256'))
 assert.equal(archive.manifest.id, id)
+assert.equal(archive.manifest.host, 'worker')
+assert.deepEqual(archive.manifest.permissions, ['document:read'])
 assert.equal(archive.manifest.version, required('MILKUP_P7_OUTLINE_VERSION'))
 const binary = path.resolve(required('TAURI_APP_PATH'))
 assert.equal(sha(await readFile(binary)), required('MILKUP_NATIVE_EXPECTED_BINARY_SHA256'))
+const installedPackage = process.argv.includes('--installed-deb')
+  ? await installedDebReceipt(
+      required('MILKUP_CANDIDATE_DIR'),
+      required('MILKUP_CANDIDATE_SHA'),
+      binary,
+    )
+  : undefined
 await mkdir(output, { recursive: true })
 const ordinary =
   '# Guide\nIntro 中文。\n\n## Getting started\nBody\n### Install\nBody\n#### Configure\nBody\n##### Details\nBody\n###### Deep heading\nBody\n\n## Usage\nBody\n\n# Second chapter\n```md\n# Fenced pseudo heading\n```\nTail\n'
@@ -119,6 +131,7 @@ await json('plan', {
   archivePath,
   archiveSha256: sha(archiveBytes),
   version: archive.manifest.version,
+  installedPackage,
   harnessSha256: sha(await readFile(fileURLToPath(import.meta.url))),
   timings:
     phase === 'smoke'
@@ -133,6 +146,7 @@ assert.equal(
   '1',
   'Root must confirm frozen binary/display slot',
 )
+if (installedPackage) assert.equal(process.env.MILKUP_NATIVE_EXCLUSIVE_DISPLAY, '1')
 let app
 const ui = nativeFixture(() => app),
   observations = [],
@@ -150,10 +164,35 @@ async function catalog() {
   return result.value
 }
 const entry = async () => (await catalog()).entries.find((record) => record.id === id)
-const candidateAction = async (kind) =>
-  (await ui.exists('.plugin-candidate ' + action(kind, id)))
-    ? '.plugin-candidate ' + action(kind, id)
-    : action(kind, id)
+const card = `article.plugin-summary-card[data-plugin-id="${id}"]`
+const cardSwitch = card + ' button[role="switch"][data-plugin-action="toggle"]'
+const more = card + ' [data-plugin-card-more-trigger]'
+async function switchOutline(enabled) {
+  await ui.ready(cardSwitch)
+  const isChecked = () =>
+    app.execute(
+      'return document.querySelector(arguments[0])?.getAttribute("aria-checked")',
+      cardSwitch,
+    )
+  assert.equal(await isChecked(), String(!enabled), 'Toggle starts in the opposite state')
+  await ui.click(cardSwitch)
+  await app.until(async () => {
+    const current = await entry()
+    return (
+      current?.enabled === enabled &&
+      (await isChecked()) === String(enabled) &&
+      !current.startAttempt
+    )
+  }, 'card switch and native catalog agree: ' + enabled)
+}
+async function removeFromCard() {
+  await ui.click(more)
+  await ui.click(card + ' ' + action('remove', id))
+  await app.until(
+    async () => (await entry())?.tombstone && !(await ui.exists(card)),
+    'outline removed',
+  )
+}
 async function observe(name, extra = {}) {
   assert.equal(sha(await readFile(sourcePath)), sourceSha256, 'Source remains unchanged')
   const result = {
@@ -188,10 +227,8 @@ async function open(file) {
 async function install() {
   await ui.list()
   if (await ui.exists(action('details', id))) {
-    await ui.details(id)
-    if (await ui.exists(action('disable', id))) await ui.click(action('disable', id))
-    await ui.click(action('remove', id))
-    await app.until(async () => (await entry())?.tombstone, 'old bundled outline removed')
+    if ((await entry())?.enabled) await switchOutline(false)
+    await removeFromCard()
   }
   await ui.list()
   await ui.click('[data-plugin-action="install"]')
@@ -203,15 +240,23 @@ async function install() {
   await ui.details(id)
   const reviewed = await entry(),
     generation = reviewed.pending?.generation ?? reviewed.active
-  const approve = await candidateAction('approve')
-  const explicitApprovalRequired = await ui.exists(approve)
-  if (explicitApprovalRequired) await ui.click(approve)
-  else {
-    assert.equal(generation.manifest.host, 'worker')
-    assert(generation.manifest.permissions.every((permission) => permission === 'document:read'))
-    assert.equal(generation.approvedFingerprint, generation.capabilityFingerprint)
+  assert.equal(generation.manifest.host, 'worker')
+  assert.deepEqual(generation.manifest.permissions, ['document:read'])
+  const detailPermissions = await app.execute(
+    'return [...document.querySelectorAll(".plugin-meta dd")].map(e => e.textContent.trim())',
+  )
+  assert(detailPermissions.includes('document:read'), 'Read-only permission shown in details')
+  await ui.list()
+  const explicitApprovalRequired =
+    generation.approvedFingerprint !== generation.capabilityFingerprint
+  if (explicitApprovalRequired) {
+    const grant = await app.execute(
+      'const button=document.querySelector(arguments[0]);return document.getElementById(button.getAttribute("aria-describedby"))?.innerText',
+      cardSwitch,
+    )
+    assert(grant?.includes('document:read'), 'Card describes the permission before approval')
   }
-  await ui.click(await candidateAction('enable'))
+  await switchOutline(true)
   await app.until(async () => {
     const e = await entry()
     return (
@@ -219,11 +264,15 @@ async function install() {
       !e.pending &&
       !e.startAttempt &&
       e.active?.verified &&
+      e.active.approvedFingerprint === e.active.capabilityFingerprint &&
       e.active.sourcePath === archivePath
     )
   }, 'outline active')
   await json('installed', { explicitApprovalRequired, catalog: await catalog() })
   await ui.closeMenu()
+  await showOutline()
+}
+async function showOutline() {
   if (
     !(await app.execute(
       'return document.querySelector("[data-sidebar-toggle]")?.getAttribute("aria-pressed")==="true"',
@@ -231,6 +280,7 @@ async function install() {
   )
     await ui.click('[data-sidebar-toggle]')
   const toggle = panel + ' .plugin-ui-panel-toggle'
+  await ui.ready(toggle)
   if (
     await app.execute(
       'return document.querySelector(arguments[0])?.getAttribute("aria-expanded")==="false"',
@@ -540,10 +590,43 @@ async function smoke() {
   }
 }
 try {
-  app = await startProduction(emptyPath, output)
+  app = await startProduction(
+    emptyPath,
+    output,
+    installedPackage ? { diagnostics: false } : undefined,
+  )
   await install()
   if (phase === 'lifecycle') await lifecycle()
-  if (phase === 'smoke') await smoke()
+  if (phase === 'smoke') {
+    await smoke()
+    await ui.list()
+    await ui.click(more)
+    const reload = card + ' ' + action('reload', id)
+    const exportButton = card + ' ' + action('export', id)
+    const collapse = card + ' [data-plugin-command="outline.collapseAll"]'
+    await ui.ready(reload)
+    await ui.ready(exportButton)
+    await ui.ready(collapse)
+    await observe('card-enabled-menu', { catalog: await catalog() })
+    await ui.click(more)
+    await switchOutline(false)
+    await app.until(async () => !(await ui.exists(panel)), 'disabled sidebar contribution removed')
+    await ui.click(more)
+    assert(!(await ui.exists(reload)) && !(await ui.exists(collapse)), 'Inactive commands removed')
+    await ui.ready(exportButton)
+    await observe('card-disabled-menu', { catalog: await catalog() })
+    await ui.click(more)
+    await switchOutline(true)
+    await ui.closeMenu()
+    await showOutline()
+    await waitFull()
+    await observe('card-reactivated-same-document', { catalog: await catalog() })
+    await ui.list()
+    await removeFromCard()
+    await app.until(async () => !(await ui.exists(panel)), 'uninstall removed active sidebar')
+    await observe('card-uninstalled', { catalog: await catalog() })
+    await ui.closeMenu()
+  }
   for (
     let i = 0;
     i < (['lifecycle', 'smoke'].includes(phase) ? 0 : phase === 'performance' ? indexSamples : 1);
@@ -751,6 +834,7 @@ try {
   )
   await json('completion', {
     passed: true,
+    installedPackage,
     scope:
       phase === 'smoke'
         ? 'Functional compatibility only; no performance, cold-start, physical-screen or reader claims'

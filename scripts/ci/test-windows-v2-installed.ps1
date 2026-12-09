@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$Installer,
     [Parameter(Mandatory)][string]$BuiltBinary,
-    [Parameter(Mandatory)][string]$EvidenceDirectory
+    [Parameter(Mandatory)][string]$EvidenceDirectory,
+    [ValidatePattern('^[a-f0-9]{40}$')][string]$OutlineCandidateSourceSha
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -29,6 +30,21 @@ $result = [ordered]@{
     realImeAccepted = $false
 }
 try {
+    $smokeArgs = @()
+    if ($OutlineCandidateSourceSha) {
+        if ([IO.Path]::GetFileName($Installer) -notmatch '-(windows-standard|windows-offline)-[a-f0-9]{12}\.exe$') {
+            throw 'Expected a standard or offline candidate installer'
+        }
+        $variant = $Matches[1]
+        $candidateRoot = Split-Path -Parent (Resolve-Path -LiteralPath $Installer).Path
+        $receipt = & node scripts/release/verify-candidate.mjs $candidateRoot $OutlineCandidateSourceSha $variant
+        if ($LASTEXITCODE -ne 0) { throw 'Candidate provenance failed' }
+        $result['outlineCandidate'] = ($receipt -join "`n") | ConvertFrom-Json
+        if ((Resolve-Path -LiteralPath $Installer).Path -ne (Resolve-Path -LiteralPath $result.outlineCandidate.installer.path).Path) {
+            throw 'Installer must match the candidate receipt'
+        }
+        $smokeArgs = @('--outline-cards')
+    }
     # Standard NSIS silent mode, with /D last. Never Unblock-File, elevate, alter
     # Defender/UAC/SmartScreen, or acknowledge a security warning automatically.
     $install = Start-Process -FilePath $Installer -ArgumentList @('/S', "/D=$installRoot") -PassThru
@@ -79,10 +95,11 @@ try {
     $env:MILKUP_WINDOWS_EDGE_DRIVER = $edgeDriver
     $env:MILKUP_WINDOWS_SMOKE_WORK = Join-Path $runRoot 'fixtures'
     $env:MILKUP_WINDOWS_SMOKE_EVIDENCE = $EvidenceDirectory
-    & node tests/windows/installed-package-smoke.mjs 1> (Join-Path $EvidenceDirectory 'smoke-stdout.log') 2> (Join-Path $EvidenceDirectory 'smoke-stderr.log')
+    & node tests/windows/installed-package-smoke.mjs @smokeArgs 1> (Join-Path $EvidenceDirectory 'smoke-stdout.log') 2> (Join-Path $EvidenceDirectory 'smoke-stderr.log')
     if ($LASTEXITCODE -ne 0) { throw 'Installed application open/edit/save/reopen smoke failed; inspect retained evidence.' }
     $smoke = Get-Content -LiteralPath (Join-Path $EvidenceDirectory 'installed-smoke.json') -Raw | ConvertFrom-Json
     if ($smoke.status -ne 'passed' -or $smoke.cases.Count -ne 4) { throw 'Incomplete installed smoke evidence' }
+    if ($OutlineCandidateSourceSha -and $smoke.outlineRegression.status -ne 'passed') { throw 'Incomplete outline/editor regression evidence' }
     $result['smoke'] = $smoke
     $result.status = 'passed'
 } catch {
