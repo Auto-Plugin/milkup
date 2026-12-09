@@ -946,8 +946,22 @@ export class DocumentPresentation {
       this.job?.key === key &&
       this.job.identity === current.sourceIdentity &&
       (!this.job.controller.signal.aborted || this.job.preparationTimedOut)
-    )
+    ) {
+      // A decoded PNG in the current partial can become visible while the
+      // next fence is still rendering. Keep that continuation running.
+      if (
+        !this.job.controller.signal.aborted &&
+        this.cache?.key === key &&
+        this.cache.identity === current.sourceIdentity &&
+        this.cache.response.continueAfterPaint &&
+        this.painted?.response === this.cache.response &&
+        this.painted.imageRevision < this.successfulImageRevision &&
+        this.cache.response.result.fragments.some((fragment) => fragment.content.type === 'host-png-image')
+      ) {
+        this.paint(this.cache.response)
+      }
       return
+    }
     this.cancelPreparationRetry()
     this.job?.controller.abort()
     // A viewport refresh does not invalidate already validated source or navigation.
