@@ -18,11 +18,14 @@ export function typedListMarker(
   change: Change,
 ): number | undefined {
   const { from, to, insert } = change
-  if (!/^[*+ \t]$/u.test(insert) || to > line.from + line.text.length) return undefined
+  if (!/^[-*+ \t]$/u.test(insert) || to > line.from + line.text.length) return undefined
   const before = line.text.slice(0, from - line.from)
-  const existingSeparator = /^[ \t]/u.test(line.text.slice(to - line.from))
-  if (insert === '*' || insert === '+')
-    return existingSeparator && /^[ \t]*$/u.test(before) ? from : undefined
+  const next = line.text[to - line.from]
+  const existingSeparator = next === ' ' || next === '\t'
+  if (insert === '-' || insert === '*' || insert === '+') {
+    const alternate = insert === '-' ? next === '\t' : existingSeparator
+    return alternate && /^[ \t]*$/u.test(before) ? from : undefined
+  }
   if (
     (insert === ' ' || insert === '\t') &&
     /^[ \t]*[-*+]$/u.test(before) &&

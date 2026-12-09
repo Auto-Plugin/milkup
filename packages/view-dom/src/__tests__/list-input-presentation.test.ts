@@ -526,6 +526,40 @@ for (const kind of ['ordinary', 'windowed'] as const) {
       ).toBe('true')
     })
 
+    it.each([
+      ['Tab', '\t', false],
+      ['ASCII space', ' ', true],
+    ] as const)(
+      'types a hyphen before an existing %s separator',
+      async (_name, separator, formats) => {
+        const s = await setup(kind)
+        s.view.inputDOM.value = separator
+        s.view.inputDOM.dispatchEvent(
+          new InputEvent('input', { inputType: 'insertText', data: separator }),
+        )
+        await s.flush()
+        await s.type('[x] task')
+        await s.key('Home')
+        await s.key('-')
+
+        const text = `-${separator}[x] task`
+        expect(s.current().doc.text).toBe(text)
+        const line = s.view.contentDOM.querySelector<HTMLElement>('[data-line="1"]')!
+        expect(line.querySelector('.milkup-list-marker')).toBeNull()
+        expect(line.classList.contains('milkup-block-list')).toBe(formats)
+        if (formats) {
+          expect(line.querySelector('[role="checkbox"]')?.getAttribute('aria-checked')).toBe('true')
+        } else {
+          expect(line.querySelector('[role="checkbox"]')).toBeNull()
+          expect(line.textContent).toBe(text)
+        }
+        const opened = await setup(kind, text)
+        expect(
+          opened.view.contentDOM.querySelector('[role="checkbox"]')?.getAttribute('aria-checked'),
+        ).toBe('true')
+      },
+    )
+
     it('retains ordered-marker compatibility and loaded tab-delimited tasks', async () => {
       const s = await setup(kind, '1.\n-\t[x]\t', 'live', Selection.cursor(0))
       expect(
