@@ -911,3 +911,70 @@
 +    return std::min(margin, remaining);
 +}
 +}
+
+--- a/Source/WebCore/rendering/TextBoxPainter.cpp
++++ b/Source/WebCore/rendering/TextBoxPainter.cpp
+@@ -501,14 +501,23 @@
+             unsigned startOffset = markedText.startOffset;
+             unsigned endOffset = markedText.endOffset;
+             if (startOffset < endOffset) {
+                 // Avoid measuring the text when the entire line box is selected as an optimization.
+-                auto snappedPaintRect = snapRectToDevicePixelsWithWritingDirection(LayoutRect { m_paintRect }, m_document->deviceScaleFactor(), m_paintTextRun.ltr());
+-                if (startOffset || endOffset != m_paintTextRun.length()) {
+-                    LayoutRect selectionRect = { m_paintRect.x(), m_paintRect.y(), m_paintRect.width(), m_paintRect.height() };
+-                    fontCascade().adjustSelectionRectForText(m_renderer->canUseSimplifiedTextMeasuring().value_or(false), m_paintTextRun, selectionRect, startOffset, endOffset);
+-                    snappedPaintRect = snapRectToDevicePixelsWithWritingDirection(selectionRect, m_document->deviceScaleFactor(), m_paintTextRun.ltr());
+-                }
+-                auto decorationPaintRect = writingMode().isHorizontal() ? FloatRect { snappedPaintRect.x(), m_paintRect.y(), snappedPaintRect.width(), snappedPaintRect.height() } : snappedPaintRect;
++                bool isPartialRun = startOffset || endOffset != m_paintTextRun.length();
++                LayoutRect rangeRect { m_paintRect };
++                if (isPartialRun)
++                    fontCascade().adjustSelectionRectForText(m_renderer->canUseSimplifiedTextMeasuring().value_or(false), m_paintTextRun, rangeRect, startOffset, endOffset);
++                auto decorationPaintRect = snapRectToDevicePixelsWithWritingDirection(rangeRect, m_document->deviceScaleFactor(), m_paintTextRun.ltr());
++                if (writingMode().isHorizontal()) {
++                    decorationPaintRect.setY(m_paintRect.y());
++#if USE(SKIA)
++                    if (m_isPrinting) {
++                        // Keep the printed decoration on the same inline edges as the layout box.
++                        auto layoutBounds = isPartialRun ? FloatRect { rangeRect } : m_paintRect;
++                        decorationPaintRect.setX(layoutBounds.x());
++                        decorationPaintRect.setWidth(layoutBounds.width());
++                    }
++#endif
++                }
+                 auto decorationPainter = createDecorationPainter(markedText, textDecorationSelectionClipOutRect);
+                 paintBackgroundDecorations(decorationPainter, markedText, decorationPaintRect);
+                 paintCompositionForeground(markedText);
+--- a/Source/WebCore/rendering/TextDecorationPainter.cpp
++++ b/Source/WebCore/rendering/TextDecorationPainter.cpp
+@@ -197,11 +197,20 @@
+ // Paint text-shadow, underline, overline
+ void TextDecorationPainter::paintBackgroundDecorations(const Style::ComputedStyle& style, const TextRun& textRun, const BackgroundDecorationGeometry& decorationGeometry, Style::TextDecorationLine decorationType, const Styles& decorationStyle, float deviceScaleFactor)
+ {
++    auto decorationPaintOrigin = [&](const FloatPoint& origin) {
++        FloatPoint paintOrigin = roundPointToDevicePixels(LayoutPoint { origin }, deviceScaleFactor, textRun.ltr());
++#if USE(SKIA)
++        if (m_isPrinting && m_writingMode.isHorizontal())
++            paintOrigin.setX(origin.x());
++#endif
++        return paintOrigin;
++    };
++
+     auto paintDecoration = [&] (auto decoration, auto underlineStyle, auto& color, auto& rect) {
+         m_context.setStrokeColor(color);
+ 
+         auto strokeStyle = textDecorationStyleToStrokeStyle(underlineStyle);
+-        auto paintRect = FloatRect { roundPointToDevicePixels(LayoutPoint { rect.location() }, deviceScaleFactor, textRun.ltr()), rect.size() };
++        auto paintRect = FloatRect { decorationPaintOrigin(rect.location()), rect.size() };
+ 
+         if (underlineStyle == TextDecorationStyle::Wavy)
+             strokeWavyTextDecoration(m_context, paintRect, m_isPrinting, decorationGeometry.wavyStrokeParameters, strokeStyle);
+@@ -268,7 +277,7 @@
+         // We only want to paint the shadow, hence the transparent color, not the actual line-through,
+         // which will be painted in paintForegroundDecorations().
+         if (shadow && decorationType.hasLineThrough()) {
+-            auto paintOrigin = roundPointToDevicePixels(LayoutPoint { boxOrigin }, deviceScaleFactor, textRun.ltr());
++            auto paintOrigin = decorationPaintOrigin(boxOrigin);
+             paintLineThrough({ paintOrigin, decorationGeometry.width, decorationGeometry.textDecorationThickness, decorationGeometry.linethroughCenter, decorationGeometry.wavyStrokeParameters }, Color::transparentBlack, decorationStyle);
+         }
+     };
