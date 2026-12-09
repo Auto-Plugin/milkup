@@ -44,6 +44,7 @@ import { desktopCopyPayload, writeDesktopClipboardItem } from './desktop-clipboa
 import { createDesktopReleaseAdapter, nativeReleaseTransport } from './plugin-release-service'
 import { createApplicationUpdatesController } from './application-updates'
 import { renderApplicationUpdates } from './application-updates-ui'
+import { createOfficialReleaseDiscovery, nativeOfficialReleases } from './official-release'
 import {
   createDesktopWorkspaceAdapter,
   type WorkspaceOpenRequest,
@@ -473,14 +474,23 @@ app.innerHTML = `
               </div>
               <div>
                 <dt>当前版本</dt>
-                <dd class="application-version"><span data-app-version>${appVersion}</span><button type="button" class="dialog-button secondary" data-application-update-action="check" aria-disabled="true">${iconSvg(RefreshCw)}<span>检查更新</span></button></dd>
+                <dd class="application-version"><span data-app-version>${appVersion}</span><button type="button" class="dialog-button secondary" data-application-update-action="discover" aria-disabled="true">${iconSvg(RefreshCw)}<span>检查更新</span></button></dd>
               </div>
               <div>
                 <dt>版权信息</dt>
                 <dd>${appCopyright}</dd>
               </div>
             </dl>
-            <div class="application-updates" data-application-updates aria-live="polite"></div>
+            <div class="application-updates">
+              <p class="application-update-status" data-official-release-status role="status"></p>
+              <button type="button" class="dialog-button secondary" data-application-update-action="open-release" hidden>在 GitHub 查看此版本</button>
+              <p class="application-update-error" data-official-release-error role="alert" hidden></p>
+            </div>
+            <details class="application-updates">
+              <summary>签名安装渠道</summary>
+              <button type="button" class="dialog-button secondary" data-signed-check data-application-update-action="check" aria-disabled="true">${iconSvg(RefreshCw)}<span>检查签名安装渠道</span></button>
+              <div data-application-updates aria-live="polite"></div>
+            </details>
           </section>
         </div>
       </div>
@@ -1687,7 +1697,10 @@ const desktopPluginManager: DesktopPluginManager = new DesktopPluginManager({
   loadDomModule: loadDesktopPluginDomModule,
 })
 markStartupStage('plugin-manager-created')
-// One controller for the application lifetime, started only after legacy plugin retirement.
+const officialReleases = createOfficialReleaseDiscovery(
+  nativeOfficialReleases(),
+  renderOfficialReleaseStatus,
+)
 let applicationUpdatesReady = false
 let applicationUpdatesMigrationError: string | undefined
 const applicationUpdates = createApplicationUpdatesController({
@@ -2102,12 +2115,13 @@ void initialDocumentOpenPromise.finally(async () => {
   void showStartupWindow()
   if (recovery) void recoveryUi.open(false, true)
 })
+void officialReleases.check()
 void desktopPluginManager.ready.then(
   async () => {
     startupCatalogComplete = true
     markStartupStage('plugin-catalog-ready')
     applicationUpdatesReady = true
-    void applicationUpdates.start()
+    renderApplicationUpdateStatus()
     try {
       await initialDocumentOpenPromise
       pluginUiReady = true
@@ -2123,8 +2137,7 @@ void desktopPluginManager.ready.then(
   (error: unknown) => {
     startupCatalogComplete = true
     markStartupStage('plugin-catalog-failed')
-    // Only manager initialization failures block the new updater from starting.
-    applicationUpdatesMigrationError = `更新功能暂不可用：插件初始化失败。请重启后重试。${getErrorMessage(error)}`
+    applicationUpdatesMigrationError = `签名安装渠道暂不可用：插件初始化失败。请重启后重试。${getErrorMessage(error)}`
     importantNotice = true
     notice = applicationUpdatesMigrationError
     renderApplicationUpdateStatus()
@@ -2137,9 +2150,12 @@ appRoot.querySelector('[data-menu-panel="about"]')?.addEventListener('click', (e
     event.target instanceof Element
       ? event.target.closest<HTMLButtonElement>('[data-application-update-action]')
       : null
-  if (!applicationUpdatesReady || !button || button.getAttribute('aria-disabled') === 'true') return
+  if (!button || button.getAttribute('aria-disabled') === 'true') return
   const action = button.dataset.applicationUpdateAction
-  if (action === 'check') void applicationUpdates.check()
+  if (action === 'discover') void officialReleases.check()
+  else if (action === 'open-release') void officialReleases.open()
+  else if (!applicationUpdatesReady) return
+  else if (action === 'check') void applicationUpdates.check()
   else if (action === 'download') void applicationUpdates.download()
   else if (action === 'cancel') void applicationUpdates.cancel()
   else if (action === 'install') void installApplicationUpdate()
@@ -4561,6 +4577,34 @@ async function installApplicationUpdate(): Promise<void> {
   next?.focus({ preventScroll: true })
 }
 
+function renderOfficialReleaseStatus(): void {
+  const { result, busy, error } = officialReleases.state
+  const status = appRoot.querySelector<HTMLElement>('[data-official-release-status]')!
+  const message = appRoot.querySelector<HTMLElement>('[data-official-release-error]')!
+  const check = appRoot.querySelector<HTMLButtonElement>('[data-application-update-action="discover"]')!
+  const open = appRoot.querySelector<HTMLButtonElement>('[data-application-update-action="open-release"]')!
+  check.setAttribute('aria-disabled', String(Boolean(busy)))
+  check.setAttribute('aria-busy', String(busy === 'check'))
+  open.hidden = result?.status !== 'available'
+  open.setAttribute('aria-disabled', String(Boolean(busy)))
+  if (busy === 'check') status.textContent = '正在检查 GitHub 发行版本…'
+  else if (result?.status === 'available')
+    status.textContent = `GitHub 有适用于此平台的新版本 ${result.version}。`
+  else if (result?.status === 'current')
+    status.textContent = 'GitHub 上未发现比当前版本更新且适用于此平台和渠道的发行版。'
+  else if (result?.status === 'indeterminate')
+    status.textContent = '无法确定 GitHub 上适用于此平台和渠道的版本。'
+  else status.textContent = ''
+  message.hidden = !error
+  message.textContent = error
+  const hasUpdate = result?.status === 'available'
+  const dot = appRoot.querySelector<HTMLElement>('[data-application-update-dot]')
+  if (dot) dot.hidden = !hasUpdate
+  appRoot
+    .querySelector('[data-menu-section="about"]')
+    ?.setAttribute('aria-label', hasUpdate ? '关于，有可用更新' : '关于')
+}
+
 function renderApplicationUpdateStatus(): void {
   const target = appRoot.querySelector<HTMLElement>('[data-application-updates]')
   if (!target) return
@@ -4572,9 +4616,7 @@ function renderApplicationUpdateStatus(): void {
   const state = applicationUpdates.state
   if (applicationUpdatesMigrationError) target.textContent = applicationUpdatesMigrationError
   else target.innerHTML = renderApplicationUpdates(state)
-  const check = appRoot
-    .querySelector<HTMLButtonElement>('[data-app-version]')
-    ?.parentElement?.querySelector<HTMLButtonElement>('[data-application-update-action="check"]')
+  const check = appRoot.querySelector<HTMLButtonElement>('[data-signed-check]')
   const checkingBlocked =
     !applicationUpdatesReady ||
     [
@@ -4589,12 +4631,6 @@ function renderApplicationUpdateStatus(): void {
     (state.phase === 'error' && state.retry === 'cancel')
   check?.setAttribute('aria-disabled', String(checkingBlocked))
   check?.setAttribute('aria-busy', String(state.phase === 'checking'))
-  const hasUpdate = applicationUpdatesReady && state.hasUpdate
-  const dot = appRoot.querySelector<HTMLElement>('[data-application-update-dot]')
-  if (dot) dot.hidden = !hasUpdate
-  appRoot
-    .querySelector('[data-menu-section="about"]')
-    ?.setAttribute('aria-label', hasUpdate ? '关于，有可用更新' : '关于')
   if (previousAction) {
     const replacement = Array.from(
       target.querySelectorAll<HTMLButtonElement>('[data-application-update-action]'),
@@ -6523,6 +6559,7 @@ globalThis.addEventListener('unload', () => {
   themeStyles.dispose()
   themeStyleElement.remove()
   titlebarMenu.dispose()
+  officialReleases.dispose()
   applicationUpdates.dispose()
   loadingVisibility.dispose()
   editorContextMenu.dispose()

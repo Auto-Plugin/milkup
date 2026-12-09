@@ -25,9 +25,8 @@ export interface ApplicationUpdateState {
   readonly retry?: 'check' | 'download' | 'cancel' | undefined
 }
 
-/** One application-lifetime controller. Call start only after legacy plugin retirement.
- * Rendering/opening About never creates a controller or starts network requests.
- * The existing host adapter owns signed metadata, staging and protected installation.
+/** Explicit signed-channel checks and protected installation. Public release discovery has no
+ * access to this adapter, its staged payload, or its install token.
  */
 export function createApplicationUpdatesController(options: {
   service: { adapter: PluginReleasesHost; dispose(): void }
@@ -40,7 +39,6 @@ export function createApplicationUpdatesController(options: {
     currentVersion: options.currentVersion,
     hasUpdate: false,
   })
-  let started = false
   let alive = true
   let generation = 0
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -93,11 +91,6 @@ export function createApplicationUpdatesController(options: {
     get state() {
       return state
     },
-    async start() {
-      if (!alive || started) return
-      started = true
-      await controller.check()
-    },
     async check() {
       if (
         !alive ||
@@ -106,7 +99,6 @@ export function createApplicationUpdatesController(options: {
         (state.phase === 'error' && state.retry === 'cancel')
       )
         return
-      started = true
       stopTimer()
       const request = ++generation
       // A new native check revokes the previous token. Its release and badge

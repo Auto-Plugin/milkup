@@ -3,13 +3,39 @@ import { readFile } from 'node:fs/promises'
 
 const appVersion = JSON.parse(await readFile('package.json', 'utf8')).version as string
 
-async function fixture(page: Page, mode = 'valid') {
+async function fixture(page: Page, mode = 'valid', discoveryMode = 'available') {
   // Built-in host controller and protected install gate; only native transport is replaced.
   await page.addInitScript(
-    ({ mode }) => {
-      const state = { mode, installs: 0, cancels: 0, downloads: 0, checks: 0 }
-      const host = window as unknown as { releaseFixture: typeof state; releaseTransport: unknown }
+    ({ mode, discoveryMode }) => {
+      const state = {
+        mode,
+        discoveryMode,
+        installs: 0,
+        cancels: 0,
+        downloads: 0,
+        checks: 0,
+        discoveries: 0,
+        opens: 0,
+      }
+      const host = window as unknown as {
+        releaseFixture: typeof state
+        releaseTransport: unknown
+        officialTransport: unknown
+      }
       host.releaseFixture = state
+      host.officialTransport = {
+        async check() {
+          state.discoveries++
+          await new Promise((resolve) => setTimeout(resolve, 100))
+          if (state.discoveryMode === 'offline') throw Error('离线')
+          if (state.discoveryMode === 'indeterminate') return { status: 'indeterminate' }
+          return { status: state.discoveryMode, version: '2.2.0' }
+        },
+        async open(...args: unknown[]) {
+          if (args.length) throw Error('Unexpected release URL or arguments')
+          state.opens++
+        },
+      }
       host.releaseTransport = {
         async check() {
           state.checks++
@@ -53,8 +79,16 @@ async function fixture(page: Page, mode = 'valid') {
         },
       }
     },
-    { mode },
+    { mode, discoveryMode },
   )
+  await page.route(/\/src\/official-release\.ts(?:\?|$)/, async (route) => {
+    const response = await route.fetch()
+    const body = (await response.text()).replace(
+      'function nativeOfficialReleases() {',
+      'function nativeOfficialReleases() { return window.officialTransport;',
+    )
+    await route.fulfill({ response, body })
+  })
   await page.route(/\/src\/plugin-release-service\.ts(?:\?|$)/, async (route) => {
     const response = await route.fetch()
     const body = (await response.text()).replace(
@@ -75,12 +109,22 @@ const checkCount = (page: Page) =>
   page.evaluate(
     () => (window as unknown as { releaseFixture: { checks: number } }).releaseFixture.checks,
   )
+const discoveryCount = (page: Page) =>
+  page.evaluate(
+    () =>
+      (window as unknown as { releaseFixture: { discoveries: number } }).releaseFixture.discoveries,
+  )
+async function checkSignedChannel(page: Page) {
+  await panel(page).getByText('签名安装渠道', { exact: true }).click()
+  await panel(page).getByRole('button', { name: '检查签名安装渠道', exact: true }).click()
+}
 const installCount = (page: Page) =>
   page.evaluate(
     () => (window as unknown as { releaseFixture: { installs: number } }).releaseFixture.installs,
   )
 async function ready(page: Page) {
   await open(page)
+  await checkSignedChannel(page)
   await panel(page).getByRole('button', { name: '下载更新', exact: true }).click()
   await expect(panel(page).getByRole('button', { name: '请求安装更新', exact: true })).toBeVisible()
 }
@@ -91,12 +135,22 @@ test('About owns updates and checks once at startup without plugin enablement', 
   await fixture(page, 'unconfigured')
   await open(page)
   await expect(panel(page)).toContainText(appVersion)
-  await expect(panel(page)).toContainText('尚未配置')
+  await expect(panel(page)).toContainText('GitHub 有适用于此平台的新版本 2.2.0')
   await expect(panel(page).getByRole('button', { name: '检查更新', exact: true })).toBeEnabled()
-  expect(await checkCount(page)).toBe(1)
+  expect(await discoveryCount(page)).toBe(1)
+  expect(await checkCount(page)).toBe(0)
   await page.keyboard.press('Escape')
   await expect(panel(page)).toBeHidden()
   await open(page)
+  expect(await discoveryCount(page)).toBe(1)
+  expect(await checkCount(page)).toBe(0)
+  await panel(page).getByRole('button', { name: '在 GitHub 查看此版本' }).click()
+  const counters = await page.evaluate(
+    () => (window as unknown as { releaseFixture: object }).releaseFixture,
+  )
+  expect(counters).toMatchObject({ opens: 1, checks: 0, downloads: 0, installs: 0 })
+  await checkSignedChannel(page)
+  await expect(panel(page)).toContainText('尚未配置')
   expect(await checkCount(page)).toBe(1)
   await page.getByRole('button', { name: '插件', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Milkup Updates 详情', exact: true })).toHaveCount(
@@ -106,17 +160,20 @@ test('About owns updates and checks once at startup without plugin enablement', 
 })
 
 test('offline retry never claims current or displays an update badge', async ({ page }) => {
-  await fixture(page, 'offline')
+  await fixture(page, 'valid', 'offline')
   await open(page)
-  await expect(panel(page).getByRole('alert')).toContainText('离线')
-  await expect(panel(page)).not.toContainText('最新版本')
+  await expect(panel(page).getByRole('alert')).toContainText('无法检查 GitHub')
+  await expect(panel(page)).not.toContainText('未发现比当前版本更新')
   await expect(page.locator('[data-application-update-dot]')).toBeHidden()
   await page.evaluate(() => {
-    ;(window as unknown as { releaseFixture: { mode: string } }).releaseFixture.mode = 'current'
+    ;(
+      window as unknown as { releaseFixture: { discoveryMode: string } }
+    ).releaseFixture.discoveryMode = 'current'
   })
   await panel(page).getByRole('button', { name: '检查更新', exact: true }).click()
-  await expect(panel(page)).toContainText('最新版本')
-  expect(await checkCount(page)).toBe(2)
+  await expect(panel(page)).toContainText('未发现比当前版本更新')
+  expect(await discoveryCount(page)).toBe(2)
+  expect(await checkCount(page)).toBe(0)
 })
 
 test('a known update sets the About badge and a failed replacement check clears it', async ({
@@ -128,18 +185,21 @@ test('a known update sets the About badge and a failed replacement check clears 
   const check = page
     .locator('[data-app-version]')
     .locator('..')
-    .locator('[data-application-update-action="check"]')
+    .locator('[data-application-update-action="discover"]')
   await expect(check.locator('svg')).toHaveCount(1)
   await page.evaluate(() => {
-    ;(window as unknown as { releaseFixture: { mode: string } }).releaseFixture.mode = 'offline'
+    ;(
+      window as unknown as { releaseFixture: { discoveryMode: string } }
+    ).releaseFixture.discoveryMode = 'offline'
   })
   await check.click()
   await expect(page.locator('[data-application-update-dot]')).toBeHidden()
-  await expect(panel(page).getByRole('alert')).toContainText('离线')
+  await expect(panel(page).getByRole('alert')).toContainText('无法检查 GitHub')
   await expect(check).toBeFocused()
   await expect(check).toHaveAttribute('aria-disabled', 'false')
   await expect(panel(page).getByRole('button', { name: '下载更新', exact: true })).toHaveCount(0)
-  expect(await checkCount(page)).toBe(2)
+  expect(await discoveryCount(page)).toBe(2)
+  expect(await checkCount(page)).toBe(0)
 })
 
 test('an enabled legacy Updates record stays preserved but never loads or contributes UI', async ({
@@ -183,6 +243,7 @@ test('an enabled legacy Updates record stays preserved but never loads or contri
   }, manifest)
   await fixture(page, 'unconfigured')
   await open(page)
+  await checkSignedChannel(page)
   await expect(panel(page)).toContainText('尚未配置')
   await page.getByRole('button', { name: '插件', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Milkup Updates 详情', exact: true })).toHaveCount(
@@ -209,6 +270,7 @@ test('About shows plain notes and unknown progress; cancellation and retry use g
 }) => {
   await fixture(page, 'unknown')
   await open(page)
+  await checkSignedChannel(page)
   await expect(panel(page)).toContainText('<script>说明按纯文本展示</script>')
   await expect(panel(page).locator('script')).toHaveCount(0)
   await panel(page).getByRole('button', { name: '下载更新', exact: true }).click()
@@ -221,8 +283,12 @@ test('About shows plain notes and unknown progress; cancellation and retry use g
 })
 
 test('signature failure cannot install and built-in retry succeeds', async ({ page }) => {
-  await fixture(page, 'signature')
+  await fixture(page, 'signature', 'indeterminate')
   await open(page)
+  await expect(panel(page)).toContainText('无法确定 GitHub')
+  await expect(panel(page)).not.toContainText('未发现比当前版本更新')
+  await expect(panel(page).getByRole('button', { name: '在 GitHub 查看此版本' })).toHaveCount(0)
+  await checkSignedChannel(page)
   await panel(page).getByRole('button', { name: '下载更新', exact: true }).click()
   await expect(panel(page).getByRole('alert')).toContainText('签名')
   await expect(page.locator('[data-application-update-dot]')).toBeHidden()
@@ -234,7 +300,7 @@ test('signature failure cannot install and built-in retry succeeds', async ({ pa
   })
   await panel(page).getByRole('button', { name: '下载更新', exact: true }).click()
   await expect(panel(page).getByRole('button', { name: '请求安装更新', exact: true })).toBeVisible()
-  await expect(page.locator('[data-application-update-dot]')).toBeVisible()
+  await expect(page.locator('[data-application-update-dot]')).toBeHidden()
 })
 
 test('even a clean document requires trusted host confirmation; cancel keeps editor and no install', async ({
@@ -257,9 +323,9 @@ test('even a clean document requires trusted host confirmation; cancel keeps edi
 
 for (const mode of ['source', 'live'])
   test(`built-in updates leave ${mode} editing/history and save functional`, async ({ page }) => {
-    await fixture(page, 'offline')
+    await fixture(page, 'valid', 'offline')
     await open(page)
-    await expect(panel(page).getByRole('alert')).toContainText('离线')
+    await expect(panel(page).getByRole('alert')).toContainText('无法检查 GitHub')
     await page.keyboard.press('Escape')
     await page.keyboard.press(mode === 'source' ? 'Control+1' : 'Control+2')
     await page.locator('.milkup-editor').click()
@@ -437,6 +503,7 @@ test('save failure prevents application installation and preserves editable draf
 test('background download completion does not steal document focus', async ({ page }) => {
   await fixture(page)
   await open(page)
+  await checkSignedChannel(page)
   await panel(page).getByRole('button', { name: '下载更新', exact: true }).click()
   await page.keyboard.press('Escape')
   await expect(panel(page)).toBeHidden()
