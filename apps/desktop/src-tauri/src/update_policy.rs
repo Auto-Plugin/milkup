@@ -188,11 +188,24 @@ impl Store {
         }
     }
 
-    fn locked(&self) -> Result<File, String> {
+    fn locked(&self) -> Result<(File, PathBuf), String> {
         fs::create_dir_all(&self.directory).map_err(|error| error.to_string())?;
+        // Rust file I/O supports long paths, but MoveFileExW needs an extended
+        // path. Resolve only the parent; the scope directory and leaves must
+        // still go through the same no-reparse checks before publication.
+        #[cfg(windows)]
+        let directory = {
+            let parent = self.directory.parent().expect("scope has a trust parent");
+            let scope = self.directory.file_name().expect("scope has a digest");
+            fs::canonicalize(parent)
+                .map_err(|e| e.to_string())?
+                .join(scope)
+        };
+        #[cfg(not(windows))]
+        let directory = self.directory.clone();
         // Account-owner mutation of parent directories is outside this trust
         // model. Reject aliases at this private root and all opened leaf files.
-        let metadata = fs::symlink_metadata(&self.directory).map_err(|e| e.to_string())?;
+        let metadata = fs::symlink_metadata(&directory).map_err(|e| e.to_string())?;
         if !metadata.is_dir() {
             return Err("更新信任目录不是普通目录".into());
         }
@@ -204,14 +217,14 @@ impl Store {
                 return Err("更新信任目录不能使用重解析点".into());
             }
         }
-        let lock = open_regular(&self.directory.join("state.lock"), true, false)?;
+        let lock = open_regular(&directory.join("state.lock"), true, false)?;
         lock.try_lock_exclusive()
             .map_err(|_| "另一个应用实例正在检查更新，请重试")?;
-        Ok(lock)
+        Ok((lock, directory))
     }
 
-    fn read(&self) -> Result<Option<Record>, String> {
-        let path = self.directory.join("state.json");
+    fn read(directory: &Path) -> Result<Option<Record>, String> {
+        let path = directory.join("state.json");
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
@@ -231,8 +244,8 @@ impl Store {
     }
 
     pub(super) fn accept(&self, observation: &Observation, now: u64) -> Result<(), String> {
-        let _lock = self.locked()?;
-        let old = self.read()?;
+        let (_lock, directory) = self.locked()?;
+        let old = Self::read(&directory)?;
         let next = observe(old.as_ref(), observation, &self.scope, &self.installed, now)?;
         if old.as_ref() == Some(&next) {
             return Ok(());
@@ -242,7 +255,7 @@ impl Store {
             return Err("更新信任记录超过上限".into());
         }
         static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let temp = self.directory.join(format!(
+        let temp = directory.join(format!(
             ".state-{}-{}-{}.tmp",
             std::process::id(),
             now,
@@ -256,10 +269,10 @@ impl Store {
                 .and_then(|_| file.sync_all())
                 .map_err(|error| error.to_string())?;
             drop(file);
-            crate::replace_file_atomically(&temp, &self.directory.join("state.json"))?;
+            crate::replace_file_atomically(&temp, &directory.join("state.json"))?;
             #[cfg(unix)]
-            for directory in self.directory.ancestors().take(3) {
-                File::open(directory)
+            for ancestor in directory.ancestors().take(3) {
+                File::open(ancestor)
                     .and_then(|dir| dir.sync_all())
                     .map_err(|e| e.to_string())?;
             }
@@ -276,8 +289,8 @@ impl Store {
     }
 
     pub(super) fn authorize(&self, observation: &Observation, now: u64) -> Result<(), String> {
-        let _lock = self.locked()?;
-        let old = self.read()?.ok_or("请重新检查更新以建立信任记录")?;
+        let (_lock, directory) = self.locked()?;
+        let old = Self::read(&directory)?.ok_or("请重新检查更新以建立信任记录")?;
         let next = observe(Some(&old), observation, &self.scope, &self.installed, now)?;
         if next.latest != old.latest {
             return Err("更新候选已失效，请重新检查更新".into());
@@ -497,6 +510,54 @@ mod tests {
         store.accept(&renewal, NOW + 4000).unwrap();
         assert!(temp.store().authorize(&good, NOW).is_err());
         temp.store().authorize(&renewal, NOW + 4000).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_short_and_long_data_paths_preserve_state_after_failed_replacement() {
+        use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let temp = Temp::new();
+        let mut long = temp.0.clone();
+        while long.as_os_str().encode_wide().count() < 300 {
+            long.push("nested-app-data-directory");
+        }
+        for base in [&temp.0, &long] {
+            fs::create_dir_all(base).unwrap();
+            let reopen =
+                || Store::new(base.to_path_buf(), "beta", "windows-x86_64", "2.0.0-beta.1");
+            let store = reopen();
+            let state = store.directory.join("state.json");
+            let first = statement("2.0.0-beta.2", 2);
+            let next = statement("2.0.0-beta.3", 3);
+            store.accept(&first, NOW).unwrap_or_else(|error| {
+                panic!("initial trust publication in {}: {error}", base.display())
+            });
+            let original = fs::read(&state).unwrap();
+            reopen().authorize(&first, NOW).unwrap();
+
+            // Allow reads and writes, but prevent replacing this name until the handle closes.
+            let held = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&state)
+                .unwrap();
+            assert!(reopen().accept(&next, NOW).is_err());
+            assert_eq!(fs::read(&state).unwrap(), original);
+            reopen().authorize(&first, NOW).unwrap();
+            assert!(reopen().authorize(&next, NOW).is_err());
+            assert_eq!(fs::read_dir(&store.directory).unwrap().count(), 2);
+            drop(held);
+
+            reopen().accept(&next, NOW).unwrap();
+            reopen().authorize(&next, NOW).unwrap();
+            assert!(reopen().accept(&first, NOW).is_err());
+            assert!(reopen().authorize(&first, NOW).is_err());
+            let persisted: Record = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+            assert_eq!(persisted.latest, next);
+            assert_eq!(persisted.highest_version, "2.0.0-beta.3");
+        }
     }
 
     #[test]
