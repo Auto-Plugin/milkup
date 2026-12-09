@@ -158,11 +158,11 @@ export function windowsPowerShellEnvironment(parent = process.env) {
   )
 }
 
-export function inspectWindowsInstaller(file) {
+export function inspectWindowsInstaller(file, shell = 'powershell.exe') {
   assert.equal(process.platform, 'win32', 'PE version inspection requires Windows')
   return JSON.parse(
     execFileSync(
-      'powershell.exe',
+      shell,
       [
         '-NoProfile',
         '-NonInteractive',
