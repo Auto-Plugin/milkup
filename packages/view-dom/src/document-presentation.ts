@@ -18,6 +18,7 @@ import {
 } from '@milkup/core/internal/document-png-image'
 import { createOwnedDocumentPngImage } from './document-png-image'
 import { DocumentPendingImage } from './document-pending-image'
+import { DocumentMermaidControls } from './document-mermaid-controls'
 import {
   createOwnedDocumentSvgImage,
   imageDecodeDeadlineMs,
@@ -55,6 +56,14 @@ export type DocumentPresentationTarget = Extract<
   DocumentPresentationNode,
   { type: 'reference' }
 >['target']
+export type DocumentPngPresentationMode = 'source' | 'preview' | 'live'
+export interface DocumentPngFenceContext {
+  readonly from: number
+  readonly to: number
+  readonly sourceIdentity: object
+  readonly sourceVersion: number
+  readonly documentVersion?: number
+}
 export interface DocumentPresentationConfig {
   /** Host-only authority for a set of reviewed, selection-independent renderers.
    * Never copy this from a plugin declaration. Rechecked on every reuse. */
@@ -62,10 +71,19 @@ export interface DocumentPresentationConfig {
   /** Retain only authenticated inert PNG owners while other providers refresh. */
   readonly retainHostPng?: () => boolean
   /** Host-only strategy for authenticated inert PNG output, not a document mode. */
-  readonly hostPngMode?: () => 'source' | 'preview' | 'live'
+  readonly hostPngMode?: () => DocumentPngPresentationMode
+  /** Optional preference for one trusted Mermaid fence, independent of PNG cache identity. */
+  readonly hostPngFenceMode?: (
+    fence: DocumentPngFenceContext,
+  ) => DocumentPngPresentationMode | undefined
+  /** Desktop's own fence control; never invoked by a plugin response. */
+  readonly setHostPngFenceMode?: (
+    fence: DocumentPngFenceContext,
+    mode: DocumentPngPresentationMode,
+  ) => boolean
   /** Host-only synchronous attestation for a complete local loading range.
    * Never derive this authority from third-party renderer declarations. */
-  readonly hostPendingFence?: (source: string) => boolean
+  readonly hostPendingFence?: (source: string, fence?: DocumentPngFenceContext) => boolean
   readonly provide: (
     window: DocumentPresentationWindow,
     options: {
@@ -308,6 +326,7 @@ export class DocumentPresentation {
   private blocksVersion: number | undefined
   private readonly saved = new Map<HTMLElement, SavedLine>()
   private readonly pendingImage = new DocumentPendingImage()
+  private mermaidControls: DocumentMermaidControls | undefined
   // Only the current response is retained, bounded by its validated fragment/node budgets.
   private readonly fragmentImages = new Map<DocumentPresentationFragment, FragmentImages>()
   // One previously decoded fragment per range, never a substitute for validating
@@ -640,6 +659,7 @@ export class DocumentPresentation {
     this.clearCache()
     this.failedKey = undefined
     this.blocks = []
+    this.mermaidControls?.clear()
     this.restore(false, true)
     this.schedule()
   }
@@ -673,6 +693,7 @@ export class DocumentPresentation {
       this.root.removeEventListener(name, this.clearProxyNavigation, true)
     this.restore()
     this.clearCache()
+    this.mermaidControls?.clear()
   }
   schedule(): void {
     if (this.stopped || this.scheduled) return
@@ -876,11 +897,13 @@ export class DocumentPresentation {
     ) {
       this.observedIdentity = current.sourceIdentity
       this.observedVersion = current.sourceVersion
+      this.mermaidControls?.clear()
       this.failedKey = undefined
       this.preparationFailures = undefined
       this.clearCache()
     }
     if (!this.config || current.mode === 'source') {
+      this.mermaidControls?.clear()
       this.clearCache()
       this.job?.controller.abort()
       this.job = undefined
@@ -889,6 +912,7 @@ export class DocumentPresentation {
     }
     const window = this.window(current)
     if (!window) {
+      this.mermaidControls?.clear()
       if (this.saved.size || this.painted || this.fragmentImages.size) this.restore()
       this.fallback('当前源码范围超出预览预算，保留 Markdown 源码。')
       return
@@ -915,6 +939,8 @@ export class DocumentPresentation {
       this.paint(this.cache.response)
       return
     }
+    if (!this.cache && !this.job && this.config.hostPngFenceMode)
+      this.showSourceFenceControls(current, window)
     if (this.failedKey === key && Date.now() < this.retryAfter) return
     if (
       this.job?.key === key &&
@@ -1335,7 +1361,11 @@ export class DocumentPresentation {
     for (const owner of this.fragmentImages.values())
       for (const image of owner.images) image.captureViewState?.()
   }
-  private restore(preserveImages = false, forceLayout = false): void {
+  private restore(
+    preserveImages = false,
+    forceLayout = false,
+    keptLines?: ReadonlySet<HTMLElement>,
+  ): void {
     this.pendingImage.clear()
     const painting = this.painting
     if (preserveImages) this.captureImageViewState()
@@ -1371,6 +1401,8 @@ export class DocumentPresentation {
     }
     this.painted = undefined
     for (const [line, saved] of this.saved) {
+      if (keptLines?.has(line)) continue
+      this.saved.delete(line)
       if (this.content.contains(line)) {
         changed = true
         line.replaceChildren(...saved.nodes)
@@ -1380,7 +1412,6 @@ export class DocumentPresentation {
         delete line.dataset.presentationOwner
       }
     }
-    this.saved.clear()
     delete this.content.dataset.documentPresentationStatus
     this.content.removeAttribute('aria-description')
     if (!context) {
@@ -1430,6 +1461,7 @@ export class DocumentPresentation {
       // A focus handoff outside rendered ranges changes no source visibility.
       // Retain the native click/Tab target instead of replacing it mid-event.
       this.painted.context = context
+      this.mermaidControls?.position()
       return
     }
     // A successful decode can arrive after provider settlement, while the user
@@ -1501,28 +1533,32 @@ export class DocumentPresentation {
     }
     // Same-context synchronous replacement transfers the already decoded DOM.
     // Hard restore never takes this path and always revokes staged/mounted URLs.
-    this.restore(true)
+    const candidates = this.visibleFragments(response, context)
+    const keptLines = new Set<HTMLElement>()
+    // A block PNG owns its rows. Keep the mounted image, scroll position and native
+    // controls when an unrelated selection or another renderer changes the paint.
+    for (const fragment of candidates) {
+      if (fragment.layout !== 'block' || fragment.content.type !== 'host-png-image') continue
+      const owner = this.fragmentImages.get(fragment)
+      const image = owner?.images[0]
+      if (!image || image.state !== 'decoded' || !this.content.contains(image.element)) continue
+      const first = image.element.closest<HTMLElement>('.milkup-line')
+      if (!first || !this.saved.has(first) || Number(first.dataset.from) !== fragment.from) continue
+      keptLines.add(first)
+      let sibling = first.nextElementSibling
+      while (
+        sibling instanceof HTMLElement &&
+        this.saved.has(sibling) &&
+        sibling.dataset.presentationOwner === first.dataset.line &&
+        Number(sibling.dataset.from) < fragment.to
+      ) {
+        keptLines.add(sibling)
+        sibling = sibling.nextElementSibling
+      }
+    }
+    this.restore(true, false, keptLines)
     this.observer.disconnect()
     try {
-      const { anchor: selectionAnchor, head } = this.snapshot().selection
-      const start = Math.min(selectionAnchor, head),
-        end = Math.max(selectionAnchor, head)
-      const candidates = response.result.fragments.filter(
-        (fragment) =>
-          (this.matchesRenderSelection(response.request.selection, context.selection) ||
-            (this.retainHostPng() && fragment.content.type === 'host-png-image')) &&
-          (fragment.content.type !== 'host-png-image' ||
-            this.config?.hostPngMode?.() !== 'source') &&
-          (context.mode === 'preview' ||
-            (fragment.content.type === 'host-png-image'
-              ? (this.config?.hostPngMode?.() ?? context.mode)
-              : context.mode) === 'preview' ||
-            fragment.status === 'error' ||
-            !(start <= fragment.to && end >= fragment.from) ||
-            (fragment.layout === 'block' &&
-              start === end &&
-              (!context.sourceFocused || start === fragment.to))),
-      )
       if (this.retainHostPng()) {
         for (const fragment of response.result.fragments) {
           const owner = this.fragmentImages.get(fragment)
@@ -1540,7 +1576,10 @@ export class DocumentPresentation {
       const allLines = this.content.querySelectorAll<HTMLElement>('.milkup-line')
       for (const fragment of candidates) {
         if (fragment.status === 'error') {
-          this.fallback(fragment.message ?? '预览不可用，保留 Markdown 源码。')
+          const localError = this.config?.setHostPngFenceMode && response.request.blocks.some(
+            (block) => block.from === fragment.from && block.to === fragment.to && isMermaidFence(block),
+          ) && this.pngFenceMode(this.snapshot(), fragment.from, fragment.to)
+          if (!localError) this.fallback(fragment.message ?? '预览不可用，保留 Markdown 源码。')
           continue
         }
         const lines = Array.from(allLines).filter(
@@ -1593,6 +1632,7 @@ export class DocumentPresentation {
       }
       // Compose all fragments on a line together, preserving unrelated Markdown DOM.
       for (const [line, saved] of this.saved) {
+        if (keptLines.has(line)) continue
         const from = Number(line.dataset.from),
           to = Number(line.dataset.to)
         const relevant = fragments.filter(
@@ -1650,6 +1690,7 @@ export class DocumentPresentation {
       for (const node of Array.from(this.content.querySelectorAll('[data-document-presentation]')))
         this.resize?.observe(node)
       this.layout()
+      this.updateMermaidControls(response.request.blocks.filter(isMermaidFence), snapshot, response.result.fragments)
       // A fallback created during painting must remain visible at the document top.
       // Keep normal anchoring for scrolled readers and successful preview-only paints.
       if (!initiallyAtTop || !this.notice) this.restoreScrollAnchor(anchor)
@@ -1684,9 +1725,9 @@ export class DocumentPresentation {
       if (
         this.stopped ||
         current.mode === 'source' ||
-        config?.hostPngMode?.() !== 'preview' ||
-        config.retainHostPng?.() !== true ||
-        !config.hostPendingFence ||
+        (!config?.hostPngFenceMode && config?.hostPngMode?.() !== 'preview') ||
+        config?.retainHostPng?.() !== true ||
+        !config?.hostPendingFence ||
         (this.failedKey !== undefined && Date.now() < this.retryAfter)
       ) {
         this.pendingImage.clear()
@@ -1722,8 +1763,10 @@ export class DocumentPresentation {
         )
           continue
         checked.add(from)
+        if (this.pngFenceMode(current, from, to) !== 'preview') continue
         const source = current.read(from, to)
-        if (source === undefined || source.length !== to - from || !config.hostPendingFence(source))
+        const fence = this.pngFenceContext(current, from, to)
+        if (source === undefined || source.length !== to - from || !config.hostPendingFence(source, fence))
           continue
         const block = lines.filter(
           (candidate) =>
@@ -1765,6 +1808,136 @@ export class DocumentPresentation {
     } finally {
       if (!this.stopped && !this.painting) this.observe()
     }
+  }
+
+  private visibleFragments(response: DocumentPresentationResponse, context: PaintContext) {
+    const { anchor, head } = context.selection
+    const start = Math.min(anchor, head)
+    const end = Math.max(anchor, head)
+    const snapshot = this.snapshot()
+    const modes = new Map<string, DocumentPngPresentationMode>()
+    if (this.config?.hostPngFenceMode) {
+      for (const block of response.request.blocks) {
+        if (!isMermaidFence(block)) continue
+        const mode = this.pngFenceMode(snapshot, block.from, block.to)
+        if (mode) modes.set(`${block.from}:${block.to}`, mode)
+      }
+    }
+    const currentSelection = this.matchesRenderSelection(response.request.selection, context.selection)
+    const retainPng = this.retainHostPng()
+    return response.result.fragments.filter((fragment) => {
+      const png = fragment.content.type === 'host-png-image'
+      if (!currentSelection && !(retainPng && png)) return false
+      const mode = modes.get(`${fragment.from}:${fragment.to}`) ?? (png ? this.config?.hostPngMode?.() : undefined)
+      if (mode === 'source') return false
+      return (
+        mode === 'preview' ||
+        context.mode === 'preview' ||
+        fragment.status === 'error' ||
+        end < fragment.from || start > fragment.to ||
+        (fragment.layout === 'block' && start === end && (!context.sourceFocused || start === fragment.to))
+      )
+    })
+  }
+
+  private pngFenceContext(
+    current: PresentationSnapshot,
+    from: number,
+    to: number,
+  ): DocumentPngFenceContext {
+    return {
+      from,
+      to,
+      sourceIdentity: current.sourceIdentity,
+      sourceVersion: current.sourceVersion,
+      ...(current.documentVersion === undefined
+        ? {}
+        : { documentVersion: current.documentVersion }),
+    }
+  }
+
+  /** The opener and closing delimiter are already known to the local Markdown view.
+   * Install controls before fetching pixels so a slow or failed renderer cannot
+   * prevent the reader from choosing source. */
+  private showSourceFenceControls(current: PresentationSnapshot, window: DocumentPresentationWindow): void {
+    const ranges: { from: number; to: number }[] = []
+    const lines = Array.from(
+      this.content.querySelectorAll<HTMLElement>('.milkup-line[data-code-language="mermaid"]'),
+    )
+    const ends = new Map<number, number>()
+    for (const line of lines) {
+      const markerEnd = Number(line.dataset.presentationBlockTo)
+      const lineEnd = Number(line.dataset.to)
+      if (Number(line.dataset.from) <= markerEnd && lineEnd >= markerEnd) ends.set(markerEnd, lineEnd)
+    }
+    for (const line of lines) {
+      const from = Number(line.dataset.presentationBlockFrom)
+      const markerEnd = Number(line.dataset.presentationBlockTo)
+      if (Number(line.dataset.from) !== from || from < window.from || !Number.isSafeInteger(markerEnd)) continue
+      const to = ends.get(markerEnd)
+      if (to === undefined || to <= from || to > window.to || to - from > DOCUMENT_PRESENTATION_LIMITS.inputUtf16)
+        continue
+      const source = current.read(from, to)
+      if (source !== undefined && this.config?.hostPendingFence?.(source, this.pngFenceContext(current, from, to)))
+        ranges.push({ from, to })
+    }
+    this.updateMermaidControls(ranges, current)
+  }
+
+  private updateMermaidControls(
+    blocks: readonly { readonly from: number; readonly to: number }[],
+    current: PresentationSnapshot,
+    fragments: readonly DocumentPresentationFragment[] = [],
+  ): void {
+    if (!this.config?.hostPngFenceMode || !this.config.setHostPngFenceMode) {
+      this.mermaidControls?.clear()
+      return
+    }
+    const firstLines = new Map(
+      Array.from(this.content.querySelectorAll<HTMLElement>('.milkup-line')).map((line) => [
+        Number(line.dataset.from),
+        line,
+      ]),
+    )
+    const controls = blocks.flatMap((block) => {
+      const line = firstLines.get(block.from)
+      const lineNumber = Number(line?.dataset.line)
+      if (!line || !Number.isSafeInteger(lineNumber) || lineNumber < 1) return []
+      const context = this.pngFenceContext(current, block.from, block.to)
+      const mode = this.config?.hostPngFenceMode?.(context)
+      const failure = mode === 'source' ? undefined : fragments.find(
+        (fragment) => fragment.from === block.from && fragment.to === block.to && fragment.status === 'error',
+      )
+      const error = failure?.message ?? failure?.accessibleText
+      return mode ? [{ line, lineNumber, context, mode, ...(error ? { error } : {}) }] : []
+    })
+    this.mermaidControls ??= new DocumentMermaidControls(this.root, (context, mode) => {
+      const latest = this.snapshot()
+      if (
+        latest.sourceIdentity !== context.sourceIdentity ||
+        latest.sourceVersion !== context.sourceVersion ||
+        latest.documentVersion !== context.documentVersion ||
+        this.config?.setHostPngFenceMode?.(context, mode) !== true
+      )
+        return
+      if (this.cache) {
+        this.painted = undefined
+        this.paint(this.cache.response)
+      }
+      this.refresh()
+    })
+    this.mermaidControls.update(controls)
+  }
+
+  private pngFenceMode(
+    current: PresentationSnapshot,
+    from: number,
+    to: number,
+  ): DocumentPngPresentationMode | undefined {
+    return (
+      this.config?.hostPngFenceMode?.(this.pngFenceContext(current, from, to)) ??
+      this.config?.hostPngMode?.()
+    )
   }
 
   private retainHostPng(): boolean {
@@ -1971,8 +2144,10 @@ export class DocumentPresentation {
         owner.generation === this.imageGeneration &&
         this.root.isConnected &&
         this.sameImagePaintContext(owner, this.paintContext())
-      )
+      ) {
         this.layout()
+        this.mermaidControls?.position()
+      }
     }
     try {
       for (const node of nodes)
@@ -2010,7 +2185,7 @@ export class DocumentPresentation {
     return {
       sourceFocused:
         this.root.contains(focused) &&
-        !(focused instanceof Element && focused.closest('[data-document-presentation]')),
+        !(focused instanceof Element && focused.closest('[data-document-presentation], .milkup-mermaid-fence-controls')),
       mode: snapshot.mode,
       sourceIdentity: snapshot.sourceIdentity,
       sourceVersion: snapshot.sourceVersion,
@@ -2133,6 +2308,22 @@ export class DocumentPresentation {
         },
       ),
     )
+    const editSource = () => {
+      const current = this.snapshot()
+      const block = this.cache?.response.request.blocks.find(
+        (block) => block.from === fragment.from && block.to === fragment.to && isMermaidFence(block),
+      )
+      if (block && fragment.content.type === 'host-png-image' && this.config?.hostPngFenceMode) {
+        const fence = this.pngFenceContext(current, block.from, block.to)
+        if (current.mode === 'preview') return
+        if (this.config.hostPngFenceMode(fence) === 'preview') {
+          if (!this.config.setHostPngFenceMode?.(fence, 'source')) return
+          this.refresh()
+        }
+        const caret = block.contentRanges[0]?.from ?? block.from
+        this.reveal(caret, caret)
+      } else this.reveal(fragment.from, fragment.to)
+    }
     element.addEventListener('mousedown', (event) => {
       event.stopPropagation()
       if (!(event.target instanceof Element && event.target.closest('button')))
@@ -2143,16 +2334,19 @@ export class DocumentPresentation {
       event.stopPropagation()
       if (event.target === element && event.key === 'Enter') {
         event.preventDefault()
-        this.reveal(fragment.from, fragment.to)
+        editSource()
       }
     })
     element.addEventListener('click', (event) => {
       event.stopPropagation()
-      if (!(event.target instanceof Element && event.target.closest('button')))
-        this.reveal(fragment.from, fragment.to)
+      if (!(event.target instanceof Element && event.target.closest('button'))) editSource()
     })
     return element
   }
+}
+
+function isMermaidFence(block: DocumentPresentationRequest['blocks'][number]): boolean {
+  return block.kind === 'fence' && block.complete && (block.info ?? '').trim().split(/\s+/u)[0] === 'mermaid'
 }
 
 function sameSelection(

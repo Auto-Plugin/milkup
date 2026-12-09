@@ -571,6 +571,9 @@
               ? 'unknown-diagram'
               : 'render-failed',
           stage,
+          ...(stage === 'mermaid-render' && typeof error?.message === 'string'
+            ? { diagnostic: error.message.slice(0, 1000) }
+            : {}),
           reason: [
             'unsafe-output',
             'external-output-resource',

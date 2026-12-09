@@ -59,7 +59,10 @@ export function codeBlockForLine(
 export function presentsCodeFences(block: SyntaxNode): boolean {
   const content = block.contentRanges?.[0]
   return (
-    block.type === 'fencedCode' && !!content && content.from - block.from <= maxHighlightLineLength
+    block.type === 'fencedCode' &&
+    languageName(block.data?.info) !== 'mermaid' &&
+    !!content &&
+    content.from - block.from <= maxHighlightLineLength
   )
 }
 

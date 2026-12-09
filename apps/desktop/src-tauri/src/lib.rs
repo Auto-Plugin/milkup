@@ -37,6 +37,7 @@ mod plugin_catalog;
 pub mod plugin_dom;
 mod plugin_icon;
 mod plugin_sidecar;
+#[cfg(target_os = "linux")]
 mod private_mermaid;
 #[cfg(target_os = "linux")]
 pub mod private_mermaid_linux;
@@ -1058,7 +1059,10 @@ fn frontend_mermaid_audit_flush(registry: State<frontend_mermaid_guard::Registry
 
 pub fn run() {
     startup_timing::mark("application-run-enter");
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "linux")]
+    let builder = builder.manage(milkup_mermaid_engine::Registry::default());
+    let app = builder
         .register_uri_scheme_protocol("milkup-mermaid", |context, request| {
             let allowed = frontend_mermaid_document::allowed_request(request.method().as_str(), &request.uri().to_string());
             let registry = context.app_handle().state::<frontend_mermaid_guard::Registry>();
@@ -1123,6 +1127,16 @@ pub fn run() {
             frontend_mermaid_probe,
             frontend_mermaid_audit,
             frontend_mermaid_audit_flush,
+            #[cfg(target_os = "linux")]
+            private_mermaid::private_mermaid_render,
+            #[cfg(target_os = "linux")]
+            private_mermaid::private_mermaid_cancel,
+            #[cfg(target_os = "linux")]
+            private_mermaid::private_mermaid_release,
+            #[cfg(target_os = "linux")]
+            private_mermaid::private_mermaid_retire_owner,
+            #[cfg(target_os = "linux")]
+            private_mermaid::private_mermaid_trace,
             appearance_theme::appearance_theme_load,
             appearance_theme::appearance_theme_read_candidate,
             appearance_theme::appearance_theme_commit_candidate,
@@ -1233,6 +1247,18 @@ pub fn run() {
     startup_timing::mark("application-built");
     app.run(|app, event| {
         if let tauri::RunEvent::ExitRequested { api, .. } = &event {
+            // Native fallback: normal UI close retires each owner before
+            // destroying the window. Reject fallback exit if native teardown
+            // is not confirmed; closing the app must not abandon WebKit jobs.
+            #[cfg(target_os = "linux")]
+            if app
+                .state::<milkup_mermaid_engine::Registry>()
+                .shutdown_and_wait()
+                .is_err()
+            {
+                api.prevent_exit();
+                return;
+            }
             if app
                 .state::<frontend_mermaid_guard::Registry>()
                 .prepare_exit()
@@ -1244,6 +1270,8 @@ pub fn run() {
             }
         }
         if matches!(event, tauri::RunEvent::Exit) {
+            #[cfg(target_os = "linux")]
+            app.state::<milkup_mermaid_engine::Registry>().stop_all();
             app.state::<plugin_dom::DomRegistry>().stop_all();
             // Covers exit paths that do not emit ExitRequested. The normal
             // UI close already awaits frame destruction before destroying its window.

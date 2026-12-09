@@ -1,6 +1,6 @@
-import { createMermaidRenderSettings, isMermaidRenderMode } from './mermaid-render-settings'
+import { createMermaidFenceModes } from './mermaid-fence-modes'
 import { isCompleteMermaidPendingFence } from './mermaid-pending-fence'
-import { createFrontendMermaidOwner } from './frontend-mermaid-service'
+import { createDesktopMermaidOwner } from './desktop-mermaid-owner'
 import { formatDisplayPath } from './display-path'
 import { recoveryStatusText } from './recovery-status-presentation'
 import { externalFileNotice } from './external-file-notice'
@@ -9,7 +9,10 @@ import { LargeDocumentSource } from './large-document-source'
 import { moveDesktopFocus, restoreDesktopFocus } from './desktop-focus'
 import { TitlebarMenu, isTitlebarDragGesture } from './titlebar-menu'
 import { locateDocumentPresentationTarget } from './document-navigation'
-import { createDesktopDocumentPresentationService } from './document-presentation-service'
+import {
+  createDesktopDocumentPresentationService,
+  type MermaidFencePresentation,
+} from './document-presentation-service'
 import { REVIEWED_MERMAID_PACKAGE } from './reviewed-mermaid-package'
 import { createDesktopOutputService } from './output-service'
 import {
@@ -92,7 +95,7 @@ import {
   getSaveSafety,
   prepareTextForFileSave,
   recordRecentFile,
-  recordDocumentTransaction,
+  recordDocumentTransaction as recordBridgeDocumentTransaction,
   recordNativeDocumentMutation,
   recordFileReloadResult,
   recordFileSaveResult,
@@ -120,15 +123,14 @@ import type {
   ControlledRendererOutput,
   ViewMode,
   DocumentPresentationConfig,
+  DocumentPngFenceContext,
 } from '@milkup/view-dom'
 import {
   ArrowLeft,
   Bug,
-  Code2,
   ChevronDown,
   ChevronUp,
   ExternalLink,
-  Eye,
   FileText,
   FilePlus2,
   FolderOpen,
@@ -564,7 +566,6 @@ app.innerHTML = `
         <button type="button" class="statusbar-button" data-sidebar-toggle aria-label="${messages.buttons.sidebar}" title="${messages.buttons.sidebar}">
           ${iconSvg(PanelLeft)}
         </button>
-        <button type="button" class="statusbar-button mode-toggle" data-mode-toggle aria-label="${messages.buttons.live}" title="${messages.buttons.live}"></button>
       </div>
       <span class="statusbar-notice" data-mermaid-availability role="status" aria-live="polite" hidden></span>
       <span class="statusbar-notice" data-notice role="status" aria-live="polite" hidden></span>
@@ -618,6 +619,9 @@ let nativeReplacement:
   | { abort: AbortController; preparing: boolean; progress?: LargeReplaceProgress | undefined }
   | undefined
 
+const mermaidFenceModes = createMermaidFenceModes()
+let presentationDocumentIdentity = {}
+let mermaidFenceModeRevision = 0
 let session = createDocumentSession({
   documentId: 'desktop-untitled-1',
   viewMode: 'live',
@@ -1230,6 +1234,11 @@ const desktopEditing = createDesktopEditingService({
         resourceService.acceptAssets(assetIds)
         if (snapshot) {
           edits.confirmVisibleEdits(pending, snapshot.version)
+          mermaidFenceModes.advance(
+            { documentId: preview.documentId, version: preview.source.version },
+            { documentId: preview.documentId, version: snapshot.version },
+            batch.changes,
+          )
           preview.source.applyNativeSnapshot(snapshot)
         }
         version = preview.source.version
@@ -1540,7 +1549,7 @@ let startupCatalogComplete = false
 const desktopPluginManager: DesktopPluginManager = new DesktopPluginManager({
   privateMermaid: {
     createOwner: () =>
-      createFrontendMermaidOwner(isTauriRuntime() ? { nativeGuard: recoveryInvoke } : {}),
+      createDesktopMermaidOwner({ native: isTauriRuntime(), platform, invoke: recoveryInvoke }),
     reviewed: REVIEWED_MERMAID_PACKAGE,
   },
   reservedPluginIds: ['milkup.updates'],
@@ -1698,7 +1707,7 @@ let presentationMemorySource: MemoryDocumentSource | undefined
 let presentationMemoryDocument: object | undefined
 function currentPresentationDocument() {
   if (documentPresentation === 'custom-view') return undefined
-  if (sourceView) return { source: sourceView.source, identity: sourceView.source }
+  if (sourceView) return { source: sourceView.source, identity: sourceView.source, documentIdentity: presentationDocumentIdentity }
   if (
     !presentationMemorySource ||
     presentationMemoryDocument !== state.doc ||
@@ -1708,11 +1717,54 @@ function currentPresentationDocument() {
     presentationMemoryDocument = state.doc
     presentationMemorySource = createMemoryDocumentSource()
   }
-  return { source: presentationMemorySource, identity: state.doc }
+  return { source: presentationMemorySource, identity: state.doc, documentIdentity: presentationDocumentIdentity }
 }
-const mermaidRenderSettings = createMermaidRenderSettings(desktopStorage)
+function recordDocumentTransaction(
+  previous: Parameters<typeof recordBridgeDocumentTransaction>[0],
+  transaction: Parameters<typeof recordBridgeDocumentTransaction>[1],
+) {
+  const next = recordBridgeDocumentTransaction(previous, transaction)
+  if (!largeDocumentPreview?.editSession) {
+    mermaidFenceModes.advance(
+      { documentId: previous.documentId, version: previous.documentVersion },
+      { documentId: next.documentId, version: next.documentVersion },
+      transaction.changes,
+    )
+  }
+  return next
+}
+function trustedMermaidAvailable(): boolean {
+  return (desktopPluginManager.state().contributions.documentRenderers ?? []).some(
+    (renderer) =>
+      renderer.pluginId === 'milkup.diagrams' &&
+      renderer.id === 'diagrams.mermaid' &&
+      desktopPluginManager.canReusePrivateMermaidFence(renderer.pluginId, renderer.id),
+  )
+}
+function blockModeForCurrentDocument(block: MermaidFencePresentation) {
+  const active = currentPresentationDocument()
+  if (
+    !active ||
+    block.documentId !== active.source.documentId ||
+    block.version !== active.source.version
+  )
+    return undefined
+  mermaidFenceModes.synchronize(block)
+  return mermaidFenceModes.get(block) ?? 'live'
+}
+function currentMermaidFence(fence: DocumentPngFenceContext): MermaidFencePresentation | undefined {
+  const active = currentPresentationDocument()
+  if (!active || active.identity !== fence.sourceIdentity) return
+  if (fence.documentVersion !== undefined && fence.documentVersion !== active.source.version) return
+  return {
+    documentId: active.source.documentId,
+    version: active.source.version,
+    from: fence.from,
+    to: fence.to,
+  }
+}
 const desktopDocumentPresentation = createDesktopDocumentPresentationService({
-  getMermaidRenderMode: mermaidRenderSettings.get,
+  modeForMermaidFence: blockModeForCurrentDocument,
   prefetch: true,
   current: currentPresentationDocument,
   theme: () => (document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light'),
@@ -1750,7 +1802,7 @@ function currentPresentationRendering(): string {
     ),
     invalidation: presentationInvalidation,
     theme: document.documentElement.dataset.theme,
-    mermaidMode: mermaidRenderSettings.get(),
+    mermaidModeRevision: mermaidFenceModeRevision,
     documentId: session.documentId,
     documentVersion: session.documentVersion,
     viewMode: session.viewMode,
@@ -1761,17 +1813,20 @@ function createDesktopDocumentPresentation(
   refreshScope?: object,
 ): DocumentPresentationConfig | undefined {
   return {
-    hostPngMode: mermaidRenderSettings.get,
-    hostPendingFence: (source) =>
-      mermaidRenderSettings.get() === 'preview' &&
-      (desktopPluginManager.state().contributions.documentRenderers ?? []).some((renderer) =>
-        desktopPluginManager.canReusePrivateMermaidFence(renderer.pluginId, renderer.id),
-      ) &&
-      isCompleteMermaidPendingFence(source),
-    retainHostPng: () =>
-      (desktopPluginManager.state().contributions.documentRenderers ?? []).some((renderer) =>
-        desktopPluginManager.canReusePrivateMermaidFence(renderer.pluginId, renderer.id),
-      ),
+    hostPngFenceMode: (fence) => {
+      const block = currentMermaidFence(fence)
+      return block ? blockModeForCurrentDocument(block) : undefined
+    },
+    setHostPngFenceMode: (fence, mode) => {
+      const block = currentMermaidFence(fence)
+      if (!block) return false
+      mermaidFenceModes.synchronize(block)
+      if (!mermaidFenceModes.set(block, mode)) return false
+      mermaidFenceModeRevision++
+      return true
+    },
+    hostPendingFence: isCompleteMermaidPendingFence,
+    retainHostPng: trustedMermaidAvailable,
     selectionIndependent: () => {
       const renderers = desktopPluginManager.state().contributions.documentRenderers ?? []
       return (
@@ -1804,7 +1859,6 @@ function createDesktopDocumentPresentation(
       const response = await desktopDocumentPresentation.provide(window, options)
       if (!options.signal.aborted) {
         const unavailable =
-          mermaidRenderSettings.get() !== 'source' &&
           response.request.blocks.some(
             (block) =>
               block.kind === 'fence' && (block.info ?? '').trim().split(/\s+/u)[0] === 'mermaid',
@@ -2034,7 +2088,7 @@ appearancePanel = createAppearancePanel({
 markStartupStage('initial-session-render-start')
 renderSession()
 markStartupStage('initial-session-rendered')
-updateModeToggle(view.viewMode)
+updateMermaidAvailability(view.viewMode)
 focusActiveView()
 void waitForNextPaint().then(() => {
   markStartupStage('shell-painted')
@@ -2091,31 +2145,6 @@ appRoot.querySelector('[data-menu-panel="about"]')?.addEventListener('click', (e
   else if (action === 'install') void installApplicationUpdate()
 })
 
-appRoot.querySelector('[data-plugin-manager]')?.addEventListener('change', (event) => {
-  const select = event.target
-  if (!(select instanceof HTMLSelectElement) || !select.matches('[data-mermaid-render-mode]'))
-    return
-  if (!isMermaidRenderMode(select.value)) return
-  const error = select
-    .closest('[data-mermaid-settings]')
-    ?.querySelector<HTMLElement>('[data-mermaid-settings-error]')
-  try {
-    mermaidRenderSettings.set(select.value)
-    desktopDocumentPresentation.invalidate()
-    view?.refreshDocumentPresentation()
-    sourceView?.refreshDocumentPresentation()
-    renderPluginManager()
-  } catch (cause) {
-    select.value = mermaidRenderSettings.get()
-    if (error) {
-      error.hidden = false
-      error.textContent = `无法保存 Mermaid 渲染策略：${getErrorMessage(cause)}`
-    }
-  }
-})
-app.querySelector<HTMLButtonElement>('[data-mode-toggle]')?.addEventListener('click', () => {
-  runDesktopAction('view.setMode', { mode: getNextViewMode(session.viewMode) })
-})
 
 bindCommand('new', 'file.new')
 bindCommand('open-sample', 'file.open')
@@ -3511,6 +3540,8 @@ function openPluginDocumentResult(
 }
 
 function clearPluginDocumentPresentation(): void {
+  mermaidFenceModes.reset()
+  presentationDocumentIdentity = {}
   documentPresentation = 'markdown'
   documentSourcePath = undefined
   customDocumentOutput = undefined
@@ -3910,6 +3941,11 @@ async function applyLargeSourceEdit(edit: {
   }
 
   editSession.confirmVisibleEdits(batch, snapshot.version)
+  mermaidFenceModes.advance(
+    { documentId: preview.documentId, version: preview.source.version },
+    { documentId: preview.documentId, version: snapshot.version },
+    ChangeSet.replace(edit.from, edit.to, edit.insert),
+  )
   preview.source.applyNativeSnapshot(snapshot)
   session = recordDocumentTransaction(session, {
     changes: ChangeSet.replace(edit.from, edit.to, edit.insert),
@@ -3958,6 +3994,11 @@ async function applyLargeEditHistoryBatch(
       } else {
         editSession.confirmRedo(snapshot.version)
       }
+      mermaidFenceModes.advance(
+        { documentId: preview.documentId, version: preview.source.version },
+        { documentId: preview.documentId, version: snapshot.version },
+        batch.nativeHistory ? undefined : largeTextEditsToChangeSet(batch.edits),
+      )
       preview.source.applyNativeSnapshot(snapshot)
     }
 
@@ -4415,7 +4456,7 @@ function setViewMode(mode: SessionViewMode): void {
   if (sourceView) {
     sourceView.setMode(mode)
     session = recordModeChange(session, mode)
-    updateModeToggle(mode)
+    updateMermaidAvailability(mode)
     notice = mode === 'live' ? '已切换到窗口化实时渲染；仅解析当前视口附近内容。' : ''
     renderSession()
     focusActiveView()
@@ -4428,7 +4469,7 @@ function setViewMode(mode: SessionViewMode): void {
 
   view.setMode(mode)
   session = recordModeChange(session, mode)
-  updateModeToggle(mode)
+  updateMermaidAvailability(mode)
   renderSession()
   view.inputDOM.focus({ preventScroll: true })
 }
@@ -4571,7 +4612,7 @@ function renderPluginManager(): void {
 
   renderDesktopPluginManagerElement(
     target,
-    { ...desktopPluginManager.state(), mermaidRenderMode: mermaidRenderSettings.get() },
+    desktopPluginManager.state(),
     loadDesktopPluginIcon,
     (key) => desktopPluginUi.selectMenuPage(key),
   )
@@ -5787,7 +5828,7 @@ function renderSession(): void {
   if (closeConfirmOpen) {
     renderCloseConfirmState()
   }
-  updateModeToggle(session.viewMode)
+  updateMermaidAvailability(session.viewMode)
   documentTransitions.notifyStateChanged()
 }
 
@@ -5932,21 +5973,9 @@ function scheduleLargeDocumentPreviewClose(): void {
   })
 }
 
-function updateModeToggle(mode: ViewMode): void {
+function updateMermaidAvailability(mode: ViewMode): void {
   const status = appRoot.querySelector<HTMLElement>('[data-mermaid-availability]')
   if (status) status.hidden = mode === 'source' || !status.textContent
-
-  const button = app?.querySelector<HTMLButtonElement>('[data-mode-toggle]')
-
-  if (!button) {
-    return
-  }
-
-  const label = mode === 'source' ? '源码' : mode === 'preview' ? '渲染' : '混合'
-  button.setAttribute('aria-label', label)
-  button.title = label
-  button.dataset.mode = mode
-  button.innerHTML = iconSvg(mode === 'source' ? Code2 : Eye)
 }
 
 function setText(selector: string, value: string): void {

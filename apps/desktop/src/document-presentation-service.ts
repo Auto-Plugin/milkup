@@ -22,12 +22,22 @@ import type { DocumentPresentationConfig, DocumentPresentationWindow } from '@mi
 export interface DesktopDocumentRenderer extends DocumentRendererDeclaration {
   readonly pluginId: string
 }
+/** Host-only screen policy for a trusted fence in one document version. */
+export interface MermaidFencePresentation {
+  readonly documentId: string
+  readonly version: number
+  readonly from: number
+  readonly to: number
+}
 export interface DesktopDocumentPresentationOptions {
   readonly current: () =>
-    { readonly source: MarkdownContextSource; readonly identity: object } | undefined
+    { readonly source: MarkdownContextSource; readonly identity: object; readonly documentIdentity?: object } | undefined
   readonly theme: () => 'light' | 'dark'
   readonly target?: 'screen' | 'export'
   readonly getMermaidRenderMode?: () => 'source' | 'preview' | 'live'
+  readonly modeForMermaidFence?: (
+    block: MermaidFencePresentation,
+  ) => 'source' | 'preview' | 'live' | undefined
   /** Opt in only for the authenticated host PNG renderer; never run generic plugins ahead. */
   readonly prefetch?: boolean
   readonly renderers: () => readonly DesktopDocumentRenderer[]
@@ -268,6 +278,7 @@ export function createDesktopDocumentPresentationService(
         .filter(
           (renderer) =>
             !(
+              options.modeForMermaidFence === undefined &&
               options.getMermaidRenderMode?.() === 'source' &&
               renderer.pluginId === 'milkup.diagrams' &&
               renderer.id === 'diagrams.mermaid'
@@ -289,9 +300,12 @@ export function createDesktopDocumentPresentationService(
           options.cacheableFence?.(declaration.pluginId, declaration.id) === true,
         ]),
       ])
-      if (cacheIdentity !== initial!.identity || cacheScope !== scope) {
+      // Only attested source-only entries survive an edit in the same open document.
+      // In-flight requests still require the exact source snapshot captured above.
+      const documentIdentity = initial!.documentIdentity ?? initial!.identity
+      if (cacheIdentity !== documentIdentity || cacheScope !== scope) {
         clearFenceCache()
-        cacheIdentity = initial!.identity
+        cacheIdentity = documentIdentity
         cacheSource = capturedSource
         cacheVersion = capturedVersion
         cacheScope = scope
@@ -460,7 +474,7 @@ export function createDesktopDocumentPresentationService(
               result.complete &&
               !result.pending &&
               !result.fragments.some((fragment) => fragment.status === 'error') &&
-              cacheIdentity === initial!.identity &&
+              cacheIdentity === documentIdentity &&
               cacheScope === scope &&
               (!pure ||
                 (result.fragments.length === 1 &&
@@ -571,9 +585,23 @@ export function createDesktopDocumentPresentationService(
         readonly candidates: readonly DocumentPresentationFragment[]
       }
       const fenceUnits: Unit[] = []
+      const sourceOnly: Block[] = []
       for (const block of request.blocks) {
         if (block.kind !== 'fence' || !block.complete) continue
         const language = (block.info ?? '').trim().split(/\s+/u)[0] ?? ''
+        const keepMermaidSource =
+          request.target === 'screen' &&
+          language === 'mermaid' &&
+          options.modeForMermaidFence?.({
+            documentId: request.documentId,
+            version: request.version,
+            from: block.from,
+            to: block.to,
+          }) === 'source'
+        if (keepMermaidSource) {
+          sourceOnly.push(block)
+          continue
+        }
         const providers = declarations.filter(
           (d) =>
             (!background || isPure(d)) &&
@@ -593,7 +621,9 @@ export function createDesktopDocumentPresentationService(
           })
       }
       const textCandidates = wholeCandidates.filter(
-        (candidate) => !fenceUnits.some((unit) => overlaps(candidate, unit)),
+        (candidate) =>
+          !fenceUnits.some((unit) => overlaps(candidate, unit)) &&
+          !sourceOnly.some((block) => overlaps(candidate, block)),
       )
       const units: Unit[] = [
         ...fenceUnits,
@@ -735,7 +765,7 @@ export function createDesktopDocumentPresentationService(
     if (
       !options.prefetch ||
       options.target === 'export' ||
-      options.getMermaidRenderMode?.() === 'source'
+      (options.modeForMermaidFence === undefined && options.getMermaidRenderMode?.() === 'source')
     )
       return
     const initial = options.current()

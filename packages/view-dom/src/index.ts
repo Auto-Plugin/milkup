@@ -71,6 +71,8 @@ export type {
 
 export { createDocumentPresentationNode } from './document-presentation'
 export type {
+  DocumentPngFenceContext,
+  DocumentPngPresentationMode,
   DocumentPresentationConfig,
   DocumentPresentationWindow,
   DocumentPresentationResponse,

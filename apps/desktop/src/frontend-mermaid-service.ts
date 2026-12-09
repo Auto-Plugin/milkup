@@ -26,6 +26,7 @@ type Message = {
   nonce: string
   code?: string
   reason?: string
+  diagnostic?: string
   stage?: string
   requestId?: string
   width?: number
@@ -436,6 +437,13 @@ export function createFrontendMermaidOwner(
                     result.code === 'unknown-diagram' ? 'unknown-diagram' : 'render-failed',
                   errorStage: result.stage,
                 }
+                if (
+                  result.stage === 'mermaid-render' &&
+                  typeof result.diagnostic === 'string' &&
+                  result.diagnostic.length > 0 &&
+                  result.diagnostic.length <= 1000
+                )
+                  throw new Error('Mermaid diagram: ' + result.diagnostic)
                 throw new Error(
                   'Mermaid frontend render failed: ' + result.stage + '/' + result.reason,
                 )

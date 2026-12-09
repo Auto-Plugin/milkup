@@ -41,8 +41,18 @@ export function isNativePngBase64(value: unknown): value is string {
   return padding === -1 || (padding >= value.length - 2 && /^={1,2}$/.test(value.slice(padding)))
 }
 
-/** Fixed user-facing states; never display arbitrary native error text. */
+/** Only the fixed renderer's diagram diagnostic may contain document text. */
+export function mermaidDiagramDiagnostic(error: unknown): string | undefined {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+  const prefix = 'Mermaid diagram: '
+  if (message.startsWith(prefix) && message.length > prefix.length)
+    return message.slice(prefix.length, prefix.length + 1000)
+  return undefined
+}
+
 export function privateMermaidFailureMessage(error: unknown): string {
+  const diagnostic = mermaidDiagramDiagnostic(error)
+  if (diagnostic) return diagnostic
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
   if (
     message === 'Mermaid service stopped after a native failure; restart required' ||

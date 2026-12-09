@@ -1575,10 +1575,6 @@ html[data-sidebar-resizing='true'] * {
   color: var(--text-muted);
 }
 
-.mode-toggle[data-mode='live'] {
-  color: var(--accent-strong);
-}
-
 .statusbar-spacer {
   flex: 1 1 auto;
 }
@@ -1643,6 +1639,58 @@ html[data-sidebar-resizing='true'] * {
   font-size: 14px;
   line-height: var(--milkup-line-height);
   cursor: text;
+}
+
+.milkup-mermaid-fence-controls {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.milkup-mermaid-fence-toolbar {
+  position: absolute;
+  right: 12px;
+  display: flex;
+  align-items: start;
+  gap: 4px;
+}
+
+.milkup-mermaid-fence-error {
+  max-width: min(340px, 55vw);
+  padding: 2px 6px;
+  border: 1px solid var(--danger-border);
+  border-radius: 6px;
+  background: var(--panel-bg);
+  color: var(--text);
+  font: 12px/1.4 system-ui, sans-serif;
+  pointer-events: auto;
+}
+
+.milkup-mermaid-fence-error summary {
+  color: var(--danger);
+  cursor: pointer;
+}
+
+.milkup-mermaid-fence-error pre {
+  max-height: 12em;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.milkup-mermaid-fence-mode {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-bg);
+  color: var(--text);
+  cursor: default;
+  font:
+    12px/1.4 system-ui,
+    sans-serif;
+  padding: 2px 4px;
+  pointer-events: auto;
 }
 
 .milkup-editor:focus-within {

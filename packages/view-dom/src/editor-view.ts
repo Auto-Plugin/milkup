@@ -810,6 +810,9 @@ export class EditorView {
         return
       }
 
+      // Mermaid source rows carry literal text regardless of caret position.
+      // The presentation layer handles entering or leaving the selected fence.
+      if (previousLineDOM.dataset.codeLanguage === 'mermaid') continue
       const nextLineDOM = renderMarkdownLine(
         this.ownerDocument,
         state,

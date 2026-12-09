@@ -584,6 +584,11 @@ fn helper_inner(output: Rc<RefCell<File>>) -> Result<()> {
                             }
                         });
                     }
+                    (1, Some("error")) => {
+                        let detail = event["message"].as_str().unwrap_or("Mermaid render failed");
+                        fail(&output, format!("Mermaid diagram: {detail}"));
+                        return;
+                    }
                     (_, Some("error")) => { fail(&output,event["message"].as_str().unwrap_or("Mermaid render failed")); return; },
                     _ => { fail(&output,"Unexpected fixed renderer phase"); return; },
                 }
