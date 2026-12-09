@@ -6,16 +6,16 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { checkChannel } from './update-readiness.mjs'
 import { inspectWindowsInstaller } from './prepare-recovery-kit.mjs'
-import { prepareOfflineRuntime } from './prepare-offline-runtime.mjs'
+import { prepareWindowsRuntime } from './prepare-offline-runtime.mjs'
 import { verifyCandidate } from './verify-candidate.mjs'
-import { verifyOfflineRuntimeMember } from './verify-offline-runtime-member.mjs'
+import { verifyWindowsRuntimeMember } from './verify-offline-runtime-member.mjs'
 
 export const variants = Object.freeze({
   'windows-standard': {
     platform: 'win32',
     target: 'x86_64-pc-windows-msvc',
     bundles: ['nsis'],
-    runtime: 'downloadBootstrapper',
+    runtime: 'embedBootstrapper',
     extension: '.exe',
   },
   'windows-offline': {
@@ -37,8 +37,8 @@ export function candidateConfig(name) {
   const variant = variants[name]
   assert.ok(variant, 'Unknown distribution variant')
   const bundle = { active: true, targets: variant.bundles, createUpdaterArtifacts: false }
-  if (name === 'windows-offline') bundle.useLocalToolsDir = true
   if (variant.platform === 'win32') {
+    bundle.useLocalToolsDir = true
     bundle.windows = {
       webviewInstallMode: { type: variant.runtime, silent: true },
       nsis: { installMode: 'currentUser' },
@@ -121,7 +121,10 @@ export async function buildCandidate(name, output, expectedSha) {
   assert.match(version, /^[0-9A-Za-z.+-]+$/)
   const channel = checkChannel(JSON.parse(await readFile('release/update-channel.json', 'utf8')))
   const targetDir = path.join(output, 'cargo-target')
-  const offline = name === 'windows-offline' ? await prepareOfflineRuntime(output, targetDir) : null
+  const runtimeInput =
+    variant.platform === 'win32'
+      ? await prepareWindowsRuntime(output, targetDir, variant.runtime)
+      : null
   run(process.execPath, ['scripts/check-versions.mjs'])
   run(process.execPath, ['scripts/ci/prepare-bundled-plugins.mjs'])
   const overlay = path.join(output, 'tauri-candidate.json')
@@ -154,8 +157,13 @@ export async function buildCandidate(name, output, expectedSha) {
   const stat = await lstat(found[0])
   assert.ok(stat.size > 0 && stat.size <= 512 * 1024 * 1024, 'Unexpected installer size')
   const destination = `milkup-${version}-${name}-${expectedSha.slice(0, 12)}${variant.extension}`
-  const offlineRuntime = offline
-    ? await verifyOfflineRuntimeMember(found[0], offline.extractor, offline.pin)
+  const runtimeMember = runtimeInput
+    ? await verifyWindowsRuntimeMember(
+        found[0],
+        runtimeInput.extractor,
+        runtimeInput.pin,
+        variant.runtime,
+      )
     : null
   const sha256 = createHash('sha256')
     .update(await readFile(found[0]))
@@ -175,19 +183,20 @@ export async function buildCandidate(name, output, expectedSha) {
     assert.equal(inspected.sha256, sha256, 'PE inspector observed different installer bytes')
     outerInstallerVersion = inspected.productVersion
   }
-  if (offlineRuntime)
-    assert.equal(offlineRuntime.archiveSha256, sha256, 'Offline archive changed after inspection')
+  if (runtimeMember)
+    assert.equal(runtimeMember.archiveSha256, sha256, 'Windows archive changed after inspection')
   const payload = path.join(output, 'pending-deliverable')
   await mkdir(payload)
   await copyFile(found[0], path.join(payload, destination))
   const record = {
-    schema: 1,
+    schema: name === 'windows-standard' ? 2 : 1,
     status: 'built-not-installed',
     sourceSha: expectedSha,
     version,
     variant: name,
     outerInstallerVersion,
-    ...(offlineRuntime && { offlineRuntime }),
+    ...(name === 'windows-standard' && { bootstrapper: runtimeMember }),
+    ...(name === 'windows-offline' && { offlineRuntime: runtimeMember }),
     architecture: 'x86_64',
     runtime: variant.runtime,
     channel,
@@ -199,7 +208,7 @@ export async function buildCandidate(name, output, expectedSha) {
     limitations: [
       'Unsigned candidate; not a formal release',
       name === 'windows-standard'
-        ? 'Internet required to install missing WebView2 Runtime'
+        ? 'Microsoft bootstrapper embedded; internet required to install missing WebView2 Runtime'
         : name === 'windows-offline'
           ? 'Evergreen Runtime installer embedded; elevation may be requested by Microsoft Runtime installer'
           : 'Debian/Ubuntu x64 with WebKitGTK 4.1 dependencies; not all Linux distributions',

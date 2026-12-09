@@ -4,6 +4,37 @@ import { createReadStream } from 'node:fs'
 import { lstat, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
+
+async function checkRuntimeReceipt(receipt) {
+  if (receipt.schema === 1) {
+    assert(
+      !('bootstrapper' in receipt),
+      'Bootstrapper member requires a version 2 standard receipt',
+    )
+    if (receipt.variant === 'windows-standard') {
+      assert(!('offlineRuntime' in receipt), 'Standard receipt contains an offline Runtime')
+      if (receipt.runtime !== undefined) assert.equal(receipt.runtime, 'downloadBootstrapper')
+    }
+    return
+  }
+  assert.equal(receipt.schema, 2)
+  assert.equal(receipt.variant, 'windows-standard')
+  assert.equal(receipt.runtime, 'embedBootstrapper')
+  assert(!('offlineRuntime' in receipt), 'Standard receipt contains an offline Runtime')
+  const pin = JSON.parse(
+    await readFile(new URL('./windows-webview2-bootstrapper.json', import.meta.url), 'utf8'),
+  )
+  const bootstrapperName = new URL(pin.downloadUrl).pathname.split('/').at(-1)
+  const member = receipt.bootstrapper
+  assert(
+    member && [bootstrapperName, '$TEMP\\' + bootstrapperName].includes(member.member),
+    'Expected pinned bootstrapper member',
+  )
+  assert.equal(member.bytes, pin.bytes)
+  assert.equal(member.sha256, pin.sha256)
+  assert.equal(member.archiveSha256, receipt.installer.sha256)
+}
+
 export async function verifyCandidate(directory, sha, variant) {
   assert.match(sha, /^[a-f0-9]{40}$/)
   assert.ok(['windows-standard', 'windows-offline', 'linux-deb'].includes(variant))
@@ -11,7 +42,7 @@ export async function verifyCandidate(directory, sha, variant) {
   const stat = await lstat(manifestFile)
   assert.ok(stat.isFile() && !stat.isSymbolicLink() && stat.size <= 16384)
   const receipt = JSON.parse(await readFile(manifestFile, 'utf8'))
-  assert.equal(receipt.schema, 1)
+  await checkRuntimeReceipt(receipt)
   assert.equal(receipt.status, 'built-not-installed')
   assert.equal(receipt.sourceSha, sha)
   assert.equal(receipt.variant, variant)

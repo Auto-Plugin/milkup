@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$RuntimePath,
-    [string]$SignToolPath
+    [string]$SignToolPath,
+    [ValidateSet('offlineInstaller', 'embedBootstrapper')][string]$Mode = 'offlineInstaller'
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -109,7 +110,9 @@ $exitCode = 1
 try {
     if (-not $IsWindows) { throw 'Native Windows required' }
     $result.stage = 'input-pin'
-    $pin = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'windows-webview2-runtime.json') | ConvertFrom-Json
+    $pinFile = if ($Mode -eq 'embedBootstrapper') { 'windows-webview2-bootstrapper.json' } else { 'windows-webview2-runtime.json' }
+    $result.mode = $Mode
+    $pin = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot $pinFile) | ConvertFrom-Json
     if ($pin.sha256 -cnotmatch '^[a-f0-9]{64}$' -or $pin.bytes -isnot [long] -and $pin.bytes -isnot [int] -or $pin.bytes -le 0 -or $pin.bytes -gt 512MB) {
         throw 'Invalid checked-in runtime pin'
     }

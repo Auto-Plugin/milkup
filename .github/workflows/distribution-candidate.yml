@@ -95,11 +95,11 @@ jobs:
           $evidence = Join-Path $env:RUNNER_TEMP 'distribution-tools'
           New-Item -ItemType Directory -Path $evidence | Out-Null
           ./scripts/ci/prepare-windows-nsis-tools.ps1 -EvidenceDirectory $evidence
-      - name: Prepare the offline Windows archive inspector
-        if: matrix.variant == 'windows-offline'
+      - name: Prepare the Windows archive inspector
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tools = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'offline-archive-tools') -ErrorAction Stop
+          $tools = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'windows-archive-tools') -ErrorAction Stop
           $msi = Join-Path $tools.FullName '7z2606-x64.msi'
           Invoke-WebRequest 'https://www.7-zip.org/a/7z2606-x64.msi' -OutFile $msi
           if ((Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash -ne '6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f') { throw 'Unexpected 7-Zip MSI digest' }

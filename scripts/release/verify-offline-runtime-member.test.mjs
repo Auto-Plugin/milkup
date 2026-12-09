@@ -3,7 +3,10 @@ import { createHash } from 'node:crypto'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import {
+  bootstrapperName,
   offlineRuntimeMember,
+  windowsRuntimeMember,
+  verifyWindowsRuntimeMember,
   verifyOfflineRuntimeMember,
   verifyRuntimeStream,
 } from './verify-offline-runtime-member.mjs'
@@ -68,5 +71,30 @@ test('refuses absent or malformed expected identity before opening the extractor
   await assert.rejects(
     verifyOfflineRuntimeMember('relative.exe', '', { bytes, sha256: '0'.repeat(64) }),
     /canonical archive path/,
+  )
+})
+
+test('standard NSIS must contain exactly the pinned small bootstrapper and no full runtime', async () => {
+  const size = 1994464
+  const small = (member) => listing(member).replace(String(bytes), String(size))
+  for (const member of [bootstrapperName, '$TEMP\\' + bootstrapperName]) {
+    assert.equal(windowsRuntimeMember(small(member), size, 'embedBootstrapper'), member)
+  }
+  for (const wrong of [
+    listing(),
+    listing(name),
+    listing(bootstrapperName, bootstrapperName),
+    small('other\\' + bootstrapperName),
+    small(bootstrapperName.toUpperCase()),
+    listing(bootstrapperName, nested).replace(String(bytes), String(size)),
+    small(bootstrapperName).replace(String(size), '12345'),
+  ])
+    assert.throws(() => windowsRuntimeMember(wrong, size, 'embedBootstrapper'))
+  assert.throws(() =>
+    windowsRuntimeMember(listing(name, bootstrapperName), bytes, 'offlineInstaller'),
+  )
+  await assert.rejects(
+    verifyWindowsRuntimeMember('', '', { bytes }, 'embedBootstrapper'),
+    /bootstrapper size/,
   )
 })

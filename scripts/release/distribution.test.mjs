@@ -112,13 +112,16 @@ test('three native variants have explicit runtime policy and never auto-sign', (
   assert.equal(Object.keys(variants).length, 3)
   assert.equal(
     candidateConfig('windows-standard').bundle.windows.webviewInstallMode.type,
-    'downloadBootstrapper',
+    'embedBootstrapper',
   )
   assert.equal(
     candidateConfig('windows-offline').bundle.windows.webviewInstallMode.type,
     'offlineInstaller',
   )
-  assert.equal(candidateConfig('windows-offline').bundle.windows.nsis.installMode, 'currentUser')
+  for (const variant of ['windows-standard', 'windows-offline']) {
+    assert.equal(candidateConfig(variant).bundle.windows.nsis.installMode, 'currentUser')
+    assert.equal(candidateConfig(variant).bundle.useLocalToolsDir, true)
+  }
   assert.deepEqual(candidateConfig('linux-deb').bundle.targets, ['deb'])
   for (const variant of Object.keys(variants))
     assert.equal(candidateConfig(variant).bundle.createUpdaterArtifacts, false)

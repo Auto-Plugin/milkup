@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { createWriteStream } from 'node:fs'
+import { constants, createWriteStream } from 'node:fs'
 import { copyFile, cp, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { Transform } from 'node:stream'
@@ -9,7 +9,6 @@ import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import { verifyPinnedExtractor } from './in-app-probe/nsis-target-member-proof.mjs'
 
-const pinFile = new URL('./windows-webview2-runtime.json', import.meta.url)
 const verifyScript = fileURLToPath(new URL('./verify-microsoft-webview2.ps1', import.meta.url))
 const cacheTreeDigest = '1f99b4685d7e34745ca234d4d424de211c27aabe6a708b05b9e34bb28ade4131'
 
@@ -31,15 +30,14 @@ export async function resolveOfflineDownload(pin, fetchImpl = fetch) {
   return pin.downloadUrl
 }
 
-async function getRuntime(pin, destination) {
-  const input = process.env.MILKUP_WEBVIEW2_INSTALLER
+async function getRuntime(pin, destination, input) {
   if (input) {
     const stat = await lstat(input)
     assert.ok(
       stat.isFile() && stat.size === pin.bytes,
       'Expected the pinned Microsoft installer file',
     )
-    await copyFile(input, destination)
+    await copyFile(input, destination, constants.COPYFILE_EXCL)
     return 'local-file'
   }
   const response = await fetch(pin.downloadUrl, {
@@ -89,28 +87,37 @@ async function stageNsis(input, destination) {
   )
 }
 
-export async function prepareOfflineRuntime(output, targetDir) {
-  const pin = JSON.parse(await readFile(pinFile, 'utf8'))
+export async function prepareWindowsRuntime(output, targetDir, mode) {
+  assert(['embedBootstrapper', 'offlineInstaller'].includes(mode), 'Unknown Windows install mode')
+  const offline = mode === 'offlineInstaller'
+  const pinName = offline ? 'windows-webview2-runtime.json' : 'windows-webview2-bootstrapper.json'
+  const pin = JSON.parse(await readFile(new URL(pinName, import.meta.url), 'utf8'))
   const extractor =
     process.env.MILKUP_7Z_EXE || path.join(process.env.ProgramFiles, '7-Zip', '7z.exe')
   await verifyPinnedExtractor(extractor)
-  const downloadUrl = await resolveOfflineDownload(pin)
-  const segments = new URL(downloadUrl).pathname.split('/')
-  const [guid, name] = segments.slice(-2)
-  assert.match(guid, /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)
-  assert.equal(name, 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe')
   const tools = path.join(targetDir, '.tauri')
-  const cache = path.join(tools, 'x64', guid)
-  await mkdir(cache, { recursive: true })
-  const file = path.join(cache, name)
-  const origin = await getRuntime(pin, file)
+  let file = path.join(tools, 'MicrosoftEdgeWebview2Setup.exe')
+  if (offline) {
+    const downloadUrl = await resolveOfflineDownload(pin)
+    const [guid, name] = new URL(downloadUrl).pathname.split('/').slice(-2)
+    assert.match(guid, /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)
+    assert.equal(name, 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe')
+    file = path.join(tools, 'x64', guid, name)
+  }
+  await mkdir(path.dirname(file), { recursive: true })
+  const origin = await getRuntime(
+    pin,
+    file,
+    offline ? process.env.MILKUP_WEBVIEW2_INSTALLER : process.env.MILKUP_WEBVIEW2_BOOTSTRAPPER,
+  )
   const signature = JSON.parse(
     execFileSync(
       'pwsh.exe',
-      ['-NoProfile', '-NonInteractive', '-File', verifyScript, '-RuntimePath', file],
+      ['-NoProfile', '-NonInteractive', '-File', verifyScript, '-RuntimePath', file, '-Mode', mode],
       { encoding: 'utf8', windowsHide: true, timeout: 120_000 },
     ),
   )
+  assert.equal(signature.mode, mode, 'Wrong Microsoft input verifier mode')
   assert.equal(signature.verified, true, 'Microsoft runtime verifier did not attest success')
   assert.equal(signature.sha256, pin.sha256, 'Verified runtime differs from pin')
   assert.equal(signature.bytes, pin.bytes, 'Verified runtime size differs from pin')
@@ -129,8 +136,12 @@ export async function prepareOfflineRuntime(output, targetDir) {
     nsisSource: process.env.MILKUP_NSIS_DIR ? 'verified-cache' : 'tauri-pinned-tool-download',
   }
   await writeFile(
-    path.join(output, 'offline-runtime-input.json'),
+    path.join(output, offline ? 'offline-runtime-input.json' : 'bootstrapper-input.json'),
     JSON.stringify(evidence, null, 2) + '\n',
   )
   return { pin, extractor }
+}
+
+export function prepareOfflineRuntime(output, targetDir) {
+  return prepareWindowsRuntime(output, targetDir, 'offlineInstaller')
 }

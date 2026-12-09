@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, writeFile, rm, symlink } from 'node:fs/promises'
+import { mkdtemp, readFile, writeFile, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
@@ -53,4 +53,57 @@ test('installer receipt binds exact source, variant, file bytes, and local filen
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('embedded standard receipt binds the pinned member and outer installer; historical receipts remain readable', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'milkup-bootstrapper-receipt-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sourceSha = 'a'.repeat(40),
+    variant = 'windows-standard',
+    version = '2.0.0-beta.10'
+  const content = Buffer.from('synthetic archive receipt')
+  const sha256 = createHash('sha256').update(content).digest('hex')
+  const name = 'milkup-' + version + '-' + variant + '-' + sourceSha.slice(0, 12) + '.exe'
+  const pin = JSON.parse(
+    await readFile(new URL('./windows-webview2-bootstrapper.json', import.meta.url)),
+  )
+  const bootstrapper = {
+    member: '$TEMP\\MicrosoftEdgeWebview2Setup.exe',
+    bytes: pin.bytes,
+    sha256: pin.sha256,
+    archiveSha256: sha256,
+  }
+  const receipt = {
+    schema: 2,
+    status: 'built-not-installed',
+    sourceSha,
+    variant,
+    version,
+    signed: false,
+    releasePublished: false,
+    architecture: 'x86_64',
+    runtime: 'embedBootstrapper',
+    installer: { name, bytes: content.length, sha256 },
+    bootstrapper,
+  }
+  const check = async (data) => {
+    await writeFile(path.join(dir, 'manifest.json'), JSON.stringify(data))
+    return verifyCandidate(dir, sourceSha, variant)
+  }
+  await writeFile(path.join(dir, name), content)
+  assert.equal((await check(receipt)).bootstrapper.sha256, pin.sha256)
+  for (const invalid of [
+    { schema: 1 },
+    { runtime: 'downloadBootstrapper' },
+    { bootstrapper: null },
+    { offlineRuntime: {} },
+    { bootstrapper: { ...bootstrapper, member: 'MicrosoftEdgeWebView2RuntimeInstaller.exe' } },
+    { bootstrapper: { ...bootstrapper, bytes: pin.bytes + 1 } },
+    { bootstrapper: { ...bootstrapper, sha256: sha256 } },
+    { bootstrapper: { ...bootstrapper, archiveSha256: pin.sha256 } },
+  ])
+    await assert.rejects(check({ ...receipt, ...invalid }))
+  const legacy = { ...receipt, schema: 1, runtime: 'downloadBootstrapper' }
+  delete legacy.bootstrapper
+  assert.equal((await check(legacy)).runtime, 'downloadBootstrapper')
 })
