@@ -19,7 +19,7 @@ export interface ReleaseTransport {
     }) => void,
   ): Promise<void>
   cancel(token: number): Promise<void>
-  install(token: number): Promise<void>
+  install(token: number): Promise<void | 'cancelled'>
 }
 
 /** Host infrastructure shared by built-in Updates and scoped plugin capabilities.
@@ -31,7 +31,7 @@ export function createDesktopReleaseAdapter(options: {
   confirmInstall: (request: {
     version: string
     signal: AbortSignal
-    install: () => Promise<void>
+    install: () => Promise<void | 'cancelled'>
   }) => Promise<PluginReleaseInstallResult>
 }) {
   const abort = new AbortController()
@@ -167,7 +167,7 @@ export function createDesktopReleaseAdapter(options: {
             if (status.phase !== 'ready') throw Error('安装包尚未通过校验')
             installInvoked = true
             try {
-              await options.transport.install(current.token)
+              return await options.transport.install(current.token)
             } catch (error) {
               status = { ...status, phase: 'error', error: String(error) }
               throw error
@@ -236,7 +236,8 @@ export function nativeReleaseTransport(): ReleaseTransport {
     },
     async install(token) {
       const { invoke } = await import('@tauri-apps/api/core')
-      await invoke('install_application_update', { token })
+      const result = await invoke<'cancelled' | null>('install_application_update', { token })
+      return result ?? undefined
     },
   }
 }

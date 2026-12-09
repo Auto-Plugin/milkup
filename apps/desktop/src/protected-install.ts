@@ -23,7 +23,7 @@ export function createProtectedInstallGate(options: {
     request(request: {
       version: string
       signal: AbortSignal
-      install: () => Promise<void>
+      install: () => Promise<void | 'cancelled'>
     }): Promise<{ status: 'cancelled' | 'installing' }> {
       if (request.signal.aborted) return Promise.resolve({ status: 'cancelled' })
       if (pending || options.busy()) return Promise.reject(Error('请先完成当前文档操作'))
@@ -66,7 +66,11 @@ export function createProtectedInstallGate(options: {
                 await options.prepareDocument()
                 if (pending !== current || request.signal.aborted) return cancel()
                 committed = true
-                await request.install()
+                const outcome = await request.install()
+                if (outcome === 'cancelled') {
+                  committed = false
+                  return cancel()
+                }
                 cleanup()
                 resolve({ status: 'installing' })
               } catch (error) {

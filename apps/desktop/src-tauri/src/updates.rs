@@ -9,6 +9,9 @@ use tokio::sync::{watch, Mutex as AsyncMutex};
 const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const CHANNEL_CONFIG: &str = include_str!("../../../../release/update-channel.json");
 
+#[cfg(target_os = "linux")]
+#[path = "update_linux.rs"]
+mod linux;
 #[path = "update_pe.rs"]
 mod pe;
 #[path = "update_policy.rs"]
@@ -507,17 +510,29 @@ pub fn cancel_application_update(
     Ok(())
 }
 
+// Linux returns to the caller only when authorization is cancelled or installation
+// fails. Other platforms retain the original unit response for an accepted handoff.
+#[cfg(target_os = "linux")]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InstallReply {
+    Cancelled,
+}
+
+#[cfg(not(target_os = "linux"))]
+pub type InstallReply = ();
+
 #[tauri::command]
 pub async fn install_application_update(
     app: AppHandle,
     token: u64,
     service: State<'_, UpdateService>,
-) -> Result<(), String> {
+) -> Result<InstallReply, String> {
     let _operation = service
         .operation
         .try_lock()
         .map_err(|_| "更新操作正在进行")?;
-    let (update, bytes) = {
+    let (update, bytes, _download_epoch) = {
         let mut candidate = service.candidate.lock().map_err(|_| "更新状态不可用")?;
         if candidate.generation != token {
             return Err("版本信息已过期，请重新检查更新".into());
@@ -538,8 +553,25 @@ pub async fn install_application_update(
         if !update.has_verified_manifest() {
             return Err("更新元数据未通过签名绑定校验".into());
         }
-        (update, bytes)
+        (update, bytes, candidate.download_epoch)
     };
+    #[cfg(target_os = "linux")]
+    if let Some(package) = linux::SystemPackage::current() {
+        let outcome = tauri::async_runtime::spawn_blocking(move || package.install(&update, bytes))
+            .await
+            .map_err(|error| format!("安装任务失败：{error}"))??;
+        return match outcome {
+            linux::InstallExit::Installed => app.restart(),
+            linux::InstallExit::Cancelled(bytes) => {
+                let mut candidate = service.candidate.lock().map_err(|_| "更新状态不可用")?;
+                if candidate.generation != token || candidate.download_epoch != _download_epoch {
+                    return Err("安装已取消，更新包已撤销".into());
+                }
+                candidate.verified_bytes = Some(bytes);
+                Ok(InstallReply::Cancelled)
+            }
+        };
+    }
     // Windows NSIS starts the installer and exits here; /R relaunches the app.
     // The UI must finish the document-save gate before invoking this command.
     // No path or payload from the frontend is accepted by the installation API.

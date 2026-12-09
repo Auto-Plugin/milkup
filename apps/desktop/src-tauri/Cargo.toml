@@ -35,6 +35,9 @@ windows = { version = "=0.61.3", features = ["Win32_System_Com", "Win32_UI_Shell
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+base64 = "0.22"
+minisign-verify = "0.2.5"
+rustix = { version = "1.1", features = ["fs"] }
 gtk = "=0.18.2"
 webkit2gtk = { version = "=2.0.2", features = ["v2_40"] }
 soup = { package = "soup3", version = "=0.5.0" }
