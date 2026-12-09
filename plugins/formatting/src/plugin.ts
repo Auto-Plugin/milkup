@@ -148,6 +148,10 @@ export default definePlugin({
         controller?.cancel()
         return ''
       }
+      if (modalVisible || context.node?.visible === false || context.node?.documentEditable === false) {
+        toolbarSignature = ''
+        return ''
+      }
       // Older SDK declarations omit this host snapshot field; older hosts may
       // omit the value too, so keep their existing identity checks compatible.
       const saveLocationGeneration =
@@ -156,8 +160,7 @@ export default definePlugin({
         typeof context.node.saveLocationGeneration === 'number'
           ? context.node.saveLocationGeneration
           : undefined
-      // Toolbar height changes the viewport. Only editing context changes may
-      // invalidate its capture, or hiding it while loading feeds another load.
+      // Scrolling moves the host's overlay without changing its editing target.
       const signature = JSON.stringify([
         context.node?.documentId,
         context.node?.documentVersion,
@@ -166,15 +169,14 @@ export default definePlugin({
         context.node?.documentEditable,
         saveLocationGeneration,
       ])
-      if (!modalVisible && signature !== toolbarSignature) {
+      if (signature !== toolbarSignature) {
         toolbarSignature = signature
-        if (context.node?.documentEditable !== false) void controller?.load(context.node)
+        void controller?.load(context.node)
       }
       const state = stateFor(context)
       const snapshot = state.snapshot
       const matches =
         snapshot &&
-        context.node?.documentEditable !== false &&
         (context.node?.documentId === undefined ||
           snapshot.documentId === context.node.documentId) &&
         (context.node?.documentVersion === undefined ||
@@ -183,7 +185,7 @@ export default definePlugin({
           snapshot.saveLocationGeneration === saveLocationGeneration) &&
         (context.node?.selectionRevision === undefined ||
           snapshot.selectionRevision === context.node.selectionRevision)
-      return renderToolbar(matches ? state : { ...state, snapshot: undefined })
+      return matches ? renderToolbar(state) : ''
     },
     'formatting-context': (context: SdkPluginRendererContext) => {
       if (!syncDocument(context)) return ''
@@ -276,19 +278,19 @@ function tableDescription(state: State): string {
   return `${table.row === 0 ? '表头' : `第 ${table.row} 行`} · 第 ${table.column + 1} 列。${!table.withinCell ? '请先选择单元格以修改结构。' : '表头不能删除，至少保留两列。'}`
 }
 export function renderToolbar(state: State): SdkRendererOutput {
-  if (!state.snapshot?.table) return ''
+  const snapshot = state.snapshot
+  if (!snapshot?.table || snapshot.context?.complete === false) return ''
+  const operations = snapshot.table.withinCell
+    ? ['add-row', 'delete-row', 'add-column', 'delete-column', 'exit']
+    : ['select-cell', 'select-table']
   return group([
-    button('open', '格式', false),
-    button('bold', '粗体', state.busy, true, state.snapshot.id),
-    button('italic', '斜体', state.busy, true, state.snapshot.id),
     ...tableActions
-      .filter(([, , op]) =>
-        ['add-row', 'delete-row', 'add-column', 'delete-column', 'exit'].includes(op),
-      )
-      .map(([id, title, op]) =>
-        button(id, title, tableDisabled(state, op), true, state.snapshot?.id),
+      .filter(([, , operation]) => operations.includes(operation))
+      .map(([id, title, operation]) =>
+        button(id, title, tableDisabled(state, operation), true, snapshot.id),
       ),
-    ...(state.error ? [text('操作未完成，请打开“格式”查看详情。', 'alert')] : []),
+    button('open', '更多表格操作', false),
+    ...(state.error ? [text(state.error, 'alert')] : []),
   ])
 }
 export function renderModal(state: State): SdkRendererOutput {
