@@ -3191,6 +3191,7 @@ export function createDesktopPluginActions(
 export interface DesktopPluginManagerView {
   readonly selectedPluginId?: string
   readonly selectedFailurePath?: string
+  readonly selectedMenuPageId?: string
   readonly icons?: ReadonlyMap<string, string>
 }
 
@@ -3201,20 +3202,28 @@ export function renderDesktopPluginManager(
   const selected = state.records.find((record) => record.manifest.id === view.selectedPluginId)
   const failure = state.installFailures.find((item) => item.sourcePath === view.selectedFailurePath)
   const entry = state.catalogEntries?.find((item) => item.id === selected?.manifest.id)
+  const menuPage = state.contributions.ui.find(
+    (item) =>
+      item.slot === 'menu-page' &&
+      item.pluginId === selected?.manifest.id &&
+      item.id === view.selectedMenuPageId,
+  )
   const content = failure
     ? `<article class="plugin-card plugin-detail"><h4 id="plugin-detail-title" tabindex="-1">安装未完成</h4>${renderInstallFailure(failure)}<p>现有插件保持不变。请选择修正后的完整插件包重试。</p><button type="button" class="dialog-button" data-plugin-action="install">${iconSvg(PackagePlus)}选择插件包</button></article>`
-    : selected
-      ? renderPluginRecord(
-          selected,
-          view.icons?.get(selected.manifest.id),
-          entry,
-          state.bundledUpgradeOffers?.[selected.manifest.id],
-          state.mermaidRenderMode,
-        ) +
-        renderCandidate(entry) +
-        renderBundledUpgrade(state.bundledUpgradeOffers?.[selected.manifest.id]) +
-        renderPluginDetails(state, selected)
-      : `<div class="plugin-list">${state.records
+    : menuPage && selected?.enabled
+      ? `<header class="plugin-menu-page-heading" data-plugin-menu-page="${escapeHtml(menuPage.pluginId)}:${escapeHtml(menuPage.id)}"><h4 id="plugin-detail-title" tabindex="-1">${escapeHtml(menuPage.title)}</h4><span>${escapeHtml(selected.manifest.name)}</span></header>`
+      : selected
+        ? renderPluginRecord(
+            selected,
+            view.icons?.get(selected.manifest.id),
+            entry,
+            state.bundledUpgradeOffers?.[selected.manifest.id],
+            state.mermaidRenderMode,
+          ) +
+          renderCandidate(entry) +
+          renderBundledUpgrade(state.bundledUpgradeOffers?.[selected.manifest.id]) +
+          renderPluginDetails(state, selected)
+        : `<div class="plugin-list">${state.records
           .map((record) =>
             renderPluginCard(
               record,
@@ -3285,6 +3294,19 @@ function renderPluginLogo(name: string, icon?: string): string {
   return `<span class="plugin-logo" aria-hidden="true"><span>${escapeHtml(Array.from(name)[0] || '◇')}</span>${image}</span>`
 }
 
+export function desktopPluginCardCommands(
+  record: PluginRegistryRecord,
+  contributions: PluginContributionIndex,
+): readonly ActionDefinition[] {
+  if (!record.enabled) return []
+  const actions = new Set(record.manifest.contributes?.commands?.map((command) => command.action))
+  return [...new Map(
+    contributions.commands
+      .filter((command) => actions.has(command.id))
+      .map((command) => [command.id, command] as const),
+  ).values()]
+}
+
 function renderPluginCard(
   record: PluginRegistryRecord,
   icon: string | undefined,
@@ -3300,6 +3322,17 @@ function renderPluginCard(
     ? '已移除，等待清理'
     : unavailable || (record.enabled ? '已启用' : '未启用')
   const errors = [...new Set([...record.errors, ...(entry?.diagnostics ?? [])])]
+  const generation = entry?.pending?.generation ?? entry?.active
+  const grantManifest = bundledUpgrade ?? (generation
+    ? generation.approvedFingerprint !== generation.capabilityFingerprint && generation.manifest
+    : requiresApproval(record) && manifest)
+  const grantId = `plugin-card-grant-${id}`
+  let grant = ''
+  if (!record.enabled && !blocked && grantManifest) {
+    const permissions = grantManifest.permissions?.join(', ') || '无'
+    const origins = grantManifest.networkOrigins?.join(', ')
+    grant = `<span id="${grantId}" class="plugin-card-grant">开启将授权 ${escapeHtml(upgradeHostLabel(grantManifest))} · 权限：${escapeHtml(permissions)}${origins ? ` · 网络：${escapeHtml(origins)}` : ''}</span>`
+  }
   const views = record.enabled
     ? [
         ...new Map(
@@ -3313,24 +3346,18 @@ function renderPluginCard(
         ).values(),
       ]
     : []
-  const commandIds = new Set(manifest.contributes?.commands?.map((command) => command.id))
-  const commands = record.enabled
-    ? [
-        ...new Map(
-          contributions.commands
-            .filter((command) => commandIds.has(command.id))
-            .map((command) => [command.id, command]),
-        ).values(),
-      ]
-    : []
+  const commands = desktopPluginCardCommands(record, contributions)
   const panelButtons = views
     .map(
       (view) =>
-        `<button type="button" class="dialog-button plugin-panel-action" data-plugin-action="open-ui" data-plugin-id="${id}" data-plugin-ui-id="${escapeHtml(view.id)}" title="打开 ${escapeHtml(view.title)}">${iconSvg(Settings2)}<span>${escapeHtml(view.title)}</span></button>`,
+        `<button type="button" class="dialog-button plugin-panel-action" data-plugin-action="${view.slot === 'menu-page' ? 'menu-page' : 'open-ui'}" data-plugin-id="${id}" data-plugin-ui-id="${escapeHtml(view.id)}" title="打开 ${escapeHtml(view.title)}">${iconSvg(Settings2)}<span>${escapeHtml(view.title)}</span></button>`,
     )
     .join('')
-  const more = `<details class="plugin-card-more" data-plugin-card-more="${id}"><summary class="dialog-button" data-plugin-card-more-trigger="${id}" aria-label="${escapeHtml(manifest.name)} 更多操作" title="更多操作">${iconSvg(Ellipsis)}<span>更多</span></summary><div class="plugin-card-menu" aria-label="${escapeHtml(manifest.name)} 操作">${record.enabled ? `<button type="button" class="dialog-button" data-plugin-action="reload" data-plugin-id="${id}">${iconSvg(RotateCw)}重新加载</button>` : ''}<button type="button" class="dialog-button" data-plugin-action="export" data-plugin-id="${id}">${iconSvg(Download)}导出插件</button>${commands.map((command) => `<button type="button" class="dialog-button" data-plugin-action="command" data-plugin-command="${escapeHtml(command.id)}" data-plugin-id="${id}">${iconSvg(Terminal)}<span>${escapeHtml(command.title)}</span></button>`).join('')}<button type="button" class="dialog-button warning" data-plugin-action="remove" data-plugin-id="${id}">${iconSvg(Trash2)}${entry?.tombstone ? '重试清理' : '移除插件'}</button></div></details>`
-  return `<article class="plugin-card plugin-summary-card" data-plugin-id="${id}">${renderPluginLogo(manifest.name, icon)}<div class="plugin-card-copy"><span class="plugin-card-title">${escapeHtml(manifest.name)}</span><span class="plugin-card-installed-version">${escapeHtml(manifest.version)} · 插件版本</span><span class="plugin-card-description">${escapeHtml(manifest.description || '暂无描述')}</span><span class="plugin-card-status" data-enabled="${record.enabled}">${escapeHtml(status)}</span>${bundledUpgrade ? `<span class="plugin-card-update">随应用新版 ${escapeHtml(bundledUpgrade.version)} · ${upgradeHostLabel(bundledUpgrade)} · 下次开启时应用</span>${bundledUpgrade.description ? `<span class="plugin-card-description">${escapeHtml(bundledUpgrade.description)}</span>` : ''}` : entry?.pending ? `<span class="plugin-card-update">${escapeHtml(entry.pending.generation.manifest.version)} · 下次开启时应用</span>` : ''}${errors.length ? `<span class="plugin-card-error" role="status">操作未完成，请查看详情中的诊断</span>` : ''}</div><button type="button" class="plugin-enable-switch" role="switch" aria-checked="${record.enabled}" aria-label="${escapeHtml(manifest.name)} 启用" data-plugin-action="toggle" data-plugin-id="${id}" ${blocked ? 'disabled' : ''} title="${escapeHtml(blocked ? status : record.enabled ? '关闭插件' : '开启插件')}"><span aria-hidden="true"></span></button><div class="plugin-card-actions">${panelButtons}<button type="button" class="dialog-button" data-plugin-action="details" data-plugin-id="${id}" aria-label="${escapeHtml(manifest.name)} 详情">${iconSvg(Info)}详情</button>${more}</div></article>`
+  const commandGroup = commands.length
+    ? `<div class="plugin-card-command-group" role="group" aria-label="插件命令">${commands.map((command) => `<button type="button" class="dialog-button" data-plugin-action="command" data-plugin-command="${escapeHtml(command.id)}" data-plugin-id="${id}">${iconSvg(Terminal)}<span>${escapeHtml(command.title)}</span></button>`).join('')}</div>`
+    : ''
+  const more = `<details class="plugin-card-more" name="plugin-card-more" data-plugin-card-more="${id}"><summary class="dialog-button" data-plugin-card-more-trigger="${id}" aria-label="${escapeHtml(manifest.name)} 更多操作" title="更多操作">${iconSvg(Ellipsis)}<span>更多</span></summary><div class="plugin-card-menu" aria-label="${escapeHtml(manifest.name)} 操作">${record.enabled ? `<button type="button" class="dialog-button" data-plugin-action="reload" data-plugin-id="${id}">${iconSvg(RotateCw)}重新加载</button>` : ''}<button type="button" class="dialog-button" data-plugin-action="export" data-plugin-id="${id}">${iconSvg(Download)}导出插件</button>${commandGroup}<button type="button" class="dialog-button warning" data-plugin-action="remove" data-plugin-id="${id}">${iconSvg(Trash2)}${entry?.tombstone ? '重试清理' : '移除插件'}</button></div></details>`
+  return `<article class="plugin-card plugin-summary-card" data-plugin-id="${id}">${renderPluginLogo(manifest.name, icon)}<div class="plugin-card-copy"><span class="plugin-card-title">${escapeHtml(manifest.name)}</span><span class="plugin-card-installed-version">${escapeHtml(manifest.version)} · 插件版本</span><span class="plugin-card-description">${escapeHtml(manifest.description || '暂无描述')}</span><span class="plugin-card-status" data-enabled="${record.enabled}">${escapeHtml(status)}</span>${grant}${bundledUpgrade ? `<span class="plugin-card-update">随应用新版 ${escapeHtml(bundledUpgrade.version)} · ${upgradeHostLabel(bundledUpgrade)} · 下次开启时应用</span>${bundledUpgrade.description ? `<span class="plugin-card-description">${escapeHtml(bundledUpgrade.description)}</span>` : ''}` : entry?.pending ? `<span class="plugin-card-update">${escapeHtml(entry.pending.generation.manifest.version)} · 下次开启时应用</span>` : ''}${errors.length ? `<span class="plugin-card-error" role="status">操作未完成，请查看详情中的诊断</span>` : ''}</div><button type="button" class="plugin-enable-switch" role="switch" aria-checked="${record.enabled}"${grant ? ` aria-describedby="${grantId}"` : ''} aria-label="${escapeHtml(manifest.name)} 启用" data-plugin-action="toggle" data-plugin-id="${id}" ${blocked ? 'disabled' : ''} title="${escapeHtml(blocked ? status : record.enabled ? '关闭插件' : '开启插件')}"><span aria-hidden="true"></span></button><div class="plugin-card-actions">${panelButtons}<button type="button" class="dialog-button" data-plugin-action="details" data-plugin-id="${id}" aria-label="${escapeHtml(manifest.name)} 详情">${iconSvg(Info)}详情</button>${more}</div></article>`
 }
 
 function renderPluginDetails(
@@ -3338,7 +3365,7 @@ function renderPluginDetails(
   record: PluginRegistryRecord,
 ): string {
   const id = record.manifest.id
-  const commandIds = new Set(record.manifest.contributes?.commands?.map((command) => command.id))
+  const commandIds = new Set(record.manifest.contributes?.commands?.map((command) => command.action))
   const contributions: PluginContributionIndex = {
     ...state.contributions,
     commands: state.contributions.commands.filter((command) => commandIds.has(command.id)),

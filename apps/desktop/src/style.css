@@ -2800,6 +2800,18 @@ textarea {
 .plugin-card-status[data-enabled='true'] {
   color: var(--accent-strong);
 }
+.plugin-card-grant,
+.plugin-menu-page-heading {
+  overflow-wrap: anywhere;
+}
+.plugin-card-grant,
+.plugin-menu-page-heading > span {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.plugin-menu-page-heading h4 {
+  margin: 0 0 4px;
+}
 .plugin-card-error {
   color: var(--danger);
   font-size: 12px;
@@ -2835,6 +2847,12 @@ textarea {
   border-radius: 10px;
   background: var(--panel-bg);
   box-shadow: 0 8px 24px #0002;
+}
+.plugin-card-command-group {
+  display: grid;
+  gap: 3px;
+  padding-block: 4px;
+  border-block: 1px solid var(--border);
 }
 .plugin-card-menu .dialog-button {
   justify-content: flex-start;

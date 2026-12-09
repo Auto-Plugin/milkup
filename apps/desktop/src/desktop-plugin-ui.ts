@@ -127,6 +127,8 @@ export class DesktopPluginUiController {
         readonly originalEvent: Event
       }
     | undefined
+  private selectedMenuPage: string | undefined
+  private menuPageCloseTimer: ReturnType<typeof setTimeout> | undefined
   private readonly openModals = new Set<string>()
   private readonly modalReturnFocus = new Map<string, HTMLElement>()
   private syncSequence = 0
@@ -154,6 +156,26 @@ export class DesktopPluginUiController {
         : undefined
   }
 
+  selectMenuPage(key: string | undefined): void {
+    if (this.selectedMenuPage === key) return
+    this.selectedMenuPage = key
+    this.lastSyncSignature = ''
+    clearTimeout(this.menuPageCloseTimer)
+    this.menuPageCloseTimer = undefined
+    const slot = this.root.querySelector<HTMLElement>('[data-plugin-slot="menu-page"]')
+    if (slot) slot.hidden = key === undefined
+    if (key === undefined) {
+      // A page can request host details. Let its navigation reply complete
+      // before disposing the renderer that made the request.
+      this.menuPageCloseTimer = setTimeout(() => {
+        this.menuPageCloseTimer = undefined
+        void this.sync(this.documentId)
+      }, 0)
+    } else {
+      void this.sync(this.documentId)
+    }
+  }
+
   async sync(documentId: string): Promise<void> {
     const documentChanged = this.documentId !== documentId
     this.documentId = documentId
@@ -170,7 +192,10 @@ export class DesktopPluginUiController {
     const desired = new Map(
       this.runtime
         .contributions()
-        .ui.filter((view) => view.slot !== 'modal' || this.openModals.has(uiKey(view)))
+        .ui.filter((view) => {
+          if (view.slot === 'menu-page') return uiKey(view) === this.selectedMenuPage
+          return view.slot !== 'modal' || this.openModals.has(uiKey(view))
+        })
         .map((contribution) => [
           uiKey(contribution),
           {
@@ -223,6 +248,7 @@ export class DesktopPluginUiController {
       if (executionGeneration !== this.runtime.generation?.(contribution.pluginId)) return
       // A modal may be closed while an earlier view is still rendering.
       if (contribution.slot === 'modal' && !this.openModals.has(key)) continue
+      if (contribution.slot === 'menu-page' && this.selectedMenuPage !== key) continue
       const mount = this.mounts.get(key)
 
       if (mount) await this.updateMount(mount)
@@ -344,6 +370,9 @@ export class DesktopPluginUiController {
     this.viewportUpdatePending = false
     this.documentToolbar?.dispose()
     const disposing = [...this.mounts].map(([key, mount]) => this.disposeMount(key, mount))
+    clearTimeout(this.menuPageCloseTimer)
+    this.menuPageCloseTimer = undefined
+    this.selectedMenuPage = undefined
     this.openModals.clear()
     this.modalReturnFocus.clear()
     await Promise.all([...disposing, ...this.disposals.values()])
@@ -356,6 +385,8 @@ export class DesktopPluginUiController {
   private isCurrentMount(mount: MountedPluginUi): boolean {
     return (
       this.mounts.get(uiKey(mount.contribution)) === mount &&
+      (mount.contribution.slot !== 'menu-page' ||
+        uiKey(mount.contribution) === this.selectedMenuPage) &&
       this.isCurrentGeneration(mount) &&
       (mount.contribution.scope !== 'document' || mount.documentId === this.documentId)
     )

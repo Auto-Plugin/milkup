@@ -194,6 +194,7 @@ import { iconSvg } from './icons'
 import { createDesktopLargeTextFileService } from './large-file-service'
 import {
   createDesktopPluginActions,
+  desktopPluginCardCommands,
   DesktopPluginManager,
   resolvePluginEntryPath,
   type DesktopPluginManifestHost,
@@ -2145,6 +2146,7 @@ async function toggleDesktopPlugin(pluginId: string): Promise<void> {
   }
   const record = desktopPluginManager.state().records.find((item) => item.manifest.id === pluginId)
   if (!record) return
+  const generation = desktopPluginManager.documentRendererGeneration(pluginId)
   pendingPluginToggles.add(pluginId)
   renderPluginManager()
   try {
@@ -2152,6 +2154,14 @@ async function toggleDesktopPlugin(pluginId: string): Promise<void> {
     else await desktopPluginManager.enableFromUserIntent(pluginId)
     refreshPluginContributionsInViews()
   } catch (error) {
+    // Revocation can complete even if later cleanup fails.
+    const current = desktopPluginManager.state().records.find((item) => item.manifest.id === pluginId)
+    if (
+      current?.enabled !== record.enabled ||
+      desktopPluginManager.documentRendererGeneration(pluginId) !== generation
+    ) {
+      refreshPluginContributionsInViews()
+    }
     importantNotice = true
     notice = `插件切换失败：${getErrorMessage(error)}`
     renderSession()
@@ -2187,11 +2197,19 @@ appRoot.querySelector<HTMLElement>('[data-plugin-manager]')?.addEventListener('c
     case 'export':
       runDesktopAction('plugin.export', { pluginId })
       break
-    case 'command':
-      if (button.dataset.pluginCommand) {
-        runDesktopAction(button.dataset.pluginCommand, {}, event)
+    case 'command': {
+      const command = button.dataset.pluginCommand
+      const state = desktopPluginManager.state()
+      const record = state.records.find((item) => item.manifest.id === pluginId)
+      if (
+        record &&
+        command &&
+        desktopPluginCardCommands(record, state.contributions).some((item) => item.id === command)
+      ) {
+        runDesktopAction(command, {}, event)
       }
       break
+    }
     case 'open-ui':
       if (pluginId && button.dataset.pluginUiId) {
         void desktopPluginUi.open(pluginId, button.dataset.pluginUiId)
@@ -4555,6 +4573,7 @@ function renderPluginManager(): void {
     target,
     { ...desktopPluginManager.state(), mermaidRenderMode: mermaidRenderSettings.get() },
     loadDesktopPluginIcon,
+    (key) => desktopPluginUi.selectMenuPage(key),
   )
   for (const button of Array.from(
     target.querySelectorAll<HTMLButtonElement>('[data-plugin-action="toggle"]'),

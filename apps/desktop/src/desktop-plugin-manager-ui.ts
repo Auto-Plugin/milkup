@@ -12,10 +12,11 @@ export function renderDesktopPluginManagerElement(
   target: HTMLElement,
   state: DesktopPluginManagerState,
   loadIcon?: PluginIconLoader,
+  selectMenuPage?: (key: string | undefined) => void,
 ): void {
   let view = views.get(target)
   if (!view) {
-    view = new DesktopPluginManagerView(target, loadIcon)
+    view = new DesktopPluginManagerView(target, loadIcon, selectMenuPage)
     views.set(target, view)
   }
   view.render(state)
@@ -41,12 +42,16 @@ class DesktopPluginManagerView {
   private selectedPluginId: string | undefined
   private selectedFailurePath: string | undefined
   private returnPluginId: string | undefined
+  private selectedMenuPageId: string | undefined
+  private returnMenuPageId: string | undefined
+  private displayedMenuPage: string | undefined
   private readonly icons = new Map<string, string>()
   private readonly iconRequests = new Map<string, string>()
 
   constructor(
     private readonly target: HTMLElement,
     private readonly loadIcon?: PluginIconLoader,
+    private readonly selectMenuPage?: (key: string | undefined) => void,
   ) {
     target.addEventListener('click', (event) => {
       const button =
@@ -58,12 +63,14 @@ class DesktopPluginManagerView {
         this.selectedFailurePath = button.dataset.pluginSource
         this.paint()
         this.focusHeading()
+      } else if (
+        button?.dataset.pluginAction === 'menu-page' &&
+        button.dataset.pluginId &&
+        button.dataset.pluginUiId
+      ) {
+        this.openDetail(button.dataset.pluginId, button.dataset.pluginUiId)
       } else if (button?.dataset.pluginAction === 'details' && button.dataset.pluginId) {
-        this.selectedFailurePath = undefined
-        this.selectedPluginId = button.dataset.pluginId
-        this.returnPluginId = button.dataset.pluginId
-        this.paint()
-        this.focusHeading()
+        this.openDetail(button.dataset.pluginId)
       } else if (button?.dataset.pluginAction === 'back') {
         this.back()
       }
@@ -88,7 +95,7 @@ class DesktopPluginManagerView {
           event.key !== 'Escape' ||
           event.isComposing ||
           (!this.selectedPluginId && !this.selectedFailurePath) ||
-          !target.contains(event.target as Node) ||
+          !this.containsFocus(event.target as Node) ||
           target.getClientRects().length === 0
         )
           return
@@ -125,8 +132,15 @@ class DesktopPluginManagerView {
       }) ?? []
     state = { ...state, records: [...ordered, ...records.values()] }
     const active = this.target.ownerDocument.activeElement
-    const focused =
-      active instanceof HTMLElement && this.target.contains(active) ? active : undefined
+    const focused = active instanceof HTMLElement && this.containsFocus(active) ? active : undefined
+    const pageRemoved =
+      this.selectedMenuPageId !== undefined &&
+      !state.contributions.ui.some(
+        (view) =>
+          view.slot === 'menu-page' &&
+          view.pluginId === this.selectedPluginId &&
+          view.id === this.selectedMenuPageId,
+      )
     const previousIndex =
       previous?.records.findIndex((record) => record.manifest.id === this.selectedPluginId) ?? -1
     const removed =
@@ -164,7 +178,8 @@ class DesktopPluginManagerView {
       this.selectedFailurePath = undefined
       this.selectedPluginId = navigateToCandidate.id
       this.returnPluginId = navigateToCandidate.id
-    } else if (removed) {
+    } else if (removed || pageRemoved) {
+      this.selectedMenuPageId = undefined
       this.selectedPluginId = undefined
       this.returnPluginId =
         state.records[Math.min(previousIndex, state.records.length - 1)]?.manifest.id
@@ -176,7 +191,7 @@ class DesktopPluginManagerView {
     this.refreshIcons(state)
     this.paint()
     if ((added || navigateToFailure || navigateToCandidate) && focused) this.focusHeading()
-    else if (removed && focused) this.focusCard()
+    else if ((removed || pageRemoved) && focused) this.focusCard()
     else if (focused && this.target.ownerDocument.activeElement !== focused) {
       const replacement = Array.from(
         this.target.querySelectorAll<HTMLElement>(
@@ -198,9 +213,18 @@ class DesktopPluginManagerView {
     }
   }
 
-  openDetail(pluginId: string): void {
+  openDetail(pluginId: string, menuPageId?: string): void {
     if (!this.state?.records.some((record) => record.manifest.id === pluginId))
       throw new Error('Unknown plugin detail')
+    if (
+      menuPageId !== undefined &&
+      !this.state.contributions.ui.some(
+        (view) => view.pluginId === pluginId && view.id === menuPageId && view.slot === 'menu-page',
+      )
+    )
+      return
+    this.selectedMenuPageId = menuPageId
+    this.returnMenuPageId = menuPageId
     this.selectedFailurePath = undefined
     this.selectedPluginId = pluginId
     this.returnPluginId = pluginId
@@ -212,13 +236,26 @@ class DesktopPluginManagerView {
     const template = this.target.ownerDocument.createElement('template')
     template.innerHTML = renderDesktopPluginManager(this.state, {
       ...(this.selectedPluginId ? { selectedPluginId: this.selectedPluginId } : {}),
+      ...(this.selectedMenuPageId ? { selectedMenuPageId: this.selectedMenuPageId } : {}),
       icons: this.icons,
       ...(this.selectedFailurePath ? { selectedFailurePath: this.selectedFailurePath } : {}),
     })
     reconcileChildren(this.target, template.content)
+    const page = this.target.querySelector<HTMLElement>('[data-plugin-menu-page]')?.dataset
+      .pluginMenuPage
+    if (page !== this.displayedMenuPage) {
+      this.displayedMenuPage = page
+      this.selectMenuPage?.(page)
+    }
+  }
+
+  private containsFocus(node: Node): boolean {
+    const slot = this.target.parentElement?.querySelector('[data-plugin-slot="menu-page"]')
+    return this.target.contains(node) || (this.selectedMenuPageId !== undefined && !!slot?.contains(node))
   }
 
   private back(): void {
+    this.selectedMenuPageId = undefined
     this.selectedPluginId = undefined
     this.selectedFailurePath = undefined
     this.paint()
@@ -230,6 +267,13 @@ class DesktopPluginManagerView {
   }
 
   private focusCard(preventScroll = false): void {
+    const panelButton = Array.from(
+      this.target.querySelectorAll<HTMLButtonElement>('[data-plugin-action="menu-page"]'),
+    ).find(
+      (button) =>
+        button.dataset.pluginId === this.returnPluginId &&
+        button.dataset.pluginUiId === this.returnMenuPageId,
+    )
     const cards = Array.from(
       this.target.querySelectorAll<HTMLButtonElement>(
         '[data-plugin-action="details"], [data-plugin-action="failure-details"]',
@@ -237,6 +281,7 @@ class DesktopPluginManagerView {
     )
     const card = cards.find((element) => element.dataset.pluginId === this.returnPluginId)
     ;(
+      panelButton ??
       card ??
       cards[0] ??
       this.target.querySelector<HTMLButtonElement>('[data-plugin-action="install"]')
