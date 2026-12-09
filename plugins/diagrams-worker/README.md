@@ -32,6 +32,6 @@ pnpm build
 node scripts/verify-external.mjs /absolute/milkup-plugin-sdk-0.3.8.tgz /tmp/diagrams-worker-external
 ```
 
-独立构建仅依赖本目录和公开 SDK，最终 ESM 包没有运行时 imports 或新增依赖。`dist/milkup.diagrams-1.3.0.milkup-plugin` 包含 manifest、单文件入口、许可与来源记录。平台库存明确选择本归档，不能把旧 DOM manifest 改写为 Worker，也不能以插件 ID 绕过平台门禁。
+独立构建使用目录内的 `vendor/plugin-sdk-0.3.6.tgz`。此包取自 Milkup 提交 `633a6d7910f9fa44b9fa89628967e6b7105071ec` 的 `packages/plugin-sdk`，包含包清单、README、公开 JavaScript 入口与类型声明，清单中的 workspace 开发依赖采用该提交的实际版本。最终 ESM 包没有运行时 imports 或新增依赖。`dist/milkup.diagrams-1.3.0.milkup-plugin` 包含 manifest、单文件入口、许可与来源记录。平台库存明确选择本归档，不能把旧 DOM manifest 改写为 Worker，也不能以插件 ID 绕过平台门禁。
 
 桌面 staging 会使用 `scripts/package-seals.mjs` 计算与 Rust catalog 一致的 manifest/content SHA-256，并与 `apps/desktop/src/reviewed-mermaid-package.ts` 的固定审查值比较。manifest、代码或资源发生任何变化都会停止 staging；构建脚本不会自动更新授权值。修改固定值需重新审查包和相应验证证据。

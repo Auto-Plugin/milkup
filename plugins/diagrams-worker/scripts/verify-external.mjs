@@ -11,7 +11,7 @@ if (packageManifest.version !== plugin.version) throw new Error('Plugin/package 
 const sdk = process.argv[2] && (await realpath(resolve(process.argv[2])))
 if (!sdk || !sdk.endsWith('.tgz'))
   throw new Error(
-    `Usage: node scripts/verify-external.mjs /absolute/milkup-plugin-sdk-${packageManifest.devDependencies['@milkup/plugin-sdk']}.tgz external-directory`,
+    'Usage: node scripts/verify-external.mjs /absolute/public-plugin-sdk.tgz external-directory',
   )
 if (!process.argv[3]) throw new Error('An external verification directory is required')
 const output = resolve(process.argv[3])

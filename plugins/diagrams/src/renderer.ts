@@ -12,11 +12,29 @@ import {
   readSuccessMemo,
 } from './success-memo'
 
-// Preparation waits for installed fonts but never parses a document. The
-// independent native host owns activation and execution deadlines.
-export async function prepareRenderer(): Promise<void> {
+// Registration is synchronous. Only a request that measures a diagram needs fonts.
+export function prepareRenderer(): void {
   clearSuccessMemo()
-  await document.fonts.ready
+}
+
+async function waitForLocalFonts(signal: AbortSignal): Promise<void> {
+  const fonts = document.fonts
+  if (!fonts || fonts.status !== 'loading') return
+  await new Promise<void>((resolve, reject) => {
+    const abort = () => reject(new Error('Diagram rendering cancelled'))
+    signal.addEventListener('abort', abort, { once: true })
+    fonts.ready.then(
+      () => {
+        signal.removeEventListener('abort', abort)
+        resolve()
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', abort)
+        reject(error)
+      },
+    )
+  })
+  cancelled(signal)
 }
 
 const messages = {
@@ -113,6 +131,8 @@ export const renderDocuments: SdkDocumentRenderer = async (request, { signal }) 
         } else if (input.length > 50_000) {
           fragment = errorFragment(block.from, block.to, source, messages['limit-exceeded'])
         } else {
+          await waitForLocalFonts(signal)
+          cancelled(signal)
           container = document.createElement('div')
           container.style.width = `${request.width}px`
           document.body.append(container)
