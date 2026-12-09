@@ -606,7 +606,11 @@ Section WebView2
           DetailPrint "$(webview2InstallSuccess)"
         ${Else}
           DetailPrint "$(webview2InstallError)"
-          Abort "$(webview2AbortError)"
+          !if "${INSTALLWEBVIEW2MODE}" == "embedBootstrapper"
+            Abort "WebView2 setup failed (exit code $1). The standard installer needs internet access. Check your connection and retry, or use the ${PRODUCTNAME} offline installer."
+          !else
+            Abort "$(webview2AbortError)"
+          !endif
         ${EndIf}
       webview2_done:
     ${EndIf}
