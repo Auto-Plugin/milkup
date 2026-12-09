@@ -48,12 +48,42 @@ fn valid_theme_leaf(value: &str) -> bool {
         })
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ThemeMode {
+    Light,
+    Dark,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct ThemeSelection {
+    name: String,
+    leaf: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Record {
     version: u8,
     name: String,
     leaf: String,
+    // Omit absent overrides to preserve the serialized bytes hashed by v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    light: Option<ThemeSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dark: Option<ThemeSelection>,
+}
+impl Default for Record {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            name: "系统默认主题".into(),
+            leaf: DEFAULT.into(),
+            light: None,
+            dark: None,
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,8 +93,20 @@ struct Envelope {
 }
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
+pub struct ThemeVariant {
+    name: String,
+    path: String,
+    text: Option<String>,
+}
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct ThemeSnapshot {
     pub revision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light: Option<ThemeVariant>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dark: Option<ThemeVariant>,
     pub name: String,
     pub text: Option<String>,
     pub path: String,
@@ -153,11 +195,28 @@ impl Store {
         if r.version != 1
             || !valid_name(&r.name)
             || !valid_leaf
+            || [r.light.as_ref(), r.dark.as_ref()].into_iter().flatten().any(|selection| {
+                !valid_name(&selection.name) || !valid_theme_leaf(&selection.leaf)
+            })
             || envelope.sha256 != digest(&serde_json::to_vec(&r).map_err(error)?)
         {
             return Err(error("主题选择记录校验失败，原字节已保留"));
         }
         Ok(Some(r))
+    }
+    fn read_variant(&self, selected: &ThemeSelection, warning: &mut Option<String>) -> ThemeVariant {
+        let text = match self.dir.read(&selected.leaf, MAX_CSS).and_then(css_text) {
+            Ok(css) => Some(css),
+            Err(e) => {
+                add_warning(warning, &format!("无法读取主题「{}」：{e}", selected.name));
+                None
+            }
+        };
+        ThemeVariant {
+            name: selected.name.clone(),
+            path: self.root.join(&selected.leaf).to_string_lossy().into_owned(),
+            text,
+        }
     }
     pub fn snapshot(&self) -> Result<ThemeSnapshot> {
         let bytes = self.bytes()?;
@@ -185,7 +244,11 @@ impl Store {
                 }
             }
         };
+        let light = record.as_ref().and_then(|r| r.light.as_ref()).map(|s| self.read_variant(s, &mut warning));
+        let dark = record.as_ref().and_then(|r| r.dark.as_ref()).map(|s| self.read_variant(s, &mut warning));
         Ok(ThemeSnapshot {
+            light,
+            dark,
             revision: Self::current_revision(bytes.as_deref()),
             name: record
                 .as_ref()
@@ -236,8 +299,17 @@ impl Store {
         }
         self.snapshot()
     }
+    #[cfg(test)]
     pub fn commit(&self, input: CandidateCommit) -> Result<ThemeSnapshot> {
+        self.commit_for_mode(input, None)
+    }
+    pub(crate) fn commit_for_mode(&self, input: CandidateCommit, mode: Option<ThemeMode>) -> Result<ThemeSnapshot> {
         let previous = self.check_revision(&input.expected_revision)?;
+        let mut record = if mode.is_some() {
+            Self::decode(previous.as_deref())?.unwrap_or_default()
+        } else {
+            Record::default()
+        };
         if !valid_digest(&input.expected_digest) {
             return Err(error("无效的主题内容摘要"));
         }
@@ -274,32 +346,36 @@ impl Store {
             self.budget()?;
             self.dir.create(&leaf, candidate.text.as_bytes())?;
         }
-        self.publish(
-            previous.as_deref(),
-            Record {
-                version: 1,
-                name: candidate.name,
-                leaf,
-            },
-        )
+        let selected = ThemeSelection { name: candidate.name, leaf };
+        match mode {
+            Some(ThemeMode::Light) => record.light = Some(selected),
+            Some(ThemeMode::Dark) => record.dark = Some(selected),
+            None => {
+                record.name = selected.name;
+                record.leaf = selected.leaf;
+            }
+        }
+        self.publish(previous.as_deref(), record)
     }
     pub fn reset(&self, expected_revision: &str) -> Result<ThemeSnapshot> {
         let previous = self.check_revision(expected_revision)?;
-        self.publish(
-            previous.as_deref(),
-            Record {
-                version: 1,
-                name: "系统默认主题".into(),
-                leaf: DEFAULT.into(),
-            },
-        )
+        self.publish(previous.as_deref(), Record::default())
     }
+    #[cfg(test)]
     pub fn open_path(&self, expected_revision: &str) -> Result<PathBuf> {
+        self.open_path_for_mode(expected_revision, None)
+    }
+    pub(crate) fn open_path_for_mode(&self, expected_revision: &str, mode: Option<ThemeMode>) -> Result<PathBuf> {
         let bytes = self.check_revision(expected_revision)?;
         // Corrupt selection is not authority to open a path. Default recovery is
         // available through an explicit reset and keeps the corrupt bytes.
-        let record = Self::decode(bytes.as_deref())?;
-        let leaf = record.as_ref().map(|v| v.leaf.as_str()).unwrap_or(DEFAULT);
+        let record = Self::decode(bytes.as_deref())?.unwrap_or_default();
+        let variant = match mode {
+            Some(ThemeMode::Light) => record.light.as_ref(),
+            Some(ThemeMode::Dark) => record.dark.as_ref(),
+            None => None,
+        };
+        let leaf = variant.map_or(record.leaf.as_str(), |v| v.leaf.as_str());
         // Validate the exact bounded ordinary leaf before requesting OS handling.
         self.dir.read(leaf, MAX_CSS)?;
         Ok(self.root.join(leaf))

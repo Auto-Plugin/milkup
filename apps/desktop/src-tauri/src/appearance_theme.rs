@@ -1,6 +1,6 @@
 //! Desktop-only wrappers for raw theme storage. No plugin RPC exposes these commands.
 use crate::appearance_theme_store::{
-    candidate_from_file, CandidateCommit, Store, ThemeCandidate, ThemeSnapshot,
+    candidate_from_file, CandidateCommit, Store, ThemeCandidate, ThemeMode, ThemeSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ pub(crate) struct CommitCandidate {
     path: String,
     expected_digest: String,
     expected_revision: String,
+    mode: Option<ThemeMode>,
 }
 #[derive(Serialize)]
 pub(crate) struct OpenRequested {
@@ -66,11 +67,14 @@ pub(crate) fn appearance_theme_commit_candidate(
 ) -> Result<ThemeSnapshot> {
     {
         let candidate = read_candidate(Path::new(&input.path))?;
-        Store::open(&app_root(&app)?)?.commit(CandidateCommit {
-            candidate,
-            expected_digest: input.expected_digest,
-            expected_revision: input.expected_revision,
-        })
+        Store::open(&app_root(&app)?)?.commit_for_mode(
+            CandidateCommit {
+                candidate,
+                expected_digest: input.expected_digest,
+                expected_revision: input.expected_revision,
+            },
+            input.mode,
+        )
     }
 }
 #[tauri::command]
@@ -84,9 +88,10 @@ pub(crate) fn appearance_theme_reset(
 pub(crate) fn appearance_theme_open_current(
     app: tauri::AppHandle,
     expected_revision: String,
+    mode: Option<ThemeMode>,
 ) -> Result<OpenRequested> {
     let store = Store::open(&app_root(&app)?)?;
-    let path = store.open_path(&expected_revision)?;
+    let path = store.open_path_for_mode(&expected_revision, mode)?;
     request_open(&path)?;
     Ok(OpenRequested {
         status: "requested",

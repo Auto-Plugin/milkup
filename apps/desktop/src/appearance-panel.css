@@ -47,8 +47,10 @@
 .theme-preview iframe {
   position: absolute;
   inset: 0;
-  width: 210px;
-  height: 119px;
+  width: 600px;
+  height: 340px;
+  transform: scale(.35);
+  transform-origin: top left;
   border: 0;
   pointer-events: none;
   background: transparent;
@@ -68,6 +70,25 @@
   display: flex;
   gap: 12px;
   align-items: baseline;
+}
+.theme-style-row .theme-import-actions,
+.theme-import-actions label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.theme-import-actions label {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+.theme-import-actions select {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  background-color: var(--panel-bg);
+  font: inherit;
 }
 .theme-style-row strong {
   font-size: 14px;

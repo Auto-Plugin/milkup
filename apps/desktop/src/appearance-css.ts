@@ -386,7 +386,9 @@ function selector(tokens: Token[]): string[] {
 export function compileThemeCss(
   source: string,
   supports: (property: string, value: string) => boolean,
+  target?: { mode: 'light' | 'dark'; dedicated: boolean },
 ): CompiledThemeCss {
+  const targetMode = target?.mode
   const tokens = tokenize(source)
   let at = 0
   let count = 0
@@ -431,7 +433,6 @@ export function compileThemeCss(
       const ownMode = root ? ((root[1] ?? root[2]) as Mode) : undefined
       if (ownMode && mode && ownMode !== mode) error('浅深模式条件互相冲突。')
       const effectiveMode = ownMode ?? mode
-      const prefix = effectiveMode ? `:root[data-theme="${effectiveMode}"]` : ':root'
       const parsedSelectors = root ? [] : selector(head)
       const editorRoot =
         parsedSelectors.length > 0 &&
@@ -445,10 +446,22 @@ export function compileThemeCss(
         supports,
         dependencyModes[effectiveMode ?? 'all'],
       )
-      if (root) output.push(`${prefix}{${values}}`)
-      else {
+      // Validate the entire source even when emitting just one side of a theme.
+      if (targetMode && effectiveMode && effectiveMode !== targetMode) continue
+      const scope = effectiveMode ?? targetMode
+      const prefix = scope ? `:root[data-theme="${scope}"]` : ':root'
+      if (root) {
+        // Explicit mode rules still outrank common variables from this same file.
+        // A shared file projected onto its remaining mode keeps its original specificity.
+        let rootSelector = prefix
+        if (target?.dedicated && effectiveMode) rootSelector += '[data-theme]'
+        if (target && !target.dedicated && !effectiveMode)
+          rootSelector = `:root:where([data-theme="${target.mode}"])`
+        output.push(`${rootSelector}{${values}}`)
+      } else {
+        const ancestor = effectiveMode ? `${prefix} ` : targetMode ? `:where(${prefix}) ` : ''
         const selectors = parsedSelectors.map(
-          (s) => `${effectiveMode ? `${prefix} ` : ''}${s}:where(.milkup-editor, .milkup-editor *)`,
+          (s) => `${ancestor}${s}:where(.milkup-editor, .milkup-editor *)`,
         )
         output.push(`${selectors.join(',')}{${values}}`)
       }
@@ -480,5 +493,5 @@ export function compileThemeCss(
     }
     for (const name of dependencies.keys()) visit(name)
   }
-  return { css: output.join('\n'), ruleCount: count }
+  return { css: output.join('\n'), ruleCount: output.length }
 }
