@@ -1032,6 +1032,14 @@ pub(crate) fn protect_output_destination(
         if document.path == path {
             return Err("Output cannot replace an open document".into());
         }
+        #[cfg(target_os = "macos")]
+        if let (Some(first), Some(second)) = (document.path.file_name(), path.file_name()) {
+            if identity(&document.parent.file)? == identity(_parent)?
+                && crate::output::macos::same_file_name(first, second)?
+            {
+                return Err("Output cannot replace an open document path, even if absent".into());
+            }
+        }
         #[cfg(windows)]
         if let (Some(first), Some(second)) = (document.path.file_name(), path.file_name()) {
             if crate::workspace::windows_same_file_name(first, second)?

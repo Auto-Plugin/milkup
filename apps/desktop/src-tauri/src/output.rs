@@ -16,6 +16,9 @@ use std::{
 #[cfg(target_os = "linux")]
 #[path = "output_linux.rs"]
 mod linux;
+#[cfg(target_os = "macos")]
+#[path = "output_macos.rs"]
+pub(crate) mod macos;
 #[cfg(windows)]
 #[path = "output_windows.rs"]
 mod windows;
@@ -255,11 +258,15 @@ async fn output_choose_target_inner(job_id: String, title: String) -> Result<Opt
         {
             linux::choose_target(&worker, title)
         }
+        #[cfg(target_os = "macos")]
+        {
+            macos::choose_target(&worker, title)
+        }
         #[cfg(windows)]
         {
             windows::choose_target(&worker, title)
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = (worker, title);
             Err("Native output selection is not available on this platform".into())
@@ -402,11 +409,15 @@ fn render(
     {
         linux::render(job, html, page_size, landscape)
     }
+    #[cfg(target_os = "macos")]
+    {
+        macos::render(job, html, page_size, landscape)
+    }
     #[cfg(windows)]
     {
         windows::render(job, html, page_size, landscape)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (job, html, page_size, landscape);
         Err("Native PDF and printing are not available on this platform".into())
@@ -524,6 +535,18 @@ impl Target {
             if source == self.path {
                 return Err("Output cannot replace the source document".into());
             }
+            #[cfg(target_os = "macos")]
+            if macos::same_file_name(
+                source.file_name().ok_or("Source has no filename")?,
+                self.name.as_ref(),
+            )? {
+                let (parent, _guards) = crate::workspace::open_absolute_directory(
+                    source.parent().ok_or("Source has no parent")?,
+                )?;
+                if identity(&parent)? == identity(&self.directory)? {
+                    return Err("Output cannot replace the source document path, even if absent".into());
+                }
+            }
             #[cfg(windows)]
             if crate::workspace::windows_same_file_name(
                 source.file_name().ok_or("Source has no filename")?,
@@ -573,7 +596,7 @@ impl Target {
         job.active()?;
         self.verify(job.source.as_deref())?;
         job.protect_target(self)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::os::fd::{AsRawFd, FromRawFd};
             let name = std::ffi::CString::new(self.name.as_str()).map_err(error)?;
@@ -599,7 +622,12 @@ impl Target {
             }
             let mut temp = unsafe { File::from_raw_fd(fd) };
             let result = (|| {
+                #[cfg(target_os = "macos")]
+                if self.initial.is_some() {
+                    macos::copy_security(&self.open()?, &temp)?;
+                }
                 temp.write_all(bytes).map_err(error)?;
+                #[cfg(target_os = "linux")]
                 if let Some(permissions) = &self.permissions {
                     temp.set_permissions(permissions.clone()).map_err(error)?;
                 }
@@ -610,12 +638,14 @@ impl Target {
                 job.protect_target(self)?;
                 // Recheck immediately before rename, matching document-save's
                 // existing external-writer boundary. New targets use NOREPLACE.
+                #[cfg(target_os = "linux")]
                 let flags = if self.initial.is_none() {
                     libc::RENAME_NOREPLACE
                 } else {
                     0
                 };
-                if unsafe {
+                #[cfg(target_os = "linux")]
+                let renamed = unsafe {
                     libc::renameat2(
                         self.directory.as_raw_fd(),
                         temp_name.as_ptr(),
@@ -623,8 +653,20 @@ impl Target {
                         name.as_ptr(),
                         flags,
                     )
-                } != 0
-                {
+                };
+                #[cfg(target_os = "macos")]
+                job.active()?;
+                #[cfg(target_os = "macos")]
+                let renamed = unsafe {
+                    libc::renameatx_np(
+                        self.directory.as_raw_fd(),
+                        temp_name.as_ptr(),
+                        self.directory.as_raw_fd(),
+                        name.as_ptr(),
+                        if self.initial.is_none() { libc::RENAME_EXCL } else { 0 },
+                    )
+                };
+                if renamed != 0 {
                     return Err(error(std::io::Error::last_os_error()));
                 }
                 // Publication is committed. A directory fsync failure must not
@@ -646,7 +688,7 @@ impl Target {
         {
             windows::publish(self, job, bytes)
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             Err("Atomic output publication is not available on this platform".into())
         }
@@ -670,6 +712,10 @@ pub fn run_helper_if_requested() -> bool {
     {
         linux::run_guarded();
     }
+    #[cfg(target_os = "macos")]
+    {
+        macos::run_helper();
+    }
     #[cfg(windows)]
     {
         windows::run_helper();
@@ -677,7 +723,7 @@ pub fn run_helper_if_requested() -> bool {
     true
 }
 
-#[cfg(all(test, not(target_os = "linux")))]
+#[cfg(all(test, not(any(target_os = "linux", target_os = "macos"))))]
 mod unsupported_platform_tests {
     use super::*;
 

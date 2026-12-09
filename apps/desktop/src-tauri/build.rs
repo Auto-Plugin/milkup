@@ -1,4 +1,15 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        cc::Build::new()
+            .file("src/output_macos_native.m")
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("milkup_macos_output");
+        println!("cargo:rerun-if-changed=src/output_macos_native.m");
+        for framework in ["AppKit", "Foundation", "WebKit", "ApplicationServices", "CoreGraphics"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+    }
     build_dom_guard();
     println!("cargo:rerun-if-changed=../../../package.json");
     println!("cargo:rerun-if-changed=../package.json");
