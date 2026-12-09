@@ -233,14 +233,28 @@ it.each([
   }
 })
 
-it('places the persistent Mermaid strategy only in diagrams plugin details', () => {
-  const diagrams = { ...record, manifest: { ...record.manifest, id: 'milkup.diagrams' } }
-  const model = { ...state(), records: [diagrams, record], mermaidRenderMode: 'source' as const }
-  expect(renderDesktopPluginManager(model)).not.toContain('data-mermaid-render-mode')
-  const details = renderDesktopPluginManager(model, { selectedPluginId: 'milkup.diagrams' })
-  expect(details).toContain('<option value="source" selected>源码</option>')
-  expect(details).toContain('Mermaid 渲染策略')
-  expect(renderDesktopPluginManager(model, { selectedPluginId: record.manifest.id })).not.toContain(
-    'data-mermaid-render-mode',
-  )
-})
+it.each(['source', 'preview', 'live'] as const)(
+  'keeps the plugin list and details independent of the legacy Mermaid mode %s',
+  (mermaidRenderMode) => {
+    const diagrams = { ...record, manifest: { ...record.manifest, id: 'milkup.diagrams' } }
+    const base = { ...state(), records: [diagrams, record] }
+    const model = { ...base, mermaidRenderMode }
+    const list = renderDesktopPluginManager(model)
+    expect(list).toContain('data-plugin-card-more="milkup.diagrams"')
+    expect(list).toEqual(renderDesktopPluginManager(base))
+    expect(list).not.toMatch(/data-mermaid-(?:render|fence)-mode/)
+
+    for (const plugin of [diagrams, record]) {
+      const options = { selectedPluginId: plugin.manifest.id }
+      const details = renderDesktopPluginManager(model, options)
+      expect(details).toContain('id="plugin-detail-title"')
+      expect(details).toContain(
+        'data-plugin-action="export" data-plugin-id="' + plugin.manifest.id + '"',
+      )
+      expect(details).toEqual(renderDesktopPluginManager(base, options))
+      expect(details).not.toMatch(
+        /data-mermaid-(?:render|fence)-mode|Mermaid 渲染策略|<option value="(?:source|preview|live)"/,
+      )
+    }
+  },
+)
