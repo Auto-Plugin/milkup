@@ -37,6 +37,7 @@ import { bundledPluginPaths, readBundledPlugin } from './bundled-plugin-catalog'
 import { createRecoveryController, type RecoveryRecord, type RecoveryStatus } from './recovery'
 import { createRecoveryUi } from './recovery-ui'
 import { createMarkdownClipboardPayload } from '@milkup/export'
+import { desktopCopyPayload, writeDesktopClipboardItem } from './desktop-clipboard'
 import { createDesktopReleaseAdapter, nativeReleaseTransport } from './plugin-release-service'
 import { createApplicationUpdatesController } from './application-updates'
 import { renderApplicationUpdates } from './application-updates-ui'
@@ -776,13 +777,19 @@ function captureHostContextSnapshot(): HostContextSnapshot | undefined {
   const current = getDesktopEditingCurrent()
   if (!current) return undefined
   const history = largeDocumentPreview?.editSession ?? state.history
-  return { ...current, canUndo: history.canUndo, canRedo: history.canRedo }
+  return {
+    ...current,
+    viewMode: session.viewMode,
+    canUndo: history.canUndo,
+    canRedo: history.canRedo,
+  }
 }
 
 function isHostContextSnapshotCurrent(expected: HostContextSnapshot): boolean {
   const current = getDesktopEditingCurrent()
   return Boolean(
     current &&
+    session.viewMode === expected.viewMode &&
     current.identity === expected.identity &&
     current.source === expected.source &&
     current.documentId === expected.documentId &&
@@ -1842,18 +1849,16 @@ const hostContextActions = createHostContextActions({
   editing: hostContextEditing.adapter,
   captureSnapshot: captureHostContextSnapshot,
   isCurrent: isHostContextSnapshotCurrent,
+  copyPayload: (snapshot) => {
+    const active = sourceView ?? view
+    if (active && snapshot.viewMode === 'live')
+      return desktopCopyPayload(active, snapshot.selection.main, true)
+  },
   clipboard: {
     readText: () => navigator.clipboard.readText(),
     writeText: (text) => navigator.clipboard.writeText(text),
     ...(typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write
-      ? {
-          writeTextDeferred: (text: Promise<string>) =>
-            navigator.clipboard.write([
-              new ClipboardItem({
-                'text/plain': text.then((value) => new Blob([value], { type: 'text/plain' })),
-              }),
-            ]),
-        }
+      ? { writeTextDeferred: writeDesktopClipboardItem }
       : {}),
   },
   selectAll: selectAllFromHostContext,
@@ -1920,6 +1925,8 @@ const editorContextMenu = new EditorContextMenu(
       items: (snapshot) => hostContextActions.items(snapshot),
       isCurrent: isHostContextSnapshotCurrent,
       execute: (id, snapshot, event, signal) => {
+        if (id === 'host.copy' && !event?.isTrusted)
+          throw new HostContextActionError('clipboard-write')
         const menu = appRoot.querySelector<HTMLElement>('[data-editor-context-menu]')!
         const ownedFocus = menu.contains(document.activeElement)
         return hostContextActions.run(id, snapshot, event, signal ? { signal } : {}).then(() => {
@@ -2454,6 +2461,25 @@ globalThis.addEventListener(
 )
 
 bindEditorViewClipboard(view)
+editorRoot.addEventListener(
+  'copy',
+  (event) => {
+    const active = sourceView ?? view
+    if (!active || !event.clipboardData || event.defaultPrevented) return
+    if (active instanceof SourceDocumentView) {
+      if (!(event.target instanceof Node && active.dom.contains(event.target))) return
+    } else if (event.target !== active.inputDOM) return
+
+    const range =
+      active instanceof SourceDocumentView ? active.selection.main : active.state.selection.main
+    const payload = desktopCopyPayload(active, range, session.viewMode === 'live')
+    if (!payload) return
+    event.clipboardData.setData('text/plain', payload.text)
+    event.preventDefault()
+    if (payload.html !== undefined) event.clipboardData.setData('text/html', payload.html)
+  },
+  true,
+)
 editorRoot.addEventListener('keyup', schedulePluginUiViewportUpdate)
 editorRoot.addEventListener('pointerup', schedulePluginUiViewportUpdate)
 
@@ -2701,12 +2727,6 @@ editorRoot.addEventListener(
 )
 
 function bindEditorViewClipboard(editorView: EditorView): void {
-  editorView.inputDOM.addEventListener('copy', (event) => {
-    if (copySelectionToClipboard(event)) {
-      event.preventDefault()
-    }
-  })
-
   editorView.inputDOM.addEventListener('cut', (event) => {
     if (isDocumentReadonly()) {
       event.preventDefault()

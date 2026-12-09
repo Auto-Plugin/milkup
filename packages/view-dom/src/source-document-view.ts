@@ -132,6 +132,7 @@ interface RenderedSourceWindow {
   readonly lines: readonly HTMLElement[]
   readonly sourceWindow: DocumentLineWindow
   readonly tableStarts?: readonly number[]
+  readonly clipboardBlocks?: readonly SyntaxNode[]
   readonly presentationRange?: { readonly fromLine: number; readonly toLine: number }
 }
 
@@ -184,6 +185,7 @@ export class SourceDocumentView {
     Promise<MarkdownWindowParseResult | undefined>
   >()
   private tableStarts: readonly number[] = []
+  private renderedClipboardBlocks: readonly SyntaxNode[] = []
   private mode: ViewMode
   private requestedEditable: boolean
   private get editable(): boolean {
@@ -765,6 +767,15 @@ export class SourceDocumentView {
     return this.currentSource
   }
 
+  /** Synchronous context for native copy events. Only a committed render owns
+   * these absolute syntax ranges and the matching source bytes. */
+  get clipboardSource() {
+    const window = this.renderedSourceWindow
+    if (this.destroyed || !window || this.renderedDocumentVersion !== this.currentSource.version)
+      return undefined
+    return { from: window.from, text: window.text, blocks: this.renderedClipboardBlocks }
+  }
+
   get visibleLineRange(): { readonly fromLine: number; readonly toLine: number } {
     const geometry = this.scrollGeometry()
     const scrollTop = geometry.compressed
@@ -794,6 +805,7 @@ export class SourceDocumentView {
     this.sourceWindowCacheLength = 0
     this.renderedSourceWindow = undefined
     this.tableStarts = []
+    this.renderedClipboardBlocks = []
     this.cancelMarkdownWarmup()
     this.markdownCache.clear()
     this.cursorPosition = clamp(
@@ -1107,6 +1119,7 @@ export class SourceDocumentView {
     this.renderedSourceWindow = rendered.sourceWindow
     this.renderedDocumentVersion = renderVersion
     this.tableStarts = rendered.tableStarts ?? []
+    this.renderedClipboardBlocks = rendered.clipboardBlocks ?? []
     const lineHeight = this.getLineHeight()
     const focusedTask =
       this.ownerDocument.activeElement instanceof HTMLElement &&
@@ -1430,6 +1443,9 @@ export class SourceDocumentView {
       request.toLine + this.markdownContextLines,
     )
     let parsed = await this.parseLiveWindow(fromLine, toLine)
+    // parseLiveWindow has resolved whole table boundaries and fenced-code context.
+    // A subsequent presentation-only fence read can cover a different window.
+    const clipboardBlocks = parsed.root.children ?? []
     const current = () =>
       !this.destroyed &&
       this.mode !== 'source' &&
@@ -1486,6 +1502,7 @@ export class SourceDocumentView {
           ),
       ),
       sourceWindow: parsed.window,
+      clipboardBlocks,
       tableStarts: blocks.filter((node) => node.type === 'table').map((node) => node.from),
       ...(renderedFrom !== request.fromLine || renderedTo !== request.toLine
         ? { presentationRange: { fromLine: renderedFrom, toLine: renderedTo } }

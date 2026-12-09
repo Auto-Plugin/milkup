@@ -33,10 +33,12 @@ import {
   Undo2,
   type IconNode,
 } from 'lucide'
+import type { ViewMode } from '@milkup/view-dom'
 import type { DesktopEditingCurrent } from './editing-service'
 import type { HostContextMenuItem } from './editor-context-menu'
 
 export interface HostContextSnapshot extends DesktopEditingCurrent {
+  readonly viewMode?: ViewMode
   readonly canUndo: boolean
   readonly canRedo: boolean
 }
@@ -47,12 +49,13 @@ export interface HostContextActionsOptions {
   readonly editing: PluginEditingBrokerAdapter
   captureSnapshot(): HostContextSnapshot | undefined
   isCurrent(snapshot: HostContextSnapshot): boolean
+  copyPayload?(snapshot: HostContextSnapshot): Readonly<{ text: string; html?: string }> | undefined
   readonly clipboard: {
     readText(): Promise<string>
     writeText(text: string): Promise<void>
     /** Optional ClipboardItem writer: starts the platform write synchronously
      * in the invocation gesture, while the bounded source read is pending. */
-    writeTextDeferred?(text: Promise<string>): Promise<void>
+    writeTextDeferred?(text: Promise<string>, html?: string): Promise<void>
   }
   /** Must use the active source-view queue and revalidate before committing.
    * Whole-document selection must not materialize a windowed document. */
@@ -267,18 +270,29 @@ export function createHostContextActions(options: HostContextActionsOptions) {
       const insertion = id.startsWith('host.insert.') ? id.slice('host.insert.'.length) : undefined
       const extent =
         insertion && insertion !== 'link' && insertion !== 'image' ? 'lines' : 'selection'
+      const copy =
+        id === 'host.copy' &&
+        options.clipboard.writeTextDeferred &&
+        selection.to - selection.from <= MAX_TEXT
+          ? options.copyPayload?.(snapshot)
+          : undefined
       const captured = options.editing.capture({ extent }, { signal })
       let clipboardWrite: Promise<void> | undefined
       if ((id === 'host.copy' || id === 'host.cut') && options.clipboard.writeTextDeferred) {
-        const text = captured.then((snapshot) => {
+        const text = captured.then((lease) => {
           guard()
-          return snapshot.text
+          if (copy?.html !== undefined && copy.text !== lease.text)
+            throw new HostContextActionError('stale')
+          return lease.text
         })
         // Some implementations reject immediately or never consume the item.
         // Keep both rejections observed while preserving the original failures.
         void text.catch(() => undefined)
         try {
-          clipboardWrite = options.clipboard.writeTextDeferred(text)
+          clipboardWrite =
+            copy?.html === undefined
+              ? options.clipboard.writeTextDeferred(text)
+              : options.clipboard.writeTextDeferred(text, copy.html)
         } catch (error) {
           clipboardWrite = Promise.reject(error)
         }
@@ -293,6 +307,7 @@ export function createHostContextActions(options: HostContextActionsOptions) {
           await abortable(clipboardWrite ?? options.clipboard.writeText(lease.text), signal)
         } catch (error) {
           if (signal.aborted) throw new HostContextActionError('aborted')
+          if (error instanceof HostContextActionError) throw error
           throw new HostContextActionError('clipboard-write', { cause: error })
         }
         if (id === 'host.copy') return

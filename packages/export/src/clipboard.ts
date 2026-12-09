@@ -1,13 +1,27 @@
-import { parseMarkdown } from '@milkup/markdown'
+import { parseMarkdown, type SourceRange } from '@milkup/markdown'
 import { renderMarkdownDocumentHtml } from './markdown-html'
 
 /** Keep Markdown byte-for-byte for plain destinations; enrich valid live tables. */
 export function createMarkdownClipboardPayload(
   source: string,
   richTables: boolean,
+  /** Complete table ranges in selection-relative coordinates, when the editor
+   * has document context for this copy. */
+  selectedTables?: readonly SourceRange[],
 ): Readonly<{ text: string; html?: string }> {
-  if (!richTables || !parseMarkdown(source).root.children?.some((node) => node.type === 'table'))
+  if (!richTables) return { text: source }
+  const tables = parseMarkdown(source).root.children?.filter((node) => node.type === 'table') ?? []
+  if (!tables.length) return { text: source }
+  if (
+    selectedTables &&
+    (tables.length !== selectedTables.length ||
+      tables.some((table, index) => {
+        const expected = selectedTables[index]
+        return !expected || table.from !== expected.from || table.to !== expected.to
+      }))
+  ) {
     return { text: source }
+  }
   const html = renderMarkdownDocumentHtml(source, {
     resolveUrl: (url) => {
       const compact = url.replace(/[\u0000-\u0020\u007f]/g, '')
