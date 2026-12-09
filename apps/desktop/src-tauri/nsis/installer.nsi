@@ -543,20 +543,91 @@ Section EarlyChecks
 
 SectionEnd
 
-Section WebView2
-  ; Check if Webview2 is already installed and skip this section
-  ${If} ${RunningX64}
-    ReadRegStr $4 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
-  ${Else}
-    ReadRegStr $4 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
-  ${EndIf}
-  ${If} $4 == ""
-  ${OrIf} $4 == "0.0.0.0"
-    ReadRegStr $4 HKCU "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
-  ${EndIf}
+; Keep only four decimal components with at least one nonzero digit. Check
+; characters without converting components to integers (or accepting signs).
+Function ValidateWebView2Version
+  StrLen $0 $4
+  System::Call 'shlwapi::StrSpnW(w r4, w "0123456789.") i.r1'
+  StrCmp $1 $0 0 invalid_version
+  StrCpy $0 0 ; character index
+  StrCpy $1 0 ; separators
+  StrCpy $2 0 ; current component has digits
+  StrCpy $3 0 ; version has a nonzero digit
+  next_character:
+    StrCpy $5 $4 1 $0
+    StrCmp $5 "" end_of_version
+    StrCmp $5 "." separator
+    StrCpy $2 1
+    StrCmp $5 "0" advance
+    StrCpy $3 1
+    Goto advance
+  separator:
+    StrCmp $2 0 invalid_version
+    IntOp $1 $1 + 1
+    StrCpy $2 0
+  advance:
+    IntOp $0 $0 + 1
+    Goto next_character
+  end_of_version:
+    StrCmp $1 3 0 invalid_version
+    StrCmp $2 1 0 invalid_version
+    StrCmp $3 1 valid_version
+  invalid_version:
+    StrCpy $4 ""
+  valid_version:
+FunctionEnd
 
+; $0 = predefined hive, $1 = RegGetValueW type/view flags, $4 = result.
+; Read type, byte length and data together. Exclude embedded NUL/trailing data.
+!define /math WEBVIEW2_PV_BYTES ${NSIS_MAX_STRLEN} * 2
+Function ReadWebView2Version
+  System::Call 'advapi32::RegGetValueW(p r0, w "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}", w "pv", i r1, *i .r2, w .r4, *i ${WEBVIEW2_PV_BYTES} r3) i.r0'
+  StrCmp $0 0 0 invalid_registration
+  StrCmp $2 1 0 invalid_registration ; REG_SZ
+  StrLen $5 $4
+  IntOp $5 $5 + 1
+  IntOp $5 $5 * 2
+  StrCmp $5 $3 0 invalid_registration
+  Call ValidateWebView2Version
+  Return
+  invalid_registration:
+    StrCpy $4 ""
+FunctionEnd
+
+; Preserve all caller registers except $4 (valid machine/user pv, or empty).
+Function GetWebView2Version
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $5
+  StrCpy $0 0x80000002 ; HKEY_LOCAL_MACHINE
+  StrCpy $1 0x10020002 ; RRF_NOEXPAND | RRF_SUBKEY_WOW6432KEY | RRF_RT_REG_SZ
+  Call ReadWebView2Version
+  StrCmp $4 "" 0 lookup_done
+  StrCpy $0 0x80000001 ; HKEY_CURRENT_USER
+  StrCpy $1 0x10000002 ; natural view of the NSIS process
+  !if "${ARCH}" == "x64"
+    ${If} ${RunningX64}
+      StrCpy $1 0x10010002 ; RRF_SUBKEY_WOW6464KEY, as in SetContext
+    ${EndIf}
+  !else if "${ARCH}" == "arm64"
+    ${If} ${RunningX64}
+      StrCpy $1 0x10010002
+    ${EndIf}
+  !endif
+  Call ReadWebView2Version
+  lookup_done:
+  Pop $5
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+Section WebView2
+  Call GetWebView2Version
   ${If} $4 == ""
-  ${OrIf} $4 == "0.0.0.0"
     ; Webview2 installation
     ;
     ; Skip if updating
@@ -578,7 +649,11 @@ Section WebView2
 
       !if "${INSTALLWEBVIEW2MODE}" == "embedBootstrapper"
         Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
+        ClearErrors
         File "/oname=$TEMP\MicrosoftEdgeWebview2Setup.exe" "${WEBVIEW2BOOTSTRAPPERPATH}"
+        ${If} ${Errors}
+          Abort "Could not extract the Microsoft WebView2 installer to the temporary folder. Check available space and retry."
+        ${EndIf}
         DetailPrint "$(installingWebview2)"
         StrCpy $6 "$TEMP\MicrosoftEdgeWebview2Setup.exe"
         Goto install_webview2
@@ -586,7 +661,11 @@ Section WebView2
 
       !if "${INSTALLWEBVIEW2MODE}" == "offlineInstaller"
         Delete "$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe"
+        ClearErrors
         File "/oname=$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe" "${WEBVIEW2INSTALLERPATH}"
+        ${If} ${Errors}
+          Abort "Could not extract the Microsoft WebView2 installer to the temporary folder. Check available space and retry."
+        ${EndIf}
         DetailPrint "$(installingWebview2)"
         StrCpy $6 "$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe"
         Goto install_webview2
@@ -603,6 +682,10 @@ Section WebView2
           DetailPrint 'Could not start the WebView2 installer "$6".'
           Abort "$(webview2AbortError)"
         ${ElseIf} $1 = 0
+          Call GetWebView2Version
+          ${If} $4 == ""
+            Abort "WebView2 setup returned success, but no valid Microsoft Edge WebView2 Runtime version is registered. Repair or reinstall the Runtime, then retry ${PRODUCTNAME} setup."
+          ${EndIf}
           DetailPrint "$(webview2InstallSuccess)"
         ${Else}
           DetailPrint "$(webview2InstallError)"
