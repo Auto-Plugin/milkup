@@ -106,11 +106,14 @@ export async function installedOutlineRegression(app, work, checkpoint) {
   })
   await app.click(more)
   await closeMenu()
-  if ((await attr('[data-sidebar-toggle]', 'aria-pressed')) !== 'true')
-    await app.click('[data-sidebar-toggle]')
-  const expand = panel + ' .plugin-ui-panel-toggle'
-  await app.visible(expand)
-  if ((await attr(expand, 'aria-expanded')) === 'false') await app.click(expand)
+  async function openOutlinePanel() {
+    if ((await attr('[data-sidebar-toggle]', 'aria-pressed')) !== 'true')
+      await app.click('[data-sidebar-toggle]')
+    const expand = panel + ' .plugin-ui-panel-toggle'
+    await app.visible(expand)
+    if ((await attr(expand, 'aria-expanded')) === 'false') await app.click(expand)
+  }
+  await openOutlinePanel()
   const titles = () =>
     app.execute(
       'return [...document.querySelectorAll(arguments[0]+" .plugin-list-item")].map(e=>[e.textContent, e.closest("[aria-level]")?.getAttribute("aria-level")])',
@@ -144,6 +147,41 @@ export async function installedOutlineRegression(app, work, checkpoint) {
     titles: await titles(),
     cursor: (await app.state()).cursor,
   })
+  const documentId = () =>
+    app.execute('return document.querySelector(\'[data-stat="document-id"]\')?.textContent')
+  const expectTitles = (expected, label) =>
+    app.until(async () => JSON.stringify(await titles()) === JSON.stringify(expected), label)
+  const firstDocument = await documentId()
+  await editFocus()
+  await app.keys('n', true)
+  await app.until(async () => (await documentId()) !== firstDocument, 'second document opened')
+  const secondDocument = await documentId()
+  await app.keys('1', true)
+  await editFocus()
+  await app.keys('# Parent\uE007### Child')
+  await expectTitles([['Parent', '1'], ['Child', '3']], 'added headings replace previous document')
+  await app.click(panel + ' [aria-level="3"] .plugin-list-item')
+  await app.until(async () => (await app.state()).cursor === '# Parent\n'.length, 'child offset')
+  await app.keys('\uE011')
+  await app.keys('#')
+  await app.keys('\uE010')
+  await app.keys(' renamed')
+  await expectTitles([['Parent', '1'], ['Child renamed', '4']], 'renamed and demoted heading')
+  await app.keys('\uE011')
+  await app.keys('\uE017\uE017\uE017\uE017')
+  await expectTitles([['Parent', '1']], 'heading converted to ordinary text')
+  await checkpoint('edited-second-document', { firstDocument, secondDocument, titles: await titles() })
+
+  // Discard only the disposable second document before stopping the owned process.
+  await app.keys('n', true)
+  await app.click('[data-close-confirm-action="discard"]')
+  await app.until(async () => (await documentId()) !== secondDocument, 'discard completed')
+  await app.close()
+  await app.open(file)
+  await openOutlinePanel()
+  await expectTitles([['First', '1'], ['Second', '2']], 'original document repopulates after restart')
+  assert.equal((await entry())?.enabled, true)
+  await checkpoint('reopened-enabled', { sourceSha256: bytesHash(await readFile(file)), titles: await titles() })
   await list()
   await switchTo(false)
   await app.until(async () => !(await exists(panel)), 'outline panel removed immediately')
@@ -151,8 +189,16 @@ export async function installedOutlineRegression(app, work, checkpoint) {
   assert(!(await exists(menuCommand)) && !(await exists(reload)))
   await app.visible(card + ' [data-plugin-action="export"]')
   await app.click(more)
+  await app.close()
+  await app.open(file)
+  await list()
+  assert.equal((await entry())?.enabled, false)
+  assert.equal(await attr(toggle, 'aria-checked'), 'false')
+  assert(!(await exists(panel)))
+  await checkpoint('reopened-disabled', { enabled: false })
   await switchTo(true)
   await closeMenu()
+  await openOutlinePanel()
   await app.until(async () => (await titles()).length === 2, 'outline restored without restart')
   await list()
   await app.click(more)
