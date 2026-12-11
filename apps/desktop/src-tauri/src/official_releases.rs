@@ -211,8 +211,64 @@ impl Selection {
     }
 }
 
-fn page_complete(count: usize, has_next: bool) -> bool {
-    count < PAGE_SIZE && !has_next
+// GitHub sometimes uses its immutable numeric repository route for pagination links.
+// Only a link back into this exact listing can establish where the listing ends.
+fn links_to_page(link: &str, page: usize) -> bool {
+    let Some(target) = link
+        .trim()
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+    else {
+        return false;
+    };
+    let Ok(url) = reqwest::Url::parse(target) else {
+        return false;
+    };
+    if url.origin().ascii_serialization() != "https://api.github.com"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || !(url
+            .path()
+            .eq_ignore_ascii_case("/repos/Auto-Plugin/milkup/releases")
+            || url.path() == "/repositories/1020659125/releases")
+    {
+        return false;
+    }
+    let mut pairs = url.query_pairs().collect::<Vec<_>>();
+    pairs.sort_unstable();
+    pairs.len() == 2
+        && pairs[0].0 == "page"
+        && pairs[0].1 == page.to_string()
+        && pairs[1].0 == "per_page"
+        && pairs[1].1 == PAGE_SIZE.to_string()
+}
+
+fn has_more_pages(headers: &header::HeaderMap, page: usize, count: usize) -> bool {
+    if !headers.contains_key(header::LINK) {
+        return count >= PAGE_SIZE;
+    }
+    let mut terminal = false;
+    for header in headers.get_all(header::LINK) {
+        let Ok(value) = header.to_str() else {
+            return true;
+        };
+        for field in value.split(',') {
+            let Some((target, relation)) = field.trim().split_once(';') else {
+                return true;
+            };
+            match relation.trim() {
+                "rel=\"first\"" | "rel=first" if page > 1 && links_to_page(target, 1) => (),
+                "rel=\"prev\"" | "rel=prev" if page > 1 && links_to_page(target, page - 1) => {
+                    terminal = true
+                }
+                "rel=\"last\"" | "rel=last" if links_to_page(target, page) => terminal = true,
+                // A next, conflicting or unrecognized link cannot certify the final page.
+                _ => return true,
+            }
+        }
+    }
+    !terminal
 }
 
 async fn discover(
@@ -252,15 +308,6 @@ async fn read_page(client: &Client, page: usize) -> Result<(Vec<Release>, bool),
             response.status().as_u16()
         ));
     }
-    let mut has_next = false;
-    for link in response.headers().get_all(header::LINK) {
-        let value = link
-            .to_str()
-            .map_err(|_| "Invalid GitHub pagination header")?;
-        has_next |= value
-            .split(',')
-            .any(|field| field.split(';').skip(1).any(|v| v.trim() == "rel=\"next\""));
-    }
     if response
         .content_length()
         .is_some_and(|n| n > MAX_PAGE_BYTES as u64)
@@ -277,7 +324,8 @@ async fn read_page(client: &Client, page: usize) -> Result<(Vec<Release>, bool),
     let releases: Vec<Release> =
         serde_json::from_slice(&bytes).map_err(|_| "Invalid GitHub release list")?;
 
-    Ok((releases, has_next))
+    let has_more = has_more_pages(response.headers(), page, releases.len());
+    Ok((releases, has_more))
 }
 
 async fn scan_pages<F, R>(
@@ -292,15 +340,14 @@ where
 {
     let mut selection = Selection::default();
     for page in 1..=MAX_PAGES {
-        let (releases, has_next) = read(page).await?;
+        let (releases, has_more) = read(page).await?;
         if releases.len() > PAGE_SIZE {
             return Err("Unexpected GitHub release count".into());
         }
-        let complete = page_complete(releases.len(), has_next);
         for release in releases {
             selection.observe(release, installed, channel, platform);
         }
-        if complete {
+        if !has_more {
             return Ok(selection.finish(installed, true));
         }
     }

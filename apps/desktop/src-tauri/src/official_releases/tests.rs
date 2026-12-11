@@ -49,8 +49,6 @@ fn latest_v1_does_not_hide_nonlatest_v2_or_semver_order() {
             Platform::Windows,
         );
     }
-    assert!(!page_complete(PAGE_SIZE, false));
-    assert!(!page_complete(1, true));
     for v in ["2.0.0-beta.99", "2.0.0-beta.100", "2.0.0-beta.11"] {
         selection.observe(
             release(v, &[name(v, "windows-standard")]),
@@ -59,7 +57,6 @@ fn latest_v1_does_not_hide_nonlatest_v2_or_semver_order() {
             Platform::Windows,
         );
     }
-    assert!(page_complete(3, false));
     let (result, candidate) = selection.finish(&installed, true);
     assert_eq!(
         result,
@@ -329,4 +326,111 @@ fn cached_link_is_invalidated_before_retry_and_stays_unavailable_on_failure() {
     assert!(failed_retry.is_none());
     drop(failed_retry);
     assert!(state.selected_page().is_err());
+}
+
+#[tokio::test]
+async fn exactly_four_full_pages_can_confirm_current_when_github_marks_the_final_page() {
+    let installed = version(INSTALLED);
+    let mut visited = Vec::new();
+    let (status, target) = scan_pages(&installed, Channel::Beta, Platform::Windows, |page| {
+        visited.push(page);
+        let rows: Vec<_> = (0..PAGE_SIZE).map(|i| {
+            let v = format!("2.0.0-alpha.{}",(page-1)*PAGE_SIZE+i);
+            release(&v, &[name(&v, "windows-standard")])
+        }).collect();
+        let mut headers = header::HeaderMap::new();
+        let link = if page == MAX_PAGES {
+            format!("<{RELEASES_API}?page=3&per_page=25>; rel=\"prev\", <{RELEASES_API}?page=1&per_page=25>; rel=\"first\"")
+        } else { format!("<{RELEASES_API}?page={}&per_page=25>; rel=\"next\"",page+1) };
+        headers.insert(header::LINK,header::HeaderValue::from_str(&link).unwrap());
+        let more = has_more_pages(&headers,page,rows.len());
+        std::future::ready(Ok((rows,more)))
+    })
+    .await
+    .unwrap();
+    assert_eq!(visited, [1, 2, 3, 4]);
+    assert_eq!(
+        status,
+        ReleaseStatus::Current {
+            version: INSTALLED.into()
+        }
+    );
+    assert!(target.is_none());
+}
+
+#[test]
+fn full_last_page_requires_an_explicit_consistent_link_to_the_official_list() {
+    let named = "https://api.github.com/repos/Auto-Plugin/milkup/releases";
+    let numbered = "https://api.github.com/repositories/1020659125/releases";
+    let previous = format!("<{numbered}?page=3&per_page=25>; rel=\"prev\"");
+    let first = format!("<{numbered}?page=1&per_page=25>; rel=\"first\"");
+    let last = format!("<{named}?per_page=25&page=4>; rel=\"last\"");
+    let next = format!("<{named}?page=5&per_page=25>; rel=\"next\"");
+    let more = |links: &[&str], count: usize| {
+        let mut headers = header::HeaderMap::new();
+        for link in links {
+            headers.append(header::LINK, header::HeaderValue::from_str(link).unwrap());
+        }
+        has_more_pages(&headers, MAX_PAGES, count)
+    };
+    assert!(!more(&[&format!("{previous}, {first}")], PAGE_SIZE));
+    assert!(!more(&[&last], PAGE_SIZE));
+    assert!(more(&[&previous, &next], PAGE_SIZE));
+    assert!(more(&[&previous, &next], 1));
+    assert!(more(&[&previous, "malformed"], 1));
+    assert!(more(&[&first], PAGE_SIZE));
+    assert!(more(&[&previous.replace("page=3", "page=5")], PAGE_SIZE));
+    assert!(more(
+        &[&previous.replace("per_page=25", "per_page=50")],
+        PAGE_SIZE
+    ));
+    assert!(more(
+        &[&previous.replace("api.github.com", "unrelated.invalid")],
+        PAGE_SIZE
+    ));
+    assert!(more(&[&previous.replace("1020659125", "123")], PAGE_SIZE));
+    assert!(more(&[], PAGE_SIZE));
+    assert!(!more(&[], PAGE_SIZE - 1));
+}
+
+#[test]
+fn release_title_or_url_cannot_supply_a_version_or_an_open_target() {
+    for (platform, variant) in [
+        (Platform::Windows, "windows-standard"),
+        (Platform::LinuxDeb, "linux-deb"),
+    ] {
+        let v = "2.0.0-beta.11";
+        for title in [
+            serde_json::Value::Null,
+            json!("v9.0.0"),
+            json!("https://unrelated.invalid/"),
+        ] {
+            let mut record = json!({
+                "name":title,"tag_name":format!("v{v}"),"html_url":"https://unrelated.invalid/",
+                "draft":false,"prerelease":true,
+                "assets":[{"name":name(v,variant),"state":"uploaded","size":1,"browser_download_url":"https://unrelated.invalid/"}]
+            });
+            let (status, target) = select(
+                vec![serde_json::from_value(record.clone()).unwrap()],
+                Channel::Beta,
+                platform,
+                true,
+            );
+            assert_eq!(status, ReleaseStatus::Available { version: v.into() });
+            assert_eq!(
+                target.unwrap().official_page(),
+                "https://github.com/Auto-Plugin/milkup/releases/tag/v2.0.0-beta.11"
+            );
+            record["name"] = json!(v);
+            record["tag_name"] = json!("not-semver/../../elsewhere");
+            let (status, target) = select(
+                vec![serde_json::from_value(record).unwrap()],
+                Channel::Beta,
+                platform,
+                true,
+            );
+            assert_eq!(status, ReleaseStatus::Indeterminate);
+            assert!(target.is_none());
+        }
+    }
 }
