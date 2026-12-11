@@ -9,6 +9,7 @@ import { DocumentPresentation, type DocumentPresentationConfig } from './documen
 import { mapLineSourceRanges } from './source-range-mapping'
 import { renderCompositionOverlay } from './composition-overlay'
 import {
+  blocksForListInput,
   isLiteralBulletMarker,
   listEditingPrefix,
   mapTypedListMarkers,
@@ -198,7 +199,7 @@ export class SourceDocumentView {
     return this.requestedEditable && this.mode !== 'preview'
   }
   private typedListMarkers: ReadonlySet<number> = new Set()
-  private committingInput = false
+  private committingInput: { expectedLength: number | undefined } | undefined
   private listSourceVersion: number
   private taskTogglePending = false
   private navigationRevision = 0
@@ -830,16 +831,6 @@ export class SourceDocumentView {
     this.renderedClipboardBlocks = []
     this.cancelMarkdownWarmup()
     this.markdownCache.clear()
-    this.cursorPosition = clamp(
-      this.cursorPosition,
-      0,
-      this.currentSource.length ?? this.cursorPosition,
-    )
-    this.selectionAnchor = clamp(
-      this.selectionAnchor,
-      0,
-      this.currentSource.length ?? this.selectionAnchor,
-    )
     if (documentChanged) {
       this.documentGeneration += 1
       this.compositionGeneration = undefined
@@ -849,6 +840,13 @@ export class SourceDocumentView {
       this.cursorPosition = 0
       this.selectionAnchor = 0
       this.dom.scrollTop = 0
+    } else if (
+      source.length !== undefined &&
+      source.length !== this.committingInput?.expectedLength
+    ) {
+      // A local acknowledgement can be shorter than the next optimistic batch.
+      this.cursorPosition = clamp(this.cursorPosition, 0, source.length)
+      this.selectionAnchor = clamp(this.selectionAnchor, 0, source.length)
     }
     void this.renderVisibleWindow()
   }
@@ -2875,11 +2873,15 @@ export class SourceDocumentView {
           return
         }
 
-        this.committingInput = true
+        const length = this.currentSource.length
+        this.committingInput = {
+          expectedLength:
+            length === undefined ? undefined : length + edit.insert.length - (edit.to - edit.from),
+        }
         try {
           await this.onEdit(edit)
         } finally {
-          this.committingInput = false
+          this.committingInput = undefined
         }
       })
 
@@ -3829,8 +3831,9 @@ function renderLiveLine(
 ): HTMLElement {
   const lineDOM = createLineElement(document, line)
   lineDOM.classList.add('milkup-line-live')
-  applyLiveBlockClasses(lineDOM, line, blocks)
   const selection = options.selection ?? Selection.cursor(options.cursorPosition ?? line.from)
+  blocks = blocksForListInput(blocks, selection, options.typedListMarkers)
+  applyLiveBlockClasses(lineDOM, line, blocks)
 
   const heading = findBlockForLine(blocks, 'heading', line.from, line.to)
   const blockquoteLine = findBlockForLine(blocks, 'blockquoteLine', line.from, line.to)

@@ -1,4 +1,5 @@
-import type { Change, ChangeSet } from '@milkup/core'
+import type { Change, ChangeSet, Selection } from '@milkup/core'
+import type { SyntaxNode } from '@milkup/markdown'
 
 /** A new live row autoformats on "- ". Other Markdown bullets still render when opened. */
 export function isLiteralBulletMarker(
@@ -12,7 +13,29 @@ export function isLiteralBulletMarker(
   return !!prefix && typed.has(from + prefix[1]!.length)
 }
 
-/** Capture the bullet's source offset only when input creates an alternate prefix. */
+/** Keep a typed single dash and separator from turning the preceding paragraph
+ * into a Setext heading while the user is entering a list. */
+export function blocksForListInput(
+  blocks: readonly SyntaxNode[],
+  selection: Selection,
+  typed?: ReadonlySet<number>,
+): readonly SyntaxNode[] {
+  const { head, empty } = selection.main
+  if (!empty || !typed?.has(head - 2)) return blocks
+  return blocks.filter((block) => {
+    const underline = block.markerRanges?.[0]
+    return !(
+      block.type === 'heading' &&
+      block.data?.style === 'setext' &&
+      block.data.level === 2 &&
+      block.to === head &&
+      underline?.from === head - 2 &&
+      underline.to === head - 1
+    )
+  })
+}
+
+/** Capture the bullet's source offset when keyboard input creates its separator. */
 export function typedListMarker(
   line: { from: number; text: string },
   change: Change,
@@ -23,13 +46,11 @@ export function typedListMarker(
   const next = line.text[to - line.from]
   const existingSeparator = next === ' ' || next === '\t'
   if (insert === '-' || insert === '*' || insert === '+') {
-    const alternate = insert === '-' ? next === '\t' : existingSeparator
-    return alternate && /^[ \t]*$/u.test(before) ? from : undefined
+    return existingSeparator && /^[ \t]*$/u.test(before) ? from : undefined
   }
   if (
     (insert === ' ' || insert === '\t') &&
     /^[ \t]*[-*+]$/u.test(before) &&
-    (insert === '\t' || !before.endsWith('-')) &&
     !existingSeparator
   )
     return from - 1

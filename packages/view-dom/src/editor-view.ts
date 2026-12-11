@@ -9,6 +9,7 @@ import {
 import { DocumentPresentation, type DocumentPresentationConfig } from './document-presentation'
 import { mapLineSourceRanges } from './source-range-mapping'
 import {
+  blocksForListInput,
   isLiteralBulletMarker,
   listEditingPrefix,
   mapTypedListMarkers,
@@ -2114,6 +2115,7 @@ function renderMarkdownLine(
   // Hide Markdown markers in rendered mode without changing the real caret.
   const selection = mode === 'preview' ? Selection.cursor(state.doc.length + 1) : state.selection
   const line = state.doc.line(lineNumber)
+  if (mode === 'live') blocks = blocksForListInput(blocks, selection, options.typedListMarkers)
   const lineDOM = createLineElement(document, line.number, line.from, line.to)
   lineDOM.classList.add('milkup-line-live')
   if (mode === 'preview') lineDOM.classList.add('milkup-line-preview')
@@ -3432,7 +3434,8 @@ function buildRenderedLineProjection(
     return undefined
   }
 
-  const blocks = (root ?? parseMarkdown(state.doc.text).root).children ?? []
+  let blocks = (root ?? parseMarkdown(state.doc.text).root).children ?? []
+  if (mode === 'live') blocks = blocksForListInput(blocks, state.selection, typedListMarkers)
 
   if (!shouldRenderInlineDecorations(blocks, from, to)) {
     const code = codeBlockForLine(blocks, from, to)

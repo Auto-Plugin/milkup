@@ -216,6 +216,25 @@ for (const kind of ['ordinary', 'windowed'] as const)
 
 for (const kind of ['ordinary', 'windowed'] as const) {
   describe(`${kind} list input presentation`, () => {
+    it('distinguishes a stored Setext underline from identical live list input', async () => {
+      const title = 'title\n'
+      const stored = await setup(kind, title + '- ')
+      const row = (view: EditorView | SourceDocumentView) =>
+        view.contentDOM.querySelector<HTMLElement>('[data-line="2"]')!
+      expect(row(stored.view).classList.contains('milkup-block-heading')).toBe(true)
+      expect(row(stored.view).querySelector('.milkup-list-marker')).toBeNull()
+
+      const live = await setup(kind, title)
+      await live.type('- ')
+      expect(live.current().doc.text).toBe(stored.current().doc.text)
+      expect(row(live.view).querySelector('.milkup-list-marker')).not.toBeNull()
+      expect(row(live.view).classList.contains('milkup-block-heading')).toBe(false)
+
+      live.view.setMode('preview')
+      await live.flush()
+      expect(row(live.view).classList.contains('milkup-block-heading')).toBe(true)
+    })
+
     for (const bullet of ['-', '*', '+'])
       for (const check of [' ', 'x', 'X'])
         it(`renders only hyphen-space lists while typing ${bullet} [${check}] one key at a time`, async () => {
@@ -573,3 +592,118 @@ for (const kind of ['ordinary', 'windowed'] as const) {
     })
   })
 }
+
+it('invalidates table and clipboard context and clamps both endpoints on source replacement', async () => {
+  const text = '| Name | Value |\n| --- | --- |\n| one | two |'
+  const at = text.indexOf('two')
+  const s = await setup('windowed', text, 'live', Selection.cursor(at))
+  const view = s.view as SourceDocumentView
+  await view.renderVisibleWindow()
+  expect(view.activeTable).toBeDefined()
+  expect(view.clipboardSource?.blocks.some((block) => block.type === 'table')).toBe(true)
+  let tableDuringCommit: unknown = true
+  let clipboardDuringCommit: unknown = true
+  const update = view.updateSource.bind(view)
+  vi.spyOn(view, 'updateSource').mockImplementationOnce((next) => {
+    update(next)
+    tableDuringCommit = view.activeTable
+    clipboardDuringCommit = view.clipboardSource
+  })
+  await s.key('a')
+  expect(tableDuringCommit).toBeUndefined()
+  expect(clipboardDuringCommit).toBeUndefined()
+  expect(view.activeTable).toBeDefined()
+  view.setSelection(Selection.range(at + 1, at))
+  view.updateSource(
+    new MemoryDocumentSource({
+      documentId: view.source.documentId,
+      document: new MemoryTextDocument('x'),
+      version: view.source.version + 1,
+    }),
+  )
+  expect(view.activeTable).toBeUndefined()
+  expect(view.clipboardSource).toBeUndefined()
+  expect(view.selection).toEqual(Selection.cursor(1))
+  await view.renderVisibleWindow()
+  expect(view.clipboardSource?.text).toBe('x')
+  expect(view.clipboardSource?.blocks.some((block) => block.type === 'table')).toBe(false)
+})
+
+it('clamps an unrelated shorter source arriving during a local edit', async () => {
+  const source = (text: string, version: number) =>
+    new MemoryDocumentSource({
+      documentId: 'external-reload',
+      document: new MemoryTextDocument(text),
+      version,
+    })
+  const view = new SourceDocumentView({
+    parent: document.body,
+    source: source('original', 0),
+    mode: 'live',
+    editable: true,
+    backgroundMarkdownWarmup: false,
+    onEdit() {
+      view.updateSource(source('x', 1))
+    },
+  })
+  views.push(view)
+  await view.revealSelection(1, Selection.cursor(8))
+  view.inputDOM.dispatchEvent(
+    new KeyboardEvent('keydown', { key: 'A', bubbles: true, cancelable: true }),
+  )
+  await view.flushPendingEdits()
+  expect(view.source.length).toBe(1)
+  expect(view.selection).toEqual(Selection.cursor(1))
+})
+
+it('keeps optimistic typing in order when an earlier memory-source commit returns', async () => {
+  let state = new EditorState({ doc: new MemoryTextDocument('') })
+  let version = 0
+  const source = () =>
+    new MemoryDocumentSource({ documentId: 'input-commit', document: state.doc, version })
+  let entered!: () => void
+  let release!: () => void
+  const firstCommit = new Promise<void>((resolve) => {
+    entered = resolve
+  })
+  const resume = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const view = new SourceDocumentView({
+    parent: document.body,
+    source: source(),
+    mode: 'live',
+    editable: true,
+    backgroundMarkdownWarmup: false,
+    async onEdit(edit) {
+      if (version === 0) {
+        entered()
+        await resume
+      }
+      state = state.applyTransaction({
+        changes: ChangeSet.replace(edit.from, edit.to, edit.insert),
+      })
+      version++
+      view.updateSource(source())
+    },
+  })
+  views.push(view)
+  const type = (key: string) =>
+    view.inputDOM.dispatchEvent(
+      new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }),
+    )
+  await view.renderVisibleWindow()
+  try {
+    type('A')
+    await firstCommit
+    type('B')
+    await vi.waitFor(() => expect(view.selection.main.head).toBe(2))
+  } finally {
+    release()
+  }
+  await view.flushPendingEdits()
+  expect(view.selection.main.head).toBe(2)
+  type('C')
+  await view.flushPendingEdits()
+  expect(state.doc.text).toBe('ABC')
+})
