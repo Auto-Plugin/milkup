@@ -482,6 +482,8 @@ app.innerHTML = `
               </div>
             </dl>
             <div class="application-updates">
+              <label><input type="checkbox" data-official-release-startup> 启动时检查更新</label>
+              <p class="application-update-error" data-release-preference-error role="status" hidden></p>
               <p class="application-update-status" data-official-release-status role="status"></p>
               <button type="button" class="dialog-button secondary" data-application-update-action="open-release" hidden>在 GitHub 查看此版本</button>
               <p class="application-update-error" data-official-release-error role="alert" hidden></p>
@@ -2115,7 +2117,7 @@ void initialDocumentOpenPromise.finally(async () => {
   void showStartupWindow()
   if (recovery) void recoveryUi.open(false, true)
 })
-void officialReleases.check()
+initializeOfficialReleaseCheck()
 void desktopPluginManager.ready.then(
   async () => {
     startupCatalogComplete = true
@@ -4577,6 +4579,35 @@ async function installApplicationUpdate(): Promise<void> {
   next?.focus({ preventScroll: true })
 }
 
+function initializeOfficialReleaseCheck(): void {
+  const key = 'milkup.desktop.officialReleases.checkOnStartup'
+  const storage = desktopStorage
+  const toggle = appRoot.querySelector<HTMLInputElement>('[data-official-release-startup]')!
+  const error = appRoot.querySelector<HTMLElement>('[data-release-preference-error]')!
+  renderOfficialReleaseStatus()
+  try {
+    if (!storage) throw new Error()
+    const saved = storage.getItem(key)
+    toggle.checked = saved === null || saved === 'true'
+  } catch {
+    toggle.disabled = true
+    error.textContent = '无法读取启动检查设置。可手动检查更新。'
+    error.hidden = false
+    return
+  }
+  toggle.addEventListener('change', () => {
+    try {
+      storage.setItem(key, String(toggle.checked))
+      error.hidden = true
+    } catch {
+      toggle.checked = !toggle.checked
+      error.textContent = '无法保存启动检查设置。'
+      error.hidden = false
+    }
+  })
+  if (toggle.checked) void officialReleases.check()
+}
+
 function renderOfficialReleaseStatus(): void {
   const { result, busy, error } = officialReleases.state
   const status = appRoot.querySelector<HTMLElement>('[data-official-release-status]')!
@@ -4594,7 +4625,7 @@ function renderOfficialReleaseStatus(): void {
     status.textContent = 'GitHub 上未发现比当前版本更新且适用于此平台和渠道的发行版。'
   else if (result?.status === 'indeterminate')
     status.textContent = '无法确定 GitHub 上适用于此平台和渠道的版本。'
-  else status.textContent = ''
+  else status.textContent = error ? '' : '尚未检查 GitHub 发行版本。'
   message.hidden = !error
   message.textContent = error
   const hasUpdate = result?.status === 'available'

@@ -159,6 +159,38 @@ test('About owns updates and checks once at startup without plugin enablement', 
   await expect(page.getByRole('button', { name: '打开 软件更新', exact: true })).toHaveCount(0)
 })
 
+test('disabling startup checks survives reload and keeps manual discovery independent', async ({ page }) => {
+  await fixture(page)
+  await open(page)
+  const startup = panel(page).getByRole('checkbox', { name: '启动时检查更新' })
+  const refresh = panel(page).getByRole('button', { name: '检查更新', exact: true })
+  await expect(startup).toBeChecked()
+  expect(await discoveryCount(page)).toBe(1)
+  await startup.uncheck()
+
+  await page.reload()
+  await open(page)
+  await expect(startup).not.toBeChecked()
+  await expect(refresh).toBeEnabled()
+  expect(await discoveryCount(page)).toBe(0)
+  await expect(page.locator('[data-application-update-dot]')).toBeHidden()
+  await expect(panel(page).getByRole('button', { name: '在 GitHub 查看此版本' })).toBeHidden()
+
+  await refresh.click()
+  await expect(page.locator('[data-application-update-dot]')).toBeVisible()
+  expect(await discoveryCount(page)).toBe(1)
+  expect(await checkCount(page)).toBe(0)
+  expect(await installCount(page)).toBe(0)
+
+  await startup.check()
+  await page.reload()
+  await open(page)
+  await expect(startup).toBeChecked()
+  await expect(page.locator('[data-application-update-dot]')).toBeVisible()
+  expect(await discoveryCount(page)).toBe(1)
+  expect(await checkCount(page)).toBe(0)
+})
+
 test('offline retry never claims current or displays an update badge', async ({ page }) => {
   await fixture(page, 'valid', 'offline')
   await open(page)
