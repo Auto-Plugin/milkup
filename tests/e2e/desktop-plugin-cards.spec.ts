@@ -1,7 +1,12 @@
+import type { PluginManifest } from '../../packages/plugin/src/manifest'
 import { sealWorkerFixture } from '../helpers/sealed-plugin-fixture'
 import { expect, test, type Page } from '@playwright/test'
 
-async function seed(page: Page, betaCode = 'export default {}', controls = false): Promise<void> {
+async function seed(
+  page: Page,
+  betaCode = 'export default {}',
+  contributes?: PluginManifest['contributes'],
+): Promise<void> {
   const records = ['alpha', 'beta'].map((id) => ({
     manifest: {
       id: `cards.${id}`,
@@ -10,14 +15,7 @@ async function seed(page: Page, betaCode = 'export default {}', controls = false
       version: '1.0.0',
       main: './dist/plugin.js',
       engines: { milkup: '^2.0.0-beta.1', pluginSdk: '*' },
-      ...(id === 'beta' && controls
-        ? {
-            contributes: {
-              commands: [{ id: 'cards.run', title: '运行卡片命令', action: 'cards.run' }],
-              ui: [{ id: 'panel', title: '卡片控制面板', slot: 'modal' }],
-            },
-          }
-        : {}),
+      ...(id === 'beta' && contributes ? { contributes } : {}),
       ...(id === 'alpha'
         ? { permissions: ['network:access'], networkOrigins: ['https://example.test'] }
         : {}),
@@ -417,7 +415,10 @@ test('beta4 card icons open the actual Worker panel and invoke its command', asy
   await seed(
     page,
     `let runs=0; export default { commands:{'cards.run':()=>{runs++}}, renderers:{panel:()=>({type:'element',tag:'span',text:'Runs '+runs})} }`,
-    true,
+    {
+      commands: [{ id: 'cards.run', title: '运行卡片命令', action: 'cards.run' }],
+      ui: [{ id: 'panel', title: '卡片控制面板', slot: 'modal' }],
+    },
   )
   const card = page.locator('.plugin-summary-card[data-plugin-id="cards.beta"]')
   await card.getByRole('switch').click()
@@ -435,6 +436,101 @@ test('beta4 card icons open the actual Worker panel and invoke its command', asy
   await page.keyboard.press('Escape')
   await expect(panel).toBeFocused()
   await expect(page.locator('[data-plugin-menu-group], [data-plugin-menu-entry]')).toHaveCount(0)
+})
+
+test('card menu pages, grouped commands and right-click actions follow the switch without a reload', async ({
+  page,
+}, info) => {
+  await seed(
+    page,
+    `
+    let runs = 0
+    const context = label => () => ({
+      type: 'element', tag: 'span', children: [1, 2].map(n => ({
+        type: 'element', tag: 'button', text: label + n, action: { command: 'cards.run' },
+      })),
+    })
+    export default {
+      commands: { 'cards.run': () => { runs++ } },
+      renderers: {
+        panel: () => ({ type: 'element', tag: 'span', text: 'Runs ' + runs }),
+        other: () => ({ type: 'element', tag: 'span', text: 'Second page' }),
+        first: context('First '), second: context('Second '),
+      },
+    }
+  `,
+    {
+      commands: [{ id: 'cards.alias', title: 'Run counter', action: 'cards.run' }],
+      ui: [
+        { id: 'panel', title: 'Counter panel', slot: 'menu-page' },
+        { id: 'other', title: 'Second panel', slot: 'menu-page' },
+        { id: 'first', title: 'First actions', slot: 'context-menu' },
+        { id: 'second', title: 'Second actions', slot: 'context-menu' },
+      ],
+    },
+  )
+  const plugins = page.locator('[data-menu-panel="plugins"]')
+  const card = plugins.locator('.plugin-summary-card[data-plugin-id="cards.beta"]')
+  const toggle = card.getByRole('switch')
+  const panel = card.getByRole('button', { name: 'Counter panel', exact: true })
+  const pages = plugins.locator('.plugin-ui-menu-page')
+  const run = card
+    .getByRole('group', { name: '插件命令' })
+    .getByRole('button', { name: 'Run counter' })
+  await expect(panel).toHaveCount(0)
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-checked', 'true')
+  await expect(pages).toHaveCount(0)
+  await expect(page.locator('.titlebar')).not.toContainText(
+    /Counter panel|Run counter|Second panel/,
+  )
+  await expect(
+    page.locator('.titlebar [data-plugin-ui], .titlebar [data-plugin-command]'),
+  ).toHaveCount(0)
+  await card.locator('summary').click()
+  await run.click()
+  await panel.click()
+  await expect(pages).toHaveCount(1)
+  await expect(pages).toHaveText('Runs 1')
+  await page.screenshot({ path: info.outputPath('card-menu-page.png') })
+  await plugins.getByRole('button', { name: '返回插件列表' }).click()
+  await expect(panel).toBeFocused()
+  await expect(pages).toHaveCount(0)
+  await card.getByRole('button', { name: 'Second panel', exact: true }).click()
+  await expect(pages).toHaveText('Second page')
+  const fileTab = page.locator('[data-menu-section="file"]')
+  await fileTab.click()
+  await expect(pages).toHaveCount(0)
+  await expect(fileTab).toBeFocused()
+
+  await page.locator('[data-menu-close]').click()
+  await page.keyboard.press('Control+1')
+  const line = page.locator('.milkup-line[data-line="1"]').first()
+  const context = page.getByRole('menu', { name: '编辑操作', exact: true })
+  const actions = context.locator('[data-context-plugin-action]:visible')
+  await line.click({ button: 'right' })
+  await expect(context.locator('[data-context-menu-state="ready"]')).toHaveCount(2)
+  await expect(actions).toHaveCount(3)
+  await expect(actions).toHaveText(['First 1', 'First 2', 'Second 1'])
+  await expect(actions.locator('svg')).toHaveCount(3)
+  await page.screenshot({ path: info.outputPath('three-plugin-actions.png') })
+  await actions.first().click()
+  await page.getByRole('button', { name: '菜单', exact: true }).click()
+  await page.locator('[data-menu-section="plugins"]').click()
+  await panel.click()
+  await expect(pages).toHaveText('Runs 2')
+  await page.locator('[data-menu-close]').click()
+  await expect(pages).toHaveCount(0)
+  await page.getByRole('button', { name: '菜单', exact: true }).click()
+  await page.locator('[data-menu-section="plugins"]').click()
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-checked', 'false')
+  await expect(panel).toHaveCount(0)
+  await expect(card.locator('[data-plugin-command]')).toHaveCount(0)
+  await page.locator('[data-menu-close]').click()
+  await line.click({ button: 'right' })
+  await expect(context).toBeVisible()
+  await expect(context.locator('[data-context-plugin-action]')).toHaveCount(0)
 })
 
 test('beta4 trusted Worker upgrade stays on its card while a candidate is staged', async ({

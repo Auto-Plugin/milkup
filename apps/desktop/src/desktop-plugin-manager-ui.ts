@@ -45,6 +45,7 @@ class DesktopPluginManagerView {
   private selectedMenuPageId: string | undefined
   private returnMenuPageId: string | undefined
   private displayedMenuPage: string | undefined
+  private pageVisibilityObserver: MutationObserver | undefined
   private readonly icons = new Map<string, string>()
   private readonly iconRequests = new Map<string, string>()
 
@@ -245,8 +246,23 @@ class DesktopPluginManagerView {
       .pluginMenuPage
     if (page !== this.displayedMenuPage) {
       this.displayedMenuPage = page
+      this.pageVisibilityObserver?.disconnect()
+      this.pageVisibilityObserver = undefined
       this.selectMenuPage?.(page)
+      if (page) this.observePageVisibility()
     }
+  }
+
+  private observePageVisibility(): void {
+    const group = this.target.closest<HTMLElement>('[data-menu-panel="plugins"]')
+    const menu = group?.closest<HTMLElement>('[data-app-menu]')
+    if (!group || !menu) return
+    const observer = new MutationObserver(() => {
+      if (group.hidden || menu.getAttribute('aria-hidden') === 'true') this.back(false)
+    })
+    observer.observe(group, { attributeFilter: ['hidden'] })
+    observer.observe(menu, { attributeFilter: ['aria-hidden'] })
+    this.pageVisibilityObserver = observer
   }
 
   private containsFocus(node: Node): boolean {
@@ -254,12 +270,12 @@ class DesktopPluginManagerView {
     return this.target.contains(node) || (this.selectedMenuPageId !== undefined && !!slot?.contains(node))
   }
 
-  private back(): void {
+  private back(restoreFocus = true): void {
     this.selectedMenuPageId = undefined
     this.selectedPluginId = undefined
     this.selectedFailurePath = undefined
     this.paint()
-    this.focusCard()
+    if (restoreFocus) this.focusCard()
   }
 
   private focusHeading(preventScroll = false): void {
