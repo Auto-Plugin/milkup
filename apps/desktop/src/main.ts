@@ -579,6 +579,7 @@ app.innerHTML = `
           ${iconSvg(PanelLeft)}
         </button>
       </div>
+      <button type="button" class="statusbar-button" data-review-recovery aria-haspopup="dialog" hidden></button>
       <span class="statusbar-notice" data-mermaid-availability role="status" aria-live="polite" hidden></span>
       <span class="statusbar-notice" data-notice role="status" aria-live="polite" hidden></span>
       <span class="recovery-status" data-recovery-status role="status" hidden></span>
@@ -1045,7 +1046,33 @@ const recovery = isTauriRuntime()
       onStatus: renderRecoveryStatus,
     })
   : undefined
+
+// Only a live, focused editor for the current document owns composition.
+// Check at the point the background UI would take focus, not at request time.
+function hasFocusedEditorComposition(): boolean {
+  const editor = sourceView ?? view
+  if (!editor?.isComposing) return false
+  const input = editor.inputDOM
+  if (
+    document.activeElement !== input ||
+    input.readOnly ||
+    input.disabled ||
+    !editorRoot.contains(input)
+  )
+    return false
+  return sourceView
+    ? sourceView.source.documentId === session.documentId
+    : view?.state.doc === state.doc
+}
+
+const reviewRecovery = appRoot.querySelector<HTMLButtonElement>('[data-review-recovery]')!
 const recoveryUi = createRecoveryUi(appRoot, {
+  deferStartupPrompt: (warning) => {
+    if (!hasFocusedEditorComposition()) return false
+    reviewRecovery.textContent = warning ? '恢复检查异常，重试' : '查看恢复记录'
+    reviewRecovery.hidden = false
+    return true
+  },
   list: async (includeArchived) => {
     const result = await recoveryInvoke<{
       records: readonly RecoveryRecord[]
@@ -1106,9 +1133,13 @@ const recoveryUi = createRecoveryUi(appRoot, {
   },
   changed: (open) => {
     recoveryDialogOpen = open
+    if (open) reviewRecovery.hidden = true
     appRoot.querySelector<HTMLElement>('.desktop-shell')!.inert = open
     if (!open) focusActiveView()
   },
+})
+reviewRecovery.addEventListener('click', () => {
+  void recoveryUi.open()
 })
 appRoot.querySelector('[data-open-recovery]')?.addEventListener('click', () => {
   setMenuOpen(false)
