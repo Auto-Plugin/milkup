@@ -302,6 +302,8 @@ export class DocumentPresentation {
         identity: object
         documentVersion: number | undefined
         response: DocumentPresentationResponse
+        /** Fences switched to preview since this response was published. */
+        requestedPreviews?: Set<number>
       }
     | undefined
   private painted:
@@ -1886,6 +1888,7 @@ export class DocumentPresentation {
       const lines = Array.from(this.content.querySelectorAll<HTMLElement>('.milkup-line')).filter(
         (line) => Number(line.dataset.from) >= window.from && Number(line.dataset.from) < window.to,
       )
+      const ends = closingLineEnds(lines)
       const checked = new Set<number>()
       const groups: { from: number; lines: HTMLElement[] }[] = []
       const cached =
@@ -1895,11 +1898,11 @@ export class DocumentPresentation {
           ? this.cache.response
           : undefined
       for (const line of lines) {
-        const from = Number(line.dataset.presentationBlockFrom),
-          to = Number(line.dataset.presentationBlockTo)
+        const from = Number(line.dataset.presentationBlockFrom)
+        const to = ends.get(Number(line.dataset.presentationBlockTo))
         if (
           !Number.isSafeInteger(from) ||
-          !Number.isSafeInteger(to) ||
+          to === undefined ||
           checked.has(from) ||
           from < window.from ||
           to > window.to ||
@@ -1940,7 +1943,9 @@ export class DocumentPresentation {
         if (cached && from >= cached.request.from && to <= cached.request.to) {
           const fragment = cached.result.fragments.find((f) => f.from === from && f.to >= to)
           if (
-            (!fragment && !cached.continueAfterPaint) ||
+            // A source-only fence legitimately had no fragment before the user
+            // requested preview. Its next response still decides success or fallback.
+            (!fragment && !cached.continueAfterPaint && !this.cache?.requestedPreviews?.has(from)) ||
             fragment?.status === 'error' ||
             (fragment && fragment.content.type !== 'host-png-image') ||
             (fragment && this.fragmentImages.get(fragment)?.failed)
@@ -2009,12 +2014,7 @@ export class DocumentPresentation {
     const lines = Array.from(
       this.content.querySelectorAll<HTMLElement>('.milkup-line[data-code-language="mermaid"]'),
     )
-    const ends = new Map<number, number>()
-    for (const line of lines) {
-      const markerEnd = Number(line.dataset.presentationBlockTo)
-      const lineEnd = Number(line.dataset.to)
-      if (Number(line.dataset.from) <= markerEnd && lineEnd >= markerEnd) ends.set(markerEnd, lineEnd)
-    }
+    const ends = closingLineEnds(lines)
     for (const line of lines) {
       const from = Number(line.dataset.presentationBlockFrom)
       const markerEnd = Number(line.dataset.presentationBlockTo)
@@ -2066,6 +2066,10 @@ export class DocumentPresentation {
       )
         return
       if (this.cache) {
+        if (mode === 'preview') {
+          this.cache.requestedPreviews ??= new Set()
+          this.cache.requestedPreviews.add(context.from)
+        }
         this.painted = undefined
         this.paint(this.cache.response)
       }
@@ -2488,6 +2492,18 @@ export class DocumentPresentation {
     })
     return element
   }
+}
+
+/** The local hint ends at the delimiter. The host's fence includes any trailing
+ * spaces and tabs on that line, and its mode is keyed by the complete range. */
+function closingLineEnds(lines: readonly HTMLElement[]): Map<number, number> {
+  const ends = new Map<number, number>()
+  for (const line of lines) {
+    const markerEnd = Number(line.dataset.presentationBlockTo)
+    const lineEnd = Number(line.dataset.to)
+    if (Number(line.dataset.from) <= markerEnd && lineEnd >= markerEnd) ends.set(markerEnd, lineEnd)
+  }
+  return ends
 }
 
 function isMermaidFence(block: DocumentPresentationRequest['blocks'][number]): boolean {

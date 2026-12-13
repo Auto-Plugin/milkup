@@ -849,7 +849,7 @@ for (const windowed of [false, true]) {
 const editingText =
   '# Title\r\n\r\n```mermaid\r\ngraph LR; A-->B\r\n```\r\n\r\n```mermaid\r\ngraph LR; C-->D\r\n```\r\nend'
 
-function editingProvider() {
+function editingProvider(sourceOnly?: (from: number) => boolean) {
   const images = new Map<string, ReturnType<typeof createDocumentPngImage>>()
   let wait: Promise<void> | undefined
   let mode: 'live' | 'preview' | 'source' = 'preview'
@@ -864,7 +864,7 @@ function editingProvider() {
     }) => {
       await wait
       const blocks = Array.from(
-        window.source.matchAll(/^```mermaid\r?\n[^\r\n]+\r?\n```(?=\r?$)/gmu),
+        window.source.matchAll(/^```mermaid\r?\n[^\r\n]+\r?\n```[ \t]*(?=\r?$)/gmu),
         (match) => ({
           from: window.from + match.index!,
           to: window.from + match.index! + match[0].length,
@@ -874,7 +874,8 @@ function editingProvider() {
           contentRanges: [],
         }),
       )
-      const fragments = blocks.map((block) => {
+      const rendered = blocks.filter((block) => !sourceOnly?.(block.from))
+      const fragments = rendered.map((block) => {
         const source = window.source.slice(block.from - window.from, block.to - window.from)
         let image = images.get(source)
         if (!image) {
@@ -1211,6 +1212,126 @@ function pendingProvider(): DocumentPresentationConfig {
 }
 const pendingSelector = '[data-presentation-pending=true]'
 const maskSelector = '[data-presentation-pending-source=true]'
+
+function previewFirstFence(view: EditorView | SourceDocumentView) {
+  const select = view.dom.querySelector<HTMLSelectElement>('[data-mermaid-fence-mode]')!
+  expect(select.value).toBe('source')
+  select.value = 'preview'
+  select.dispatchEvent(new Event('change', { bubbles: true }))
+}
+
+for (const windowed of [false, true]) {
+  for (const trailing of ['', ' \t']) {
+    const scenario = `windowed=${windowed}, trailing=${!!trailing}`
+    it(`masks one fence from source to preview through render and decode (${scenario})`, async () => {
+      const text = editingText.replace('```\r\n\r\n', '```' + trailing + '\r\n\r\n')
+      const from = text.indexOf('```mermaid')
+      const to = text.indexOf('\r\n\r\n', from)
+      let mode: 'source' | 'live' | 'preview' = 'source'
+      const host = editingProvider((start) => start === from && mode === 'source')
+      let finish!: () => void
+      const gate = new Promise<void>((resolve) => {
+        finish = resolve
+      })
+      try {
+        const view = await make(
+          windowed,
+          {
+            ...host.config,
+            hostPngFenceMode: (fence) => (fence.from === from && fence.to === to ? mode : 'live'),
+            setHostPngFenceMode: (fence, next) => {
+              if (fence.from !== from || fence.to !== to) return false
+              mode = next
+              return true
+            },
+            hostPendingFence: (source) => source === text.slice(from, to),
+          },
+          text,
+        )
+        expect(decodes).toHaveLength(1)
+        decodes[0]!.resolve()
+        await settle()
+        const neighbour = decodes[0]!.image
+        expect(view.contentDOM.querySelector('img')).toBe(neighbour)
+        expect(view.contentDOM.querySelector(maskSelector)).toBeNull()
+        host.hold(gate)
+        previewFirstFence(view)
+        await settle()
+        expect(view.contentDOM.querySelector(pendingSelector)?.getAttribute('role')).toBe('status')
+        expect(view.contentDOM.querySelectorAll(maskSelector)).toHaveLength(3)
+        expect(view.contentDOM.querySelector('img')).toBe(neighbour)
+        finish()
+        await settle()
+        expect(decodes).toHaveLength(2)
+        expect(view.contentDOM.querySelectorAll(maskSelector)).toHaveLength(3)
+        decodes[1]!.resolve()
+        await settle()
+        expect(view.contentDOM.querySelector(pendingSelector)).toBeNull()
+        expect(view.contentDOM.querySelector(maskSelector)).toBeNull()
+        expect(view.contentDOM.querySelector('img')).toBe(decodes[1]!.image)
+        expect(view.contentDOM.contains(neighbour)).toBe(true)
+      } finally {
+        finish()
+        await settle()
+        host.dispose()
+      }
+    })
+  }
+}
+
+for (const outcome of ['disabled', 'empty', 'diagnostic']) {
+  it(`leaves source available on a per-fence preview fallback (${outcome})`, async () => {
+    const host = editingProvider(() => true)
+    let mode: 'source' | 'preview' | 'live' = 'source'
+    try {
+      const view = await make(
+        false,
+        {
+          ...host.config,
+          retainHostPng: () => outcome !== 'disabled',
+          hostPngFenceMode: () => mode,
+          setHostPngFenceMode: (_, next) => {
+            mode = next
+            return true
+          },
+          hostPendingFence: (source) => source === pendingFence,
+          provide: async (...args) => {
+            const response = await host.config.provide(...args)
+            if (mode !== 'preview' || outcome !== 'diagnostic') return response
+            return {
+              ...response,
+              result: {
+                complete: true,
+                fragments: [
+                  {
+                    from: 0,
+                    to: pendingFence.length,
+                    layout: 'block',
+                    status: 'error',
+                    accessibleText: 'Invalid diagram',
+                    content: { type: 'code', children: [{ type: 'text', text: pendingFence }] },
+                  },
+                ],
+              },
+            }
+          },
+        },
+        pendingDocument,
+      )
+      previewFirstFence(view)
+      if (outcome === 'disabled') expect(view.contentDOM.querySelector(maskSelector)).toBeNull()
+      await settle()
+      expect(view.contentDOM.querySelector(maskSelector)).toBeNull()
+      expect(view.contentDOM.textContent).toContain('graph LR; A-->B')
+      const error = view.dom.querySelector<HTMLElement>('.milkup-mermaid-fence-error')!
+      expect(error.hidden).toBe(outcome !== 'diagnostic')
+      if (!error.hidden) expect(error.textContent).toContain('Invalid diagram')
+    } finally {
+      host.dispose()
+    }
+  })
+}
+
 for (const windowed of [false, true]) {
   it(`keeps source layout masked until actual PNG decode, then prioritizes the same image (${windowed})`, async () => {
     let finish!: () => void
