@@ -35,7 +35,8 @@ function checkSystemWebKitReceipt(receipt) {
 }
 
 async function checkRuntimeReceipt(receipt) {
-  if (receipt.schema === 1) {
+  const offline = receipt.variant === 'windows-offline'
+  if (receipt.schema === 1 && !offline) {
     assert(
       !('bootstrapper' in receipt),
       'Bootstrapper member requires a version 2 standard receipt',
@@ -47,18 +48,36 @@ async function checkRuntimeReceipt(receipt) {
     }
     return
   }
-  assert.equal(receipt.schema, 2)
-  assert.equal(receipt.variant, 'windows-standard')
-  assert.equal(receipt.runtime, 'embedBootstrapper')
-  assert(!('offlineRuntime' in receipt), 'Standard receipt contains an offline Runtime')
-  const pin = JSON.parse(
-    await readFile(new URL('./windows-webview2-bootstrapper.json', import.meta.url), 'utf8'),
+
+  // Offline manifests kept schema 1 when member proofs were added. Check archived
+  // pre-pin packages with their frozen harness, never by omitting a current proof.
+  if (offline) {
+    assert.equal(receipt.schema, 1)
+    assert.equal(receipt.runtime, 'offlineInstaller')
+    assert(!('bootstrapper' in receipt), 'Offline receipt contains a bootstrapper')
+  } else {
+    assert.equal(receipt.schema, 2)
+    assert.equal(receipt.variant, 'windows-standard')
+    assert.equal(receipt.runtime, 'embedBootstrapper')
+    assert(!('offlineRuntime' in receipt), 'Standard receipt contains an offline Runtime')
+  }
+  const pinFile = new URL(
+    offline ? './windows-webview2-runtime.json' : './windows-webview2-bootstrapper.json',
+    import.meta.url,
   )
-  const bootstrapperName = new URL(pin.downloadUrl).pathname.split('/').at(-1)
-  const member = receipt.bootstrapper
+  const stat = await lstat(pinFile)
+  assert(stat.isFile() && stat.size <= 16384, 'Expected a bounded regular WebView2 pin file')
+  const pin = JSON.parse(await readFile(pinFile, 'utf8'))
+  assert(Number.isSafeInteger(pin.bytes) && pin.bytes > 0 && pin.bytes <= 512 * 1024 * 1024)
+  assert.match(pin.sha256, /^[a-f0-9]{64}$/)
+  // Tauri removes the X64 suffix from the offline installer inside NSIS.
+  const name = offline
+    ? 'MicrosoftEdgeWebView2RuntimeInstaller.exe'
+    : new URL(pin.downloadUrl).pathname.split('/').at(-1)
+  const member = offline ? receipt.offlineRuntime : receipt.bootstrapper
   assert(
-    member && [bootstrapperName, '$TEMP\\' + bootstrapperName].includes(member.member),
-    'Expected pinned bootstrapper member',
+    member && [name, '$TEMP\\' + name].includes(member.member),
+    'Expected pinned WebView2 member',
   )
   assert.equal(member.bytes, pin.bytes)
   assert.equal(member.sha256, pin.sha256)

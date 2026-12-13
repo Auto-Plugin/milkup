@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, writeFile, rm, symlink } from 'node:fs/promises'
+import { copyFile, mkdtemp, readFile, writeFile, rm, symlink } from 'node:fs/promises'
+import { pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
@@ -55,26 +56,28 @@ test('installer receipt binds exact source, variant, file bytes, and local filen
   }
 })
 
-test('embedded standard receipt binds the pinned member and outer installer; historical receipts remain readable', async (t) => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'milkup-bootstrapper-receipt-'))
+async function embeddedFixture(t, variant) {
+  const dir = await mkdtemp(path.join(tmpdir(), 'milkup-webview2-receipt-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  const sourceSha = 'a'.repeat(40),
-    variant = 'windows-standard',
-    version = '2.0.0-beta.10'
+  const sourceSha = 'a'.repeat(40)
+  const version = '2.0.0-beta.10'
   const content = Buffer.from('synthetic archive receipt')
   const sha256 = createHash('sha256').update(content).digest('hex')
   const name = 'milkup-' + version + '-' + variant + '-' + sourceSha.slice(0, 12) + '.exe'
-  const pin = JSON.parse(
-    await readFile(new URL('./windows-webview2-bootstrapper.json', import.meta.url)),
-  )
-  const bootstrapper = {
-    member: '$TEMP\\MicrosoftEdgeWebview2Setup.exe',
+  const offline = variant === 'windows-offline'
+  const key = offline ? 'offlineRuntime' : 'bootstrapper'
+  const pinFile = offline ? 'windows-webview2-runtime.json' : 'windows-webview2-bootstrapper.json'
+  const pin = JSON.parse(await readFile(new URL(pinFile, import.meta.url)))
+  const member = {
+    member: offline
+      ? '$TEMP\\MicrosoftEdgeWebView2RuntimeInstaller.exe'
+      : '$TEMP\\MicrosoftEdgeWebview2Setup.exe',
     bytes: pin.bytes,
     sha256: pin.sha256,
     archiveSha256: sha256,
   }
   const receipt = {
-    schema: 2,
+    schema: offline ? 1 : 2,
     status: 'built-not-installed',
     sourceSha,
     variant,
@@ -82,30 +85,97 @@ test('embedded standard receipt binds the pinned member and outer installer; his
     signed: false,
     releasePublished: false,
     architecture: 'x86_64',
-    runtime: 'embedBootstrapper',
+    runtime: offline ? 'offlineInstaller' : 'embedBootstrapper',
     installer: { name, bytes: content.length, sha256 },
-    bootstrapper,
+    [key]: member,
   }
-  const check = async (data) => {
+  const check = async (data, verify = verifyCandidate) => {
     await writeFile(path.join(dir, 'manifest.json'), JSON.stringify(data))
-    return verifyCandidate(dir, sourceSha, variant)
+    return verify(dir, sourceSha, variant)
   }
   await writeFile(path.join(dir, name), content)
-  assert.equal((await check(receipt)).bootstrapper.sha256, pin.sha256)
-  for (const invalid of [
-    { schema: 1 },
-    { runtime: 'downloadBootstrapper' },
-    { bootstrapper: null },
-    { offlineRuntime: {} },
-    { bootstrapper: { ...bootstrapper, member: 'MicrosoftEdgeWebView2RuntimeInstaller.exe' } },
-    { bootstrapper: { ...bootstrapper, bytes: pin.bytes + 1 } },
-    { bootstrapper: { ...bootstrapper, sha256: sha256 } },
-    { bootstrapper: { ...bootstrapper, archiveSha256: pin.sha256 } },
-  ])
-    await assert.rejects(check({ ...receipt, ...invalid }))
+  return { check, receipt, member, key, pinFile }
+}
+
+for (const variant of ['windows-standard', 'windows-offline']) {
+  test(variant + ' binds the exact embedded WebView2 member and outer installer', async (t) => {
+    const { check, receipt, member, key } = await embeddedFixture(t, variant)
+    const offline = variant === 'windows-offline'
+    assert.equal((await check(receipt))[key].sha256, member.sha256)
+    const root = { ...member, member: member.member.slice('$TEMP\\'.length) }
+    assert.deepEqual((await check({ ...receipt, [key]: root }))[key], root)
+    for (const invalid of [
+      { schema: offline ? 2 : 1 },
+      { runtime: 'downloadBootstrapper' },
+      { runtime: undefined },
+      { [key]: null },
+      { [key]: undefined },
+      { [offline ? 'bootstrapper' : 'offlineRuntime']: {} },
+    ])
+      await assert.rejects(check({ ...receipt, ...invalid }))
+    for (const invalid of [
+      {
+        member: offline
+          ? 'MicrosoftEdgeWebview2Setup.exe'
+          : 'MicrosoftEdgeWebView2RuntimeInstaller.exe',
+      },
+      { member: 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe' },
+      { member: 'other\\' + root.member },
+      { bytes: member.bytes + 1 },
+      { sha256: receipt.installer.sha256 },
+      { archiveSha256: member.sha256 },
+    ])
+      await assert.rejects(check({ ...receipt, [key]: { ...member, ...invalid } }))
+  })
+}
+
+test('legacy download receipts remain readable only for the standard package', async (t) => {
+  const { check, receipt } = await embeddedFixture(t, 'windows-standard')
   const legacy = { ...receipt, schema: 1, runtime: 'downloadBootstrapper' }
   delete legacy.bootstrapper
   assert.equal((await check(legacy)).runtime, 'downloadBootstrapper')
+  await assert.rejects(check({ ...legacy, offlineRuntime: {} }))
+  await assert.rejects(check({ ...legacy, runtime: 'embedBootstrapper' }))
+})
+
+test('offline schema 1 cannot omit or reuse a previous runtime receipt', async (t) => {
+  const { check, receipt, member } = await embeddedFixture(t, 'windows-offline')
+  const missing = { ...receipt }
+  delete missing.offlineRuntime
+  await assert.rejects(check(missing), /pinned WebView2 member/)
+  await assert.rejects(check({ ...missing, runtime: undefined }))
+  const previous = {
+    ...member,
+    bytes: 294666976,
+    sha256: 'e5b687c6ac28691e4d367f2f697e702f387cac7d41c3eacb28a81af1661ad81b',
+  }
+  await assert.rejects(check({ ...receipt, offlineRuntime: previous }))
+})
+
+test('the isolated repair verifier can read both pins using only staged files', async (t) => {
+  const stage = await mkdtemp(path.join(tmpdir(), 'milkup-verifier-stage-'))
+  t.after(() => rm(stage, { recursive: true, force: true }))
+  const script = await readFile(
+    new URL('./run-repair-health-standard.ps1', import.meta.url),
+    'utf8',
+  )
+  const list = script.match(/^\s*\$files=@\(([^)]+)\)/m)
+  assert(list, 'Expected the isolated repair staging list')
+  for (const [, leaf] of list[1].matchAll(/'scripts\/release\/([^'/]+)'/g)) {
+    if (leaf === 'verify-candidate.mjs' || leaf.startsWith('windows-webview2-'))
+      await copyFile(new URL(leaf, import.meta.url), path.join(stage, leaf))
+  }
+  const staged = await import(pathToFileURL(path.join(stage, 'verify-candidate.mjs')).href)
+  for (const variant of ['windows-standard', 'windows-offline']) {
+    const { check, receipt, pinFile, key } = await embeddedFixture(t, variant)
+    const verify = staged.verifyCandidate
+    assert.deepEqual((await check(receipt, verify))[key], receipt[key])
+    const pin = path.join(stage, pinFile)
+    await writeFile(pin, '{}')
+    await assert.rejects(check(receipt, verify))
+    await rm(pin)
+    await assert.rejects(check(receipt, verify), { code: 'ENOENT' })
+  }
 })
 
 test('Linux schema 1 identifies a system WebKit candidate only', async (t) => {
