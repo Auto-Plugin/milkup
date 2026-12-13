@@ -85,7 +85,11 @@ function fixture(composing = true, anchor = 6, head = 1) {
       dirty: false,
     },
     pendingCompositionNotice: 'pending',
-    renderSession() {},
+    importantNotice: false,
+    renderedNotice: undefined,
+    renderSession() {
+      host.renderedNotice = host.importantNotice ? host.notice : undefined
+    },
     isDocumentBusy: () => false,
     isDocumentSaving: () => false,
     closeConfirmOpen: false,
@@ -202,6 +206,12 @@ for (const phase of [
   assert.equal(f.calls.replace, Number(shouldApply))
   assert.equal(f.calls.focus, Number(shouldApply))
   if (!shouldApply && phase !== 'retired') f.unchanged()
+  if (!baseline) {
+    const cancelled = ['during-read', 'cancelled', 'committed'].includes(phase)
+    if (cancelled) assert.match(f.host.renderedNotice, /^重新载入已取消/)
+    else if (phase === 'before-read') assert.equal(f.host.renderedNotice, 'pending')
+    else assert.equal(f.host.renderedNotice, undefined)
+  }
   console.log(phase, 'read', f.calls.read, 'replace', f.calls.replace, 'focus', f.calls.focus)
 }
 for (const active of [true, false]) {

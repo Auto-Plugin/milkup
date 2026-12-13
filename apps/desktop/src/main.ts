@@ -4149,6 +4149,7 @@ async function reloadExternalDocument(): Promise<void> {
     closeConfirmOpen
   ) {
     if (view === admitted.view && session.documentId === admitted.documentId) {
+      importantNotice = true
       notice = '重新载入已取消：文档或编辑状态已改变，当前内容已保留。'
       renderSession()
     }
