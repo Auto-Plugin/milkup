@@ -160,7 +160,7 @@ export async function installedOutlineRegression(app, work, checkpoint) {
   await editFocus()
   await app.keys('# Parent\uE007### Child')
   await expectTitles([['Parent', '1'], ['Child', '3']], 'added headings replace previous document')
-  await app.click(panel + ' [aria-level="3"] .plugin-list-item')
+  await app.click(panel + ' .plugin-list-item[aria-level="3"]')
   await app.until(async () => (await app.state()).cursor === '# Parent\n'.length, 'child offset')
   await app.keys('\uE011')
   await app.keys('#')
