@@ -161,10 +161,11 @@ export class EditorView {
   private markdownParseState: EditorMarkdownParseState
   private readonly ownerDocument: Document
   private readonly assetProvider: AssetProvider | undefined
-  private readonly controlledRenderers: readonly ControlledRenderer[]
-  private readonly markdownSyntax: readonly ControlledMarkdownSyntax[]
+  private controlledRenderers: readonly ControlledRenderer[]
+  private markdownSyntax: readonly ControlledMarkdownSyntax[]
   private readonly externalDispatch: EditorViewDispatch | undefined
   private selectionGeneration = 0
+  private compositionGeneration = 0
   private readonly composition = new CompositionSession()
   private dragAnchor: number | undefined
   private isDraggingSelection = false
@@ -264,6 +265,7 @@ export class EditorView {
   private readonly handleCompositionStartEvent = (event?: CompositionEvent): void => {
     if (!this.editable) return
     this.clearSelectionDrag()
+    this.compositionGeneration++
     this.composition.start(event?.data || this.inputDOM.value)
     this.renderCompositionBoundary()
   }
@@ -369,6 +371,30 @@ export class EditorView {
 
   get isComposing(): boolean {
     return this.composition.active
+  }
+
+  /** A cancelled composition can leave both document and selection unchanged. */
+  get compositionRevision(): number {
+    return this.compositionGeneration
+  }
+
+  /** Replace the renderer and parser bindings without rebuilding the input
+   * proxy. Rendering only replaces content and overlay layers, so the current
+   * composition and directed selection stay with their original EditorState. */
+  setPluginContributions(
+    renderers: readonly ControlledRenderer[],
+    syntax: readonly ControlledMarkdownSyntax[] = [],
+  ): void {
+    const nextSyntax = Object.freeze([...syntax])
+    const parsed = createEditorMarkdownParseState(
+      this.currentState.doc.text,
+      nextSyntax,
+      this.markdownParseState.version + 1,
+    )
+    this.controlledRenderers = Object.freeze([...renderers])
+    this.markdownSyntax = nextSyntax
+    this.markdownParseState = parsed
+    this.render()
   }
 
   setDocumentPresentation(config: DocumentPresentationConfig | undefined): void {
@@ -1946,13 +1972,14 @@ export interface EditorMarkdownParseState {
 function createEditorMarkdownParseState(
   source: string,
   syntaxExtensions: readonly ControlledMarkdownSyntax[] = [],
+  version = 0,
 ): EditorMarkdownParseState {
   const parsed = parseMarkdown(source, { syntaxExtensions })
 
   return Object.freeze({
     cache: createMarkdownParseCache(parsed),
     reusedPreviousTree: false,
-    version: 0,
+    version,
   })
 }
 

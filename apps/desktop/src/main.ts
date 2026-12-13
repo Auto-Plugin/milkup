@@ -694,7 +694,7 @@ const documentTransitions = createDocumentTransitionController({
     await sourceView?.flushPendingEdits()
     // A clean document can still have a native candidate awaiting its final
     // event. Do not replace its input or infer a commit from blur.
-    if ((sourceView ?? view)?.isComposing) throw new Error(pendingCompositionNotice)
+    if (compositionOwnsSelection()) throw new Error(pendingCompositionNotice)
   },
   save: () => saveDocument(),
   saveFailureMessage: () => notice,
@@ -3004,7 +3004,9 @@ function refreshPluginContributionsInViews(reason: 'changed' | 'catalog-ready' =
   catalogReadyRefresh.reset()
   desktopDocumentPresentation.clear()
   sourceView?.setDocumentPresentation(createDesktopDocumentPresentation())
-  view?.setDocumentPresentation(createDesktopDocumentPresentation())
+  view?.setDocumentPresentation(
+    createDesktopDocumentPresentation(view.isComposing ? installed?.scope : undefined),
+  )
   void desktopPluginUi.sync(session.documentId)
   const action = resolvePluginContributionViewRefreshAction({
     hasEditorView: view !== undefined,
@@ -3034,6 +3036,17 @@ function refreshPluginContributionsInViews(reason: 'changed' | 'catalog-ready' =
   }
 
   if (action === 'recreate-editor') {
+    // Destroying the proxy detaches compositionend. Refresh even revoked plugin
+    // bindings immediately, without moving focus or replacing the active draft.
+    if (view?.isComposing) {
+      const bindings = currentEditorPluginBindings()
+      view.setPluginContributions(
+        createDesktopControlledRenderers(),
+        desktopPluginManager.state().contributions.markdownSyntax,
+      )
+      if (installed) installed.bindings = bindings
+      return
+    }
     const restoreEditorFocus = editorRoot.contains(document.activeElement)
     recreateEditorView()
     if (restoreEditorFocus) {
@@ -3668,10 +3681,14 @@ function isDocumentInputLocked(): boolean {
 
 function blockDuringComposition(): boolean {
   if (!(sourceView ?? view)?.isComposing) return false
+  showPendingCompositionNotice()
+  return true
+}
+
+function showPendingCompositionNotice(): void {
   importantNotice = true
   notice = pendingCompositionNotice
   renderSession()
-  return true
 }
 
 function runDocumentSave(task: () => Promise<boolean>, allowEditing = false): Promise<boolean> {
@@ -4086,6 +4103,11 @@ async function reloadExternalDocument(): Promise<void> {
     return
   }
 
+  if (view.isComposing) {
+    showPendingCompositionNotice()
+    return
+  }
+
   if (session.externalChangeState !== 'modified-clean') {
     importantNotice = true
     notice = blockedReloadNotice(session.externalChangeState)
@@ -4097,6 +4119,7 @@ async function reloadExternalDocument(): Promise<void> {
   const request = ++externalReloadSequence
   const admitted = {
     view,
+    compositionRevision: view.compositionRevision,
     document: state.doc,
     documentId: session.documentId,
     documentVersion: session.documentVersion,
@@ -4110,6 +4133,10 @@ async function reloadExternalDocument(): Promise<void> {
   if (request !== externalReloadSequence) return
   if (
     view !== admitted.view ||
+    // A preedit can start and cancel during the read without making the
+    // document dirty. Do not reset the selection restored by cancellation.
+    view.isComposing ||
+    view.compositionRevision !== admitted.compositionRevision ||
     state.doc !== admitted.document ||
     session.documentId !== admitted.documentId ||
     session.documentVersion !== admitted.documentVersion ||
@@ -4148,10 +4175,18 @@ async function reloadExternalDocument(): Promise<void> {
   applyEditorViewState()
   notice = messages.notices.reloadedExternal
   renderSession()
-  view.inputDOM.focus({ preventScroll: true })
+  if (view) view.inputDOM.focus({ preventScroll: true })
+  else focusActiveView()
 }
 
 async function reloadLargeExternalDocument(): Promise<void> {
+  // A finalized replacement may still own its range in the source edit queue.
+  // Do not enter the readonly loading phase or prompt for discard ahead of it.
+  if (sourceView?.hasPendingComposition) {
+    showPendingCompositionNotice()
+    return
+  }
+
   const path = session.file?.path ?? largeDocumentPreview?.source.path
 
   if (!path) {
