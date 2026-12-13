@@ -99,6 +99,16 @@ async function files(directory) {
   return result
 }
 export async function buildCandidate(name, output, expectedSha) {
+  return buildBundle(name, output, expectedSha, null)
+}
+
+// This shell cannot run on its own. Only private_webkit.py may turn it
+// into a deliverable after checking the engine, dependencies and PDF binding.
+async function buildBundle(name, output, expectedSha, privateInstall) {
+  if (privateInstall !== null) {
+    assert.equal(name, 'linux-deb')
+    assert.match(privateInstall, /^[a-f0-9]{64}$/)
+  }
   const variant = variants[name]
   assert.ok(
     variant && variant.platform === process.platform && process.arch === 'x64',
@@ -139,6 +149,7 @@ export async function buildCandidate(name, output, expectedSha) {
       '--ci',
       '--target',
       variant.target,
+      ...(privateInstall ? ['--features', 'private-webkit'] : []),
       '--bundles',
       ...variant.bundles,
       '--config',
@@ -147,7 +158,12 @@ export async function buildCandidate(name, output, expectedSha) {
       '--locked',
     ],
     {
-      env: { ...process.env, CARGO_TARGET_DIR: targetDir, CARGO_INCREMENTAL: '0' },
+      env: {
+        ...process.env,
+        CARGO_TARGET_DIR: targetDir,
+        CARGO_INCREMENTAL: '0',
+        ...(privateInstall && { MILKUP_WEBKIT_INSTALL_SHA256: privateInstall }),
+      },
     },
   )
   assert.equal(git('status', '--porcelain'), '', 'Build modified tracked source')
@@ -156,6 +172,10 @@ export async function buildCandidate(name, output, expectedSha) {
   assert.equal(found.length, 1, 'Expected exactly one native installer')
   const stat = await lstat(found[0])
   assert.ok(stat.size > 0 && stat.size <= 512 * 1024 * 1024, 'Unexpected installer size')
+  if (privateInstall) {
+    await copyFile(found[0], path.join(output, 'unassembled.deb'))
+    return
+  }
   const destination = `milkup-${version}-${name}-${expectedSha.slice(0, 12)}${variant.extension}`
   const runtimeMember = runtimeInput
     ? await verifyWindowsRuntimeMember(
@@ -226,7 +246,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   const [variant, output, sha, ...extra] = process.argv.slice(2)
   assert.ok(
     variant && output && sha && !extra.length,
-    'Usage: build-candidate.mjs <windows-standard|windows-offline|linux-deb> <new-output-directory> <exact-commit-sha>',
+    'Usage: build-candidate.mjs <windows-standard|windows-offline|linux-deb|linux-private-shell> <new-output-directory> <exact-commit-sha>',
   )
-  await buildCandidate(variant, output, sha)
+  if (variant === 'linux-private-shell') {
+    await buildBundle('linux-deb', output, sha, process.env.MILKUP_WEBKIT_INSTALL_SHA256)
+  } else {
+    await buildCandidate(variant, output, sha)
+  }
 }

@@ -1,6 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(feature = "private-webkit")]
+mod private_webkit;
+
 fn main() {
+    #[cfg(feature = "private-webkit")]
+    if let Err(error) = private_webkit::verify(env!("MILKUP_WEBKIT_INSTALL_SHA256")) {
+        eprintln!("Milkup private WebKit runtime unavailable: {error}");
+        std::process::exit(1);
+    }
     if milkup_mermaid_engine::run_helper_if_requested() {
         return;
     }

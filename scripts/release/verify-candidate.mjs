@@ -5,12 +5,42 @@ import { lstat, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
+// Schema 1 debs rely on system WebKitGTK. The archive hash alone cannot
+// attest to a bundled engine or to a successful installation.
+function checkSystemWebKitReceipt(receipt) {
+  assert.equal(receipt.runtime, 'system-webkitgtk-4.1')
+  const fields = [
+    'schema',
+    'status',
+    'sourceSha',
+    'version',
+    'variant',
+    'outerInstallerVersion',
+    'architecture',
+    'runtime',
+    'channel',
+    'installer',
+    'signed',
+    'releasePublished',
+    'installedAcceptance',
+    'rollbackAcceptance',
+    'limitations',
+  ]
+  for (const key of Object.keys(receipt))
+    assert(fields.includes(key), `Unexpected Linux candidate field: ${key}`)
+  assert.deepEqual(Object.keys(receipt.installer).sort(), ['bytes', 'name', 'sha256'])
+  if ('outerInstallerVersion' in receipt) assert.equal(receipt.outerInstallerVersion, null)
+  assert.equal(receipt.installedAcceptance, 'not-run')
+  assert.equal(receipt.rollbackAcceptance, 'not-run')
+}
+
 async function checkRuntimeReceipt(receipt) {
   if (receipt.schema === 1) {
     assert(
       !('bootstrapper' in receipt),
       'Bootstrapper member requires a version 2 standard receipt',
     )
+    if (receipt.variant === 'linux-deb') checkSystemWebKitReceipt(receipt)
     if (receipt.variant === 'windows-standard') {
       assert(!('offlineRuntime' in receipt), 'Standard receipt contains an offline Runtime')
       if (receipt.runtime !== undefined) assert.equal(receipt.runtime, 'downloadBootstrapper')

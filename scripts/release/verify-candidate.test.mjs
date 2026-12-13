@@ -107,3 +107,53 @@ test('embedded standard receipt binds the pinned member and outer installer; his
   delete legacy.bootstrapper
   assert.equal((await check(legacy)).runtime, 'downloadBootstrapper')
 })
+
+test('Linux schema 1 identifies a system WebKit candidate only', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'milkup-linux-receipt-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sourceSha = 'a'.repeat(40),
+    variant = 'linux-deb',
+    version = '2.0.0-beta.10'
+  const content = Buffer.from('synthetic receipt fixture, not an installable package')
+  const sha256 = createHash('sha256').update(content).digest('hex')
+  const name = `milkup-${version}-${variant}-${sourceSha.slice(0, 12)}.deb`
+  const receipt = {
+    schema: 1,
+    status: 'built-not-installed',
+    sourceSha,
+    variant,
+    version,
+    architecture: 'x86_64',
+    runtime: 'system-webkitgtk-4.1',
+    channel: { configured: false, channel: 'beta' },
+    installer: { name, bytes: content.length, sha256 },
+    signed: false,
+    releasePublished: false,
+    installedAcceptance: 'not-run',
+    rollbackAcceptance: 'not-run',
+    limitations: ['Requires system WebKitGTK'],
+  }
+  const check = async (changes) => {
+    await writeFile(path.join(dir, 'manifest.json'), JSON.stringify({ ...receipt, ...changes }))
+    return verifyCandidate(dir, sourceSha, variant)
+  }
+  await writeFile(path.join(dir, name), content)
+  assert.equal((await check({ outerInstallerVersion: null })).runtime, receipt.runtime)
+  // Earlier builds omitted the Windows-only version field.
+  assert.equal((await check({})).installer.sha256, sha256)
+  for (const invalid of [
+    { schema: 2 },
+    { runtime: undefined },
+    { runtime: null },
+    { runtime: 'private-webkitgtk-2.54.4' },
+    { runtime: 'offlineInstaller' },
+    { bootstrapper: null },
+    { offlineRuntime: {} },
+    { privateRuntime: { sha256 } },
+    { installer: { ...receipt.installer, runtime: 'private' } },
+    { outerInstallerVersion: version },
+    { installedAcceptance: 'passed' },
+    { rollbackAcceptance: 'passed' },
+  ])
+    await assert.rejects(check(invalid), JSON.stringify(invalid))
+})

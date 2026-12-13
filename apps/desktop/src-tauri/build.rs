@@ -1,4 +1,33 @@
+#[cfg(feature = "private-webkit")]
+#[path = "src/private_webkit_contract.rs"]
+mod private_webkit_contract;
+
+#[cfg(feature = "private-webkit")]
+fn bind_private_webkit() {
+    use private_webkit_contract::{valid_sha256, LIBDIR};
+
+    assert_eq!(
+        std::env::var("TARGET").as_deref(),
+        Ok("x86_64-unknown-linux-gnu"),
+        "The private WebKit runtime requires Linux amd64 with glibc"
+    );
+    println!("cargo:rerun-if-changed=src/private_webkit_contract.rs");
+    println!("cargo:rerun-if-env-changed=MILKUP_WEBKIT_INSTALL_SHA256");
+    let digest = std::env::var("MILKUP_WEBKIT_INSTALL_SHA256")
+        .expect("The private WebKit build requires MILKUP_WEBKIT_INSTALL_SHA256");
+    assert!(
+        valid_sha256(&digest),
+        "MILKUP_WEBKIT_INSTALL_SHA256 must contain 64 lowercase hexadecimal digits"
+    );
+    println!("cargo:rustc-env=MILKUP_WEBKIT_INSTALL_SHA256={digest}");
+    // DT_RPATH applies to indirect dependencies too. The editor and its
+    // re-executed helpers use the same ELF without exporting a loader path.
+    println!("cargo:rustc-link-arg-bin=milkup-desktop=-Wl,--disable-new-dtags,-rpath,{LIBDIR}");
+}
+
 fn main() {
+    #[cfg(feature = "private-webkit")]
+    bind_private_webkit();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         cc::Build::new()
             .file("src/output_macos_native.m")
