@@ -16,6 +16,7 @@ async function fixture(page: Page, mode = 'valid', discoveryMode = 'available') 
         checks: 0,
         discoveries: 0,
         opens: 0,
+        failOpen: false,
       }
       const host = window as unknown as {
         releaseFixture: typeof state
@@ -34,6 +35,10 @@ async function fixture(page: Page, mode = 'valid', discoveryMode = 'available') 
         async open(...args: unknown[]) {
           if (args.length) throw Error('Unexpected release URL or arguments')
           state.opens++
+          if (state.failOpen) {
+            state.failOpen = false
+            throw Error('No default browser')
+          }
         },
       }
       host.releaseTransport = {
@@ -189,6 +194,74 @@ test('disabling startup checks survives reload and keeps manual discovery indepe
   await expect(page.locator('[data-application-update-dot]')).toBeVisible()
   expect(await discoveryCount(page)).toBe(1)
   expect(await checkCount(page)).toBe(0)
+})
+
+test('an unreadable startup preference leaves only manual checks enabled', async ({ page }) => {
+  await page.addInitScript(() => {
+    const read = Storage.prototype.getItem
+    Storage.prototype.getItem = function (key) {
+      if (key === 'milkup.desktop.officialReleases.checkOnStartup') throw new Error('Unavailable')
+      return read.call(this, key)
+    }
+  })
+  await fixture(page)
+  await open(page)
+  await expect(panel(page).getByRole('checkbox', { name: '启动时检查更新' })).toBeDisabled()
+  await expect(panel(page)).toContainText('无法读取启动检查设置')
+  expect(await discoveryCount(page)).toBe(0)
+  await panel(page).getByRole('button', { name: '检查更新', exact: true }).click()
+  await expect(panel(page).getByRole('button', { name: '在 GitHub 查看此版本' })).toBeVisible()
+  expect(await discoveryCount(page)).toBe(1)
+  expect(await checkCount(page)).toBe(0)
+})
+
+test('a failed preference write restores the persisted opt-out', async ({ page }) => {
+  await page.addInitScript(() => {
+    const key = 'milkup.desktop.officialReleases.checkOnStartup'
+    localStorage.setItem(key, 'false')
+    const write = Storage.prototype.setItem
+    Storage.prototype.setItem = function (name, value) {
+      if (name === key) throw new Error('Quota exceeded')
+      write.call(this, name, value)
+    }
+  })
+  await fixture(page)
+  await open(page)
+  const startup = panel(page).getByRole('checkbox', { name: '启动时检查更新' })
+  await startup.click()
+  await expect(startup).not.toBeChecked()
+  await expect(panel(page)).toContainText('无法保存启动检查设置')
+  expect(await discoveryCount(page)).toBe(0)
+})
+
+test('only a user action opens the selected release and a failed browser launch is retryable', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 760, height: 520 })
+  await fixture(page, 'unconfigured')
+  await open(page)
+  const view = panel(page).getByRole('button', { name: '在 GitHub 查看此版本' })
+  const calls = () =>
+    page.evaluate(() => (window as unknown as { releaseFixture: object }).releaseFixture)
+  const idle = { discoveries: 1, checks: 0, downloads: 0, installs: 0, cancels: 0 }
+  await expect(view).toBeVisible()
+  await expect(panel(page)).toContainText('请前往发布页手动下载和安装')
+  await view.evaluate((button: HTMLButtonElement) => button.click())
+  expect(await calls()).toMatchObject({ ...idle, opens: 0 })
+
+  await page.evaluate(() => {
+    ;(window as unknown as { releaseFixture: { failOpen: boolean } }).releaseFixture.failOpen = true
+  })
+  await view.press('Enter')
+  await expect(panel(page).getByRole('alert')).toContainText('无法打开 GitHub')
+  await expect(view).toBeFocused()
+  await expect(view).toBeEnabled()
+  await expect(page.locator('[data-application-update-dot]')).toBeVisible()
+  expect(await calls()).toMatchObject({ ...idle, opens: 1 })
+  await view.click()
+  await expect(panel(page).getByRole('alert')).toBeHidden()
+  await expect(view).toHaveAttribute('aria-busy', 'false')
+  expect(await calls()).toMatchObject({ ...idle, opens: 2 })
 })
 
 test('offline retry never claims current or displays an update badge', async ({ page }) => {

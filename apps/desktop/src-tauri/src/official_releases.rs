@@ -3,7 +3,7 @@ use std::time::Duration;
 use reqwest::{header, Client, StatusCode};
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{utils::config::BundleType, State};
 use tokio::sync::Mutex;
 
 const RELEASES_API: &str = "https://api.github.com/repos/Auto-Plugin/milkup/releases";
@@ -11,6 +11,8 @@ const RELEASES_PAGE: &str = "https://github.com/Auto-Plugin/milkup/releases/tag/
 const PAGE_SIZE: usize = 25;
 const MAX_PAGES: usize = 4;
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
+// Same artifact ceiling as build-candidate.mjs and verify-candidate.mjs.
+const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct OfficialReleases(Mutex<Option<Candidate>>);
@@ -75,11 +77,22 @@ enum Platform {
 
 impl Platform {
     fn current() -> Option<Self> {
-        match (std::env::consts::OS, std::env::consts::ARCH) {
-            ("windows", "x86_64") => Some(Self::Windows),
-            ("linux", "x86_64") if std::path::Path::new("/usr/bin/dpkg").is_file() => {
-                Some(Self::LinuxDeb)
-            }
+        let platform = Self::for_build(
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            tauri::utils::platform::bundle_type(),
+        )?;
+        if matches!(platform, Self::LinuxDeb) && !std::path::Path::new("/usr/bin/dpkg").is_file() {
+            return None;
+        }
+        Some(platform)
+    }
+
+    fn for_build(os: &str, arch: &str, bundle: Option<BundleType>) -> Option<Self> {
+        match (os, arch, bundle) {
+            ("windows", "x86_64", _) => Some(Self::Windows),
+            // dpkg may also be present on systems running an RPM or an AppImage.
+            ("linux", "x86_64", Some(BundleType::Deb)) => Some(Self::LinuxDeb),
             _ => None,
         }
     }
@@ -91,25 +104,29 @@ impl Platform {
         }
     }
 
-    fn matches(self, asset: &str, version: &Version) -> bool {
-        // build-candidate.mjs publishes these x86_64 variants using a 12-hex commit suffix.
-        let prefix = format!("milkup-{version}-");
-        let Some((variant, commit)) = asset
-            .strip_prefix(&prefix)
-            .and_then(|s| s.strip_suffix(self.extension()))
-            .and_then(|s| s.rsplit_once('-'))
-        else {
-            return false;
-        };
-        let variant_ok = match self {
-            Self::Windows => matches!(variant, "windows-standard" | "windows-offline"),
-            Self::LinuxDeb => variant == "linux-deb",
-        };
-        variant_ok
-            && commit.len() == 12
-            && commit
+    fn package_version(self, asset: &str) -> Option<Version> {
+        // build-candidate.mjs uses a 12-hex commit suffix for these x86_64 packages.
+        let (package, commit) = asset
+            .strip_prefix("milkup-")?
+            .strip_suffix(self.extension())?
+            .rsplit_once('-')?;
+        if commit.len() != 12
+            || !commit
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
+        }
+        let version = match self {
+            Self::Windows => package
+                .strip_suffix("-windows-standard")
+                .or_else(|| package.strip_suffix("-windows-offline"))?,
+            Self::LinuxDeb => package.strip_suffix("-linux-deb")?,
+        };
+        if version.len() > 128 {
+            return None;
+        }
+        Version::parse(version).ok()
     }
 }
 
@@ -151,21 +168,35 @@ impl Selection {
         if release.draft {
             return;
         }
-        let Some(version) = tag_version(&release.tag_name) else {
+        let tag = tag_version(&release.tag_name);
+        if matches!(channel, Channel::Stable)
+            && (release.prerelease || tag.as_ref().is_some_and(|v| !v.pre.is_empty()))
+        {
+            return;
+        }
+        let mut usable = false;
+        for asset in &release.assets {
+            let Some(package) = platform.package_version(&asset.name) else {
+                continue;
+            };
+            if Some(&package) == tag.as_ref() {
+                usable |=
+                    asset.state == "uploaded" && (1..=MAX_PACKAGE_BYTES).contains(&asset.size);
+            } else if package.cmp_precedence(installed).is_gt()
+                && (matches!(channel, Channel::Beta) || package.pre.is_empty())
+            {
+                // A filename can cast doubt on "current", but can never supply an open target.
+                self.uncertain_newer = true;
+            }
+        }
+        let Some(version) = tag else {
             return;
         };
         if version.major < installed.major {
             return;
         }
-        let tagged_prerelease = !version.pre.is_empty();
-        if matches!(channel, Channel::Stable) && (release.prerelease || tagged_prerelease) {
-            return;
-        }
         let newer = version.cmp_precedence(installed).is_gt();
-        let usable = release
-            .assets
-            .iter()
-            .any(|a| a.state == "uploaded" && a.size > 0 && platform.matches(&a.name, &version));
+        let tagged_prerelease = !version.pre.is_empty();
         if !usable || release.prerelease != tagged_prerelease {
             if newer
                 && release
@@ -295,13 +326,20 @@ async fn discover(
 
 async fn read_page(client: &Client, page: usize) -> Result<(Vec<Release>, bool), String> {
     // Always construct the next request locally. Never follow a Link or an asset URL.
-    let mut response = client
+    let response = client
         .get(format!("{RELEASES_API}?page={page}&per_page={PAGE_SIZE}"))
         .header(header::ACCEPT, "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
         .await
         .map_err(|e| e.to_string())?;
+    decode_page(response, page).await
+}
+
+async fn decode_page(
+    mut response: reqwest::Response,
+    page: usize,
+) -> Result<(Vec<Release>, bool), String> {
     if response.status() != StatusCode::OK {
         return Err(format!(
             "GitHub Releases HTTP {}",

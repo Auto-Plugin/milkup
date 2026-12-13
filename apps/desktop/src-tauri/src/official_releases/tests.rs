@@ -146,11 +146,21 @@ fn stable_skips_drafts_and_both_kinds_of_prerelease_label() {
 fn accepts_only_versioned_packaging_contracts_for_the_actual_platform() {
     let v = "2.0.0-beta.11";
     for variant in ["windows-standard", "windows-offline"] {
-        assert!(Platform::Windows.matches(&name(v, variant), &version(v)));
-        assert!(!Platform::LinuxDeb.matches(&name(v, variant), &version(v)));
+        assert_eq!(
+            Platform::Windows.package_version(&name(v, variant)),
+            Some(version(v))
+        );
+        assert!(Platform::LinuxDeb
+            .package_version(&name(v, variant))
+            .is_none());
     }
-    assert!(Platform::LinuxDeb.matches(&name(v, "linux-deb"), &version(v)));
-    assert!(!Platform::Windows.matches(&name(v, "linux-deb"), &version(v)));
+    assert_eq!(
+        Platform::LinuxDeb.package_version(&name(v, "linux-deb")),
+        Some(version(v))
+    );
+    assert!(Platform::Windows
+        .package_version(&name(v, "linux-deb"))
+        .is_none());
     for filename in [
         name("2.0.0-beta.12", "windows-standard"),
         name(v, "windows-arm64"),
@@ -160,11 +170,13 @@ fn accepts_only_versioned_packaging_contracts_for_the_actual_platform() {
         format!("milkup-{v}-windows-standard-{SHA}Z.exe"),
     ] {
         assert!(
-            !Platform::Windows.matches(&filename, &version(v)),
+            Platform::Windows.package_version(&filename) != Some(version(v)),
             "{filename}"
         );
     }
-    assert!(!Platform::LinuxDeb.matches("milkup_2.0.0_arm64.deb", &version(v)));
+    assert!(Platform::LinuxDeb
+        .package_version("milkup_2.0.0_arm64.deb")
+        .is_none());
     let other = release(v, &[name(v, "windows-offline")]);
     assert!(matches!(
         select(vec![other], Channel::Beta, Platform::LinuxDeb, true).0,
@@ -433,4 +445,121 @@ fn release_title_or_url_cannot_supply_a_version_or_an_open_target() {
             assert!(target.is_none());
         }
     }
+}
+
+#[test]
+fn oversized_installers_cannot_authorize_a_page_or_confirm_current() {
+    let newer = "2.0.1";
+    let max = 512 * 1024 * 1024;
+    for (platform, variant) in [
+        (Platform::Windows, "windows-standard"),
+        (Platform::Windows, "windows-offline"),
+        (Platform::LinuxDeb, "linux-deb"),
+    ] {
+        let rows = |size| {
+            let mut next = release(newer, &[name(newer, variant)]);
+            next.assets[0].size = size;
+            vec![release(INSTALLED, &[name(INSTALLED, variant)]), next]
+        };
+        let (status, target) = select(rows(max + 1), Channel::Beta, platform, true);
+        assert_eq!(status, ReleaseStatus::Indeterminate);
+        assert!(target.is_none());
+        let (_, target) = select(rows(max), Channel::Beta, platform, true);
+        assert_eq!(target.unwrap().tag, "v2.0.1");
+    }
+}
+
+#[test]
+fn mistagged_newer_packages_prevent_a_false_current_without_authorizing_a_page() {
+    for (platform, variant) in [
+        (Platform::Windows, "windows-offline"),
+        (Platform::LinuxDeb, "linux-deb"),
+    ] {
+        for tag in ["v2.0.x", "v2.0.0-beta.9"] {
+            let known = release(INSTALLED, &[name(INSTALLED, variant)]);
+            let mut row = release("2.0.1", &[name("2.0.1", variant)]);
+            row.tag_name = tag.into();
+            let (status, target) = select(vec![known, row], Channel::Beta, platform, true);
+            assert_eq!(status, ReleaseStatus::Indeterminate, "{tag}");
+            assert!(target.is_none());
+        }
+    }
+}
+
+#[test]
+fn only_supported_x64_packages_are_eligible_for_their_own_platform() {
+    assert!(matches!(
+        Platform::for_build("windows", "x86_64", Some(BundleType::Nsis)),
+        Some(Platform::Windows)
+    ));
+    assert!(matches!(
+        Platform::for_build("linux", "x86_64", Some(BundleType::Deb)),
+        Some(Platform::LinuxDeb)
+    ));
+    for bundle in [Some(BundleType::Rpm), Some(BundleType::AppImage), None] {
+        assert!(Platform::for_build("linux", "x86_64", bundle).is_none());
+    }
+    assert!(Platform::for_build("linux", "aarch64", Some(BundleType::Deb)).is_none());
+    assert!(Platform::for_build("windows", "aarch64", Some(BundleType::Nsis)).is_none());
+}
+
+#[tokio::test]
+async fn rejects_redirects_http_errors_and_invalid_or_oversized_pages() {
+    let response = |status: u16, bytes: Vec<u8>| {
+        tauri::http::Response::builder()
+            .status(status)
+            .header(header::LOCATION, "https://unrelated.invalid/")
+            .body(bytes)
+            .unwrap()
+            .into()
+    };
+    for status in [301, 302, 403, 429, 503] {
+        assert_eq!(
+            decode_page(response(status, b"[]".to_vec()), 1).await.err(),
+            Some(format!("GitHub Releases HTTP {status}"))
+        );
+    }
+    for body in ["", "{}", "[{}]", "[", "[null]"] {
+        assert_eq!(
+            decode_page(response(200, body.as_bytes().to_vec()), 1)
+                .await
+                .err(),
+            Some("Invalid GitHub release list".into())
+        );
+    }
+    let mut bytes = b"[]".to_vec();
+    bytes.resize(MAX_PAGE_BYTES, b' ');
+    let (rows, more) = decode_page(response(200, bytes.clone()), 1).await.unwrap();
+    assert!(rows.is_empty() && !more);
+    bytes.push(b' ');
+    assert_eq!(
+        decode_page(response(200, bytes), 1).await.err(),
+        Some("GitHub release list too large".into())
+    );
+}
+
+#[tokio::test]
+async fn a_later_page_failure_does_not_expose_a_partial_candidate() {
+    let result = scan_pages(
+        &version(INSTALLED),
+        Channel::Beta,
+        Platform::LinuxDeb,
+        |page| {
+            let builder = tauri::http::Response::builder();
+            let response = if page == 1 {
+                let row = json!({
+                    "tag_name": "v2.0.1", "draft": false, "prerelease": false,
+                    "assets": [{"name": name("2.0.1", "linux-deb"), "size": 100, "state": "uploaded"}]
+                });
+                let link = format!("<{RELEASES_API}?page=2&per_page=25>; rel=\"next\"");
+                builder.header(header::LINK, link).body(json!([row]).to_string())
+            } else {
+                builder.status(429).body(String::new())
+            }
+            .unwrap();
+            decode_page(response.into(), page)
+        },
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), "GitHub Releases HTTP 429");
 }

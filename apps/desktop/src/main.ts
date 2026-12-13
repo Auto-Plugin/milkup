@@ -2172,8 +2172,9 @@ appRoot.querySelector('[data-menu-panel="about"]')?.addEventListener('click', (e
   if (!button || button.getAttribute('aria-disabled') === 'true') return
   const action = button.dataset.applicationUpdateAction
   if (action === 'discover') void officialReleases.check()
-  else if (action === 'open-release') void officialReleases.open()
-  else if (!applicationUpdatesReady) return
+  else if (action === 'open-release') {
+    if (event.isTrusted && menuOpen && !button.closest('[hidden]')) void officialReleases.open()
+  } else if (!applicationUpdatesReady) return
   else if (action === 'check') void applicationUpdates.check()
   else if (action === 'download') void applicationUpdates.download()
   else if (action === 'cancel') void applicationUpdates.cancel()
@@ -4650,9 +4651,10 @@ function renderOfficialReleaseStatus(): void {
   check.setAttribute('aria-busy', String(busy === 'check'))
   open.hidden = result?.status !== 'available'
   open.setAttribute('aria-disabled', String(Boolean(busy)))
+  open.setAttribute('aria-busy', String(busy === 'open'))
   if (busy === 'check') status.textContent = '正在检查 GitHub 发行版本…'
   else if (result?.status === 'available')
-    status.textContent = `GitHub 有适用于此平台的新版本 ${result.version}。`
+    status.textContent = `GitHub 有适用于此平台的新版本 ${result.version}。请前往发布页手动下载和安装。`
   else if (result?.status === 'current')
     status.textContent = 'GitHub 上未发现比当前版本更新且适用于此平台和渠道的发行版。'
   else if (result?.status === 'indeterminate')
