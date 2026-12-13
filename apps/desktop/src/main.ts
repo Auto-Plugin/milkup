@@ -1269,7 +1269,7 @@ const desktopEditing = createDesktopEditingService({
         state = before.applyTransaction(batch)
         committed = true
         resourceService.acceptAssets(assetIds)
-        session = recordDocumentTransaction(session, batch)
+        session = recordDocumentTransaction(session, batch, before)
         version = session.documentVersion
       }
       // Document/history have committed. Rendering errors are reported without
@@ -1320,8 +1320,7 @@ const desktopPluginEditor: Editor = {
       throw new Error('Desktop editor view was not initialized')
     }
 
-    state = state.applyTransaction(transaction)
-    session = recordDocumentTransaction(session, transaction)
+    applyMemoryTransaction(transaction)
     updateRenderedMemoryDocument([transaction])
     renderSession()
   },
@@ -1415,11 +1414,17 @@ function applyEditHistory(direction: 'undo' | 'redo'): boolean {
 function applyMemoryEditHistory(direction: 'undo' | 'redo'): boolean {
   if (isDocumentReadonly()) return false
   if (!(direction === 'undo' ? state.history.canUndo : state.history.canRedo)) return false
+  const before = state
+  const previous = session
   state = direction === 'undo' ? state.undo() : state.redo()
-  session = recordDocumentTransaction(session, {
-    changes: ChangeSet.insert(state.selection.main.head, ''),
-    origin: { type: direction === 'undo' ? 'history.undo' : 'history.redo' },
-  })
+  session = recordNativeDocumentMutation(previous)
+  mermaidFenceModes.advanceHistory(
+    { documentId: previous.documentId, version: previous.documentVersion },
+    { documentId: session.documentId, version: session.documentVersion },
+    before,
+    state,
+    direction,
+  )
   try {
     updateRenderedMemoryDocument()
   } catch (error) {
@@ -1738,9 +1743,16 @@ function currentPresentationDocument() {
   }
   return { source: presentationMemorySource, identity: state.doc, documentIdentity: presentationDocumentIdentity }
 }
+function applyMemoryTransaction(transaction: Transaction): void {
+  const before = state
+  state = before.applyTransaction(transaction)
+  session = recordDocumentTransaction(session, transaction, before)
+}
+
 function recordDocumentTransaction(
   previous: Parameters<typeof recordBridgeDocumentTransaction>[0],
   transaction: Parameters<typeof recordBridgeDocumentTransaction>[1],
+  before?: EditorState,
 ) {
   const next = recordBridgeDocumentTransaction(previous, transaction)
   if (!largeDocumentPreview?.editSession) {
@@ -1748,6 +1760,7 @@ function recordDocumentTransaction(
       { documentId: previous.documentId, version: previous.documentVersion },
       { documentId: next.documentId, version: next.documentVersion },
       transaction.changes,
+      before && { before, after: state },
     )
   }
   return next
@@ -2914,8 +2927,7 @@ function createEditorView(): EditorView {
         throw new Error('Desktop editor view was not initialized')
       }
 
-      state = state.applyTransaction(transaction)
-      session = recordDocumentTransaction(session, transaction)
+      applyMemoryTransaction(transaction)
       view.updateState(state, [transaction])
       renderSession()
       if (
@@ -3923,8 +3935,7 @@ async function applyMemorySourceEdit(edit: {
     ...(edit.historyGroup ? { historyGroup: edit.historyGroup } : {}),
   }
 
-  state = state.applyTransaction(transaction)
-  session = recordDocumentTransaction(session, transaction)
+  applyMemoryTransaction(transaction)
   updateRenderedMemoryDocument([transaction])
   renderSession()
 }
@@ -5165,8 +5176,7 @@ function replaceSearchMatches(all: boolean): void {
     origin: { type: 'input.type', id: 'search-replace' },
     historyGroup: 'isolate',
   }
-  state = state.applyTransaction(transaction)
-  session = recordDocumentTransaction(session, transaction)
+  applyMemoryTransaction(transaction)
   updateRenderedMemoryDocument([transaction])
   if (sourceView)
     void sourceView.revealSelection(
