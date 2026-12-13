@@ -6,7 +6,7 @@ import { recoveryStatusText } from './recovery-status-presentation'
 import { blockedReloadNotice, blockedSaveNotice, externalFileNotice } from './external-file-notice'
 import { getSaveAsDialogSafety } from './save-as-safety'
 import { LargeDocumentSource } from './large-document-source'
-import { moveDesktopFocus, restoreDesktopFocus } from './desktop-focus'
+import { canRestoreFocus, moveDesktopFocus, restoreDesktopFocus } from './desktop-focus'
 import { TitlebarMenu, isTitlebarDragGesture } from './titlebar-menu'
 import { locateDocumentPresentationTarget } from './document-navigation'
 import {
@@ -1484,8 +1484,8 @@ void fileService
       notice = `已忽略外部文件事件：${getErrorMessage(error)}`
     }
 
+    // Even an echo of our own write can arrive after focus has moved.
     renderSession()
-    view?.inputDOM.focus({ preventScroll: true })
   })
   .then((unlisten) => {
     disposeFileWatchEvents = unlisten
@@ -2814,7 +2814,8 @@ function runDesktopAction(
         refreshPluginContributionsInViews()
       }
       renderSession()
-      if (!id.startsWith('plugin.')) view?.inputDOM.focus({ preventScroll: true })
+      if (!id.startsWith('plugin.') && id !== 'file.save' && id !== 'file.saveAs')
+        view?.inputDOM.focus({ preventScroll: true })
     })
 }
 
@@ -2834,11 +2835,6 @@ function focusActiveView(): void {
   }
 
   sourceView?.inputDOM.focus({ preventScroll: true })
-}
-
-function focusEditableView(): void {
-  if (closeConfirmOpen) return
-  view?.inputDOM.focus({ preventScroll: true })
 }
 
 appRoot.addEventListener('milkup-selection-change', schedulePluginUiViewportUpdate, true)
@@ -3728,6 +3724,8 @@ function showPendingCompositionNotice(): void {
   renderSession()
 }
 
+// Saving never owns focus. Menu dismissal and the native destination chooser
+// handle their own return paths before any asynchronous write completes.
 function runDocumentSave(task: () => Promise<boolean>, allowEditing = false): Promise<boolean> {
   if (saveState.phase === 'saving') return saveState.promise
   if (blockDuringComposition()) return Promise.resolve(false)
@@ -3804,7 +3802,6 @@ async function saveDocumentOnce(): Promise<boolean> {
     }
     notice = '当前没有可保存的编辑视图。'
     renderSession()
-    focusActiveView()
     return false
   }
 
@@ -3820,7 +3817,6 @@ async function saveDocumentOnce(): Promise<boolean> {
     importantNotice = true
     notice = blockedSaveNotice(safety.reason, session.externalChangeState)
     renderSession()
-    focusEditableView()
     return false
   }
 
@@ -3833,7 +3829,6 @@ async function saveDocumentOnce(): Promise<boolean> {
     importantNotice = true
     notice = messages.notices.saveCancelled
     renderSession()
-    focusEditableView()
     return false
   }
 
@@ -3843,7 +3838,6 @@ async function saveDocumentOnce(): Promise<boolean> {
   watchCurrentFile()
   notice = resourceSaveWarning ?? messages.notices.saved
   renderSession()
-  focusEditableView()
   return true
 }
 
@@ -3861,7 +3855,6 @@ async function saveMemorySourceDocument(inEditQueue = false): Promise<boolean> {
     importantNotice = true
     notice = blockedSaveNotice(safety.reason, session.externalChangeState)
     renderSession()
-    focusActiveView()
     return false
   }
 
@@ -3874,7 +3867,6 @@ async function saveMemorySourceDocument(inEditQueue = false): Promise<boolean> {
     importantNotice = true
     notice = messages.notices.saveCancelled
     renderSession()
-    focusActiveView()
     return false
   }
 
@@ -3884,7 +3876,6 @@ async function saveMemorySourceDocument(inEditQueue = false): Promise<boolean> {
   watchCurrentFile()
   notice = resourceSaveWarning ?? messages.notices.saved
   renderSession()
-  focusActiveView()
   return true
 }
 
@@ -3899,7 +3890,6 @@ async function saveLargeDocument(inEditQueue = false): Promise<boolean> {
     importantNotice = true
     notice = blockedSaveNotice(safety.reason, session.externalChangeState)
     renderSession()
-    focusActiveView()
     return false
   }
 
@@ -3949,7 +3939,6 @@ async function saveLargeDocument(inEditQueue = false): Promise<boolean> {
     }
     notice = resourceSaveWarning ?? messages.notices.saved
     renderSession()
-    focusActiveView()
     return true
   } catch (error: unknown) {
     console.error(`Large document save failed while ${saveStage}`, error)
@@ -3958,7 +3947,6 @@ async function saveLargeDocument(inEditQueue = false): Promise<boolean> {
       ? '原文件正被其他程序占用，未覆盖。请关闭占用程序后重试，或使用“另存为”。'
       : `大文件保存失败（${saveStage}）：${translateSaveSafetyMessage(message)}`
     renderSession()
-    focusActiveView()
     return false
   }
 }
@@ -4316,11 +4304,32 @@ async function* readNativeResourceChunks(
   if (preview.source.version !== version) throw new Error('扫描图片资源期间文档已改变。')
 }
 
+async function selectDocumentSaveTarget(defaultPath: string) {
+  const documentId = session.documentId
+  const input = (sourceView ?? view)?.inputDOM
+  const owner = document.hasFocus() && document.activeElement === input ? input : undefined
+  try {
+    return await resourceService.selectSaveTarget(defaultPath)
+  } finally {
+    // Only repair focus lost to the chooser itself. A later write or watch
+    // event cannot tell whether the user has since moved to another control.
+    if (
+      owner &&
+      session.documentId === documentId &&
+      (sourceView ?? view)?.inputDOM === owner &&
+      document.hasFocus() &&
+      document.activeElement === document.body &&
+      canRestoreFocus(owner)
+    )
+      owner.focus({ preventScroll: true })
+  }
+}
+
 /** The save lock is held by runDocumentSave through chooser, copy and write. */
 async function saveMemoryWithResourceRelocation() {
   const text = prepareTextForFileSave(session, state.doc.text)
   if (!isTauriRuntime()) return fileService.saveFileAs(session, text)
-  const target = await resourceService.selectSaveTarget(session.file?.path ?? 'untitled.md')
+  const target = await selectDocumentSaveTarget(session.file?.path ?? 'untitled.md')
   if (!target) return undefined
   const references = scanResourceReferences(state.doc.text)
   if (!session.file && references.length)
@@ -4356,7 +4365,6 @@ async function saveDocumentAsOnce(): Promise<boolean> {
     }
     notice = '当前没有可另存为的编辑视图。'
     renderSession()
-    focusActiveView()
     return false
   }
 
@@ -4371,7 +4379,6 @@ async function saveDocumentAsOnce(): Promise<boolean> {
     importantNotice = true
     notice = blockedSaveNotice(safety.reason, session.externalChangeState)
     renderSession()
-    view.inputDOM.focus({ preventScroll: true })
     return false
   }
 
@@ -4383,7 +4390,6 @@ async function saveDocumentAsOnce(): Promise<boolean> {
     importantNotice = true
     notice = messages.notices.saveAsCancelled
     renderSession()
-    view.inputDOM.focus({ preventScroll: true })
     return false
   }
 
@@ -4393,7 +4399,6 @@ async function saveDocumentAsOnce(): Promise<boolean> {
   watchCurrentFile()
   notice = resourceSaveWarning ?? messages.notices.savedAs
   renderSession()
-  view.inputDOM.focus({ preventScroll: true })
   return true
 }
 
@@ -4409,7 +4414,6 @@ async function saveMemorySourceDocumentAs(): Promise<boolean> {
     importantNotice = true
     notice = blockedSaveNotice(safety.reason, session.externalChangeState)
     renderSession()
-    focusActiveView()
     return false
   }
 
@@ -4422,7 +4426,6 @@ async function saveMemorySourceDocumentAs(): Promise<boolean> {
     importantNotice = true
     notice = messages.notices.saveAsCancelled
     renderSession()
-    focusActiveView()
     return false
   }
 
@@ -4432,7 +4435,6 @@ async function saveMemorySourceDocumentAs(): Promise<boolean> {
   watchCurrentFile()
   notice = resourceSaveWarning ?? messages.notices.savedAs
   renderSession()
-  focusActiveView()
   return true
 }
 
@@ -4443,12 +4445,11 @@ async function saveLargeDocumentAs(): Promise<boolean> {
   if (!preview || !editSession) {
     notice = '当前没有可另存为的大文件。'
     renderSession()
-    focusActiveView()
     return false
   }
 
   const target = isTauriRuntime()
-    ? await resourceService.selectSaveTarget(session.file?.path ?? preview.source.path)
+    ? await selectDocumentSaveTarget(session.file?.path ?? preview.source.path)
     : undefined
   const selected = isTauriRuntime()
     ? target?.path
@@ -4458,7 +4459,6 @@ async function saveLargeDocumentAs(): Promise<boolean> {
     importantNotice = true
     notice = messages.notices.saveAsCancelled
     renderSession()
-    focusActiveView()
     return false
   }
 
@@ -4517,14 +4517,12 @@ async function saveLargeDocumentAs(): Promise<boolean> {
     watchCurrentFile()
     notice = resourceSaveWarning ?? messages.notices.savedAs
     renderSession()
-    focusActiveView()
     return true
   } catch (error: unknown) {
     console.error(`Large document save-as failed while ${saveStage}`, error)
     importantNotice = true
     notice = `大文件另存为失败（${saveStage}）：${getErrorMessage(error)}`
     renderSession()
-    focusActiveView()
     return false
   }
 }
