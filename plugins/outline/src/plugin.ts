@@ -32,7 +32,7 @@ interface Session {
   scannedLines: number
   totalLines: number
   activeLine: number
-  activeOrdinal: number
+  preparedActiveLine?: number
   activeVisible: number
   followActive: boolean
   preparedFollow: boolean
@@ -219,7 +219,6 @@ function beginSession(
     scannedLines: 0,
     totalLines,
     activeLine,
-    activeOrdinal: -1,
     activeVisible: -1,
     followActive: true,
     preparedFollow: false,
@@ -444,34 +443,53 @@ async function prepareRows(current: Session, request: number): Promise<void> {
   const records = current.records
   if (!records) return
   const { activeLine, followActive, rowCount, fromIndex } = current
-  const activeOrdinal =
-    current.status !== 'complete' && activeLine > current.scannedLines
-      ? -1
-      : await records.atLine(activeLine)
-  const active = await records.get(activeOrdinal)
-  let activeVisible = active ? await records.rank(active.ordinal) : -1
-  if (active && activeVisible < 0) {
-    for (const ordinal of active.ancestors) {
-      const ancestor = (await records.get(ordinal))!
-      const rank = await records.rank(ordinal)
-      if (rank >= 0 && ancestor.collapsed) {
-        activeVisible = rank
-        break
+  // Only a completed, unchanged index has stable visible ranks. A fold marks
+  // rows dirty; a document or version change creates a new session.
+  const canReuse =
+    current.status === 'complete' && current.preparedActiveLine !== undefined && !current.rowsDirty
+  let activeVisible = current.activeVisible
+  if (!canReuse || current.preparedActiveLine !== activeLine) {
+    const activeOrdinal =
+      current.status !== 'complete' && activeLine > current.scannedLines
+        ? -1
+        : await records.atLine(activeLine)
+    const active = await records.get(activeOrdinal)
+    activeVisible = active ? await records.rank(active.ordinal) : -1
+    if (active && activeVisible < 0) {
+      for (const ordinal of active.ancestors) {
+        const ancestor = (await records.get(ordinal))!
+        const rank = await records.rank(ordinal)
+        if (rank >= 0 && ancestor.collapsed) {
+          activeVisible = rank
+          break
+        }
       }
     }
+    if (!isCurrent(current) || request !== current.renderRequest) return
   }
   const count = Math.min(maximumRows, rowCount)
   let start = Math.min(fromIndex, Math.max(0, records.visibleSize - count))
   if (followActive && activeVisible >= 0) start = Math.max(0, activeVisible - Math.floor(count / 2))
   const end = Math.min(records.visibleSize, start + count)
-  const rows =
-    current.rowsDirty || start !== current.rowStart || end !== current.rowEnd
-      ? await records.rows(start, end)
-      : current.rows
+  let rows = current.rows
+  if (current.rowsDirty || start !== current.rowStart || end !== current.rowEnd) {
+    const sharedStart = Math.max(start, current.rowStart)
+    const sharedEnd = Math.min(end, current.rowEnd)
+    if (!canReuse || sharedStart >= sharedEnd) {
+      rows = await records.rows(start, end)
+    } else {
+      // Reuse the committed slice even when its backing pages have been evicted.
+      // Keep both edges private until the whole request is ready to publish.
+      rows = start < sharedStart ? await records.rows(start, sharedStart) : []
+      if (!isCurrent(current) || request !== current.renderRequest) return
+      rows.push(...current.rows.slice(sharedStart - current.rowStart, sharedEnd - current.rowStart))
+      if (sharedEnd < end) rows.push(...(await records.rows(sharedEnd, end)))
+    }
+  }
   // A user can request another range while storage is awaited. Commit only the
   // newest request; the cache work is reusable, but its viewport is obsolete.
   if (!isCurrent(current) || request !== current.renderRequest) return
-  current.activeOrdinal = activeOrdinal
+  if (current.status === 'complete') current.preparedActiveLine = activeLine
   current.activeVisible = activeVisible
   current.rows = rows
   current.rowsDirty = false

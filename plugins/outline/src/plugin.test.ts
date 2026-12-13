@@ -224,6 +224,88 @@ function gate() {
 }
 
 describe('complete paged outline index', () => {
+  it('reads only newly exposed title pages when scrolling in either direction', async () => {
+    // Two titles fill each 64 KiB page. The initial 160 rows exceed the 24-page cache.
+    const suffix = '\u0001'.repeat(4080)
+    const fixture = Array.from({ length: 220 }, (_, i) => heading(`Row ${i} ${suffix}`, i + 1))
+    const env = setup(fixture, fixture.length)
+    render()
+    await complete()
+    await vi.waitFor(() => expect(rows(render())).toHaveLength(160))
+    const { get } = env.stores[0]!
+    const scroll = async (from: number, to: number) => {
+      get.mockClear()
+      render('doc', 1, undefined, { from, to })
+      await vi.waitFor(() => {
+        const list = elements(render(), (e) => e.attributes['data-virtual-list'] === 'outline')[0]!
+        expect(list.attributes['data-virtual-start']).toBe(String(from))
+        expect(list.attributes['data-virtual-end']).toBe(String(to))
+      })
+      const links = elements(render(), (e) => e.action?.command === 'outline.gotoHeading')
+      expect(links.map((e) => e.text)).toEqual(fixture.slice(from, to).map((e) => e.label))
+      expect(links.map((e) => (e.action!.input as { ordinal: number }).ordinal)).toEqual(
+        Array.from({ length: to - from }, (_, i) => from + i),
+      )
+      return get.mock.calls.flatMap(([key]) => (key.startsWith('t-') ? [Number(key.slice(2))] : []))
+    }
+    expect(await scroll(20, 180)).toEqual(Array.from({ length: 10 }, (_, i) => 80 + i))
+    expect(await scroll(0, 160)).toEqual(Array.from({ length: 10 }, (_, i) => i))
+    expect(await scroll(50, 100)).toEqual([])
+    expect(get).not.toHaveBeenCalled()
+    const both = await scroll(40, 112)
+    expect(both.some((page) => page >= 25 && page < 50)).toBe(false)
+    expect(env.scan).toHaveBeenCalledTimes(1)
+  })
+
+  it('abandons the far edge of an expanding slice when a newer scroll arrives', async () => {
+    const suffix = '\u0001'.repeat(4080)
+    const fixture = Array.from({ length: 300 }, (_, i) => heading(`Row ${i} ${suffix}`, i + 1))
+    const env = setup(fixture, fixture.length)
+    render()
+    await complete()
+    render('doc', 1, undefined, { from: 80, to: 160 })
+    await vi.waitFor(() => expect(rows(render())).toHaveLength(80))
+    const store = env.stores[0]!
+    store.get.mockClear()
+    const pending = gate()
+    store.get.mockImplementationOnce(async (key) => {
+      await pending.promise
+      return store.pages.get(key) ?? null
+    })
+    try {
+      render('doc', 1, undefined, { from: 0, to: 240 })
+      await vi.waitFor(() => expect(store.get).toHaveBeenCalled())
+      const immediate = render('doc', 1, undefined, { from: 95, to: 115 })
+      expect(rows(immediate)).toHaveLength(80)
+    } finally {
+      pending.resolve()
+    }
+    await vi.waitFor(() => expect(rows(render())).toHaveLength(20))
+    const links = elements(render(), (e) => e.action?.command === 'outline.gotoHeading')
+    expect(links.map((e) => e.text)).toEqual(fixture.slice(95, 115).map((e) => e.label))
+    // The superseded request only needed its left edge while it was current.
+    const keys = store.get.mock.calls.map(([key]) => key)
+    expect(keys.some((key) => key.startsWith('t-') && Number(key.slice(2)) >= 80)).toBe(false)
+  })
+
+  it('recomputes overlapping rows and the active ancestor after folding', async () => {
+    const fixture = Array.from({ length: 300 }, (_, i) =>
+      heading(`Row ${i}`, i + 1, i % 2 === 0 ? 1 : 2),
+    )
+    setup(fixture, fixture.length)
+    render('doc', 1, 46)
+    await complete()
+    render('doc', 1, 46, { from: 40, to: 140 })
+    await vi.waitFor(() => expect(rows(render())).toHaveLength(100))
+    expect(activeTitle(render())).toBe('Row 45')
+    const toggle = elements(render(), (e) => e.attributes['aria-label'] === '折叠 Row 44')[0]!
+    await plugin.commands['outline.toggleHeading']({}, toggle.action!.input)
+    await vi.waitFor(() => expect(activeTitle(render())).toBe('Row 44'))
+    const links = elements(render(), (e) => e.action?.command === 'outline.gotoHeading')
+    expect(links[45]!.text).toBe('Row 46')
+    expect(links[45]!.action!.input).toMatchObject({ ordinal: 46, line: 47 })
+  })
+
   it('ignores delayed echoes of the last returned slice rather than oscillating between old and prepared ranges', async () => {
     const env = setup(
       Array.from({ length: 1000 }, (_, i) => heading(`Title ${i}`, i + 1)),
