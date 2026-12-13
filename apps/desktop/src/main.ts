@@ -3,7 +3,7 @@ import { isCompleteMermaidPendingFence } from './mermaid-pending-fence'
 import { createDesktopMermaidOwner } from './desktop-mermaid-owner'
 import { formatDisplayPath } from './display-path'
 import { recoveryStatusText } from './recovery-status-presentation'
-import { blockedReloadNotice, externalFileNotice } from './external-file-notice'
+import { blockedReloadNotice, blockedSaveNotice, externalFileNotice } from './external-file-notice'
 import { getSaveAsDialogSafety } from './save-as-safety'
 import { LargeDocumentSource } from './large-document-source'
 import { moveDesktopFocus, restoreDesktopFocus } from './desktop-focus'
@@ -3764,7 +3764,7 @@ async function saveDocumentOnce(): Promise<boolean> {
 
   if (!safety.canSave) {
     importantNotice = true
-    notice = translateSaveSafetyMessage(safety.message)
+    notice = blockedSaveNotice(safety.reason, session.externalChangeState)
     renderSession()
     focusEditableView()
     return false
@@ -3805,7 +3805,7 @@ async function saveMemorySourceDocument(inEditQueue = false): Promise<boolean> {
 
   if (!safety.canSave) {
     importantNotice = true
-    notice = translateSaveSafetyMessage(safety.message)
+    notice = blockedSaveNotice(safety.reason, session.externalChangeState)
     renderSession()
     focusActiveView()
     return false
@@ -3843,7 +3843,7 @@ async function saveLargeDocument(inEditQueue = false): Promise<boolean> {
 
   if (!safety.canSave) {
     importantNotice = true
-    notice = translateSaveSafetyMessage(safety.message)
+    notice = blockedSaveNotice(safety.reason, session.externalChangeState)
     renderSession()
     focusActiveView()
     return false
@@ -4296,7 +4296,7 @@ async function saveDocumentAsOnce(): Promise<boolean> {
 
   if (!safety.canSave) {
     importantNotice = true
-    notice = translateSaveSafetyMessage(safety.message)
+    notice = blockedSaveNotice(safety.reason, session.externalChangeState)
     renderSession()
     view.inputDOM.focus({ preventScroll: true })
     return false
@@ -4334,7 +4334,7 @@ async function saveMemorySourceDocumentAs(): Promise<boolean> {
 
   if (!safety.canSave) {
     importantNotice = true
-    notice = translateSaveSafetyMessage(safety.message)
+    notice = blockedSaveNotice(safety.reason, session.externalChangeState)
     renderSession()
     focusActiveView()
     return false

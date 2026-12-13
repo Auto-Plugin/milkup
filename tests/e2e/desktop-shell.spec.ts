@@ -128,6 +128,9 @@ test('desktop shell loads editor and tracks dirty session state', async ({ page 
   await runMenuCommand(page, '保存')
 
   await expect(page.locator('[data-stat="external"]')).toHaveText('deleted-clean')
+  await expect(page.locator('[data-notice]')).toBeVisible()
+  await expect(page.locator('[data-notice]')).toContainText('原路径')
+  await expect(page.locator('[data-notice]')).not.toContainText('重新载入')
 
   await page.keyboard.type('?')
 
@@ -147,6 +150,8 @@ test('desktop shell loads editor and tracks dirty session state', async ({ page 
   await expect(page.locator('[data-save-label]')).toContainText('未保存')
   await expect(page.locator('[data-stat="external"]')).toHaveText('conflict')
 
+  await expect(page.locator('[data-notice]')).toContainText('未覆盖磁盘文件')
+  await expect(page.locator('[data-notice]')).not.toContainText('重新载入')
   const beforeReload = await page.locator('.milkup-editor-content').innerText()
   await page.keyboard.press('Control+r')
   await expect(page.locator('[data-notice]')).toBeVisible()

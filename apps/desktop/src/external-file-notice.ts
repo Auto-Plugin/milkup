@@ -1,4 +1,15 @@
-import type { DocumentSession, FileWatchEvent } from '@milkup/tauri-bridge'
+import type { DocumentSession, FileWatchEvent, SaveBlockReason } from '@milkup/tauri-bridge'
+
+export function blockedSaveNotice(
+  reason: SaveBlockReason,
+  state: DocumentSession['externalChangeState'],
+): string {
+  if (reason === 'readonly') return '当前文档为只读，无法保存。'
+  if (state === 'deleted-clean') return '原路径下已找不到文件。请另存为新文件。'
+  if (state === 'modified-clean')
+    return '文件已在编辑器外修改，未覆盖磁盘文件。请从文件菜单重新载入外部更改。'
+  return '文件已在编辑器外发生变化，未覆盖磁盘文件。请先另存为新文件。'
+}
 
 export function blockedReloadNotice(
   state: Exclude<DocumentSession['externalChangeState'], 'modified-clean'>,
