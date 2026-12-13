@@ -1,5 +1,18 @@
 import type { DocumentSession, FileWatchEvent } from '@milkup/tauri-bridge'
 
+export function blockedReloadNotice(
+  state: Exclude<DocumentSession['externalChangeState'], 'modified-clean'>,
+): string {
+  switch (state) {
+    case 'conflict':
+      return '无法重新载入。当前编辑已保留，请先另存为新文件。'
+    case 'deleted-clean':
+      return '原文件已删除，无法重新载入。请用“另存为”保留当前内容。'
+    case 'none':
+      return '当前没有可重新载入的外部更改。'
+  }
+}
+
 /** Own-save echoes must not replace a successful-save notice with an external warning. */
 export function externalFileNotice(
   state: DocumentSession['externalChangeState'],

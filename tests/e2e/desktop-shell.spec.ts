@@ -78,7 +78,7 @@ test('desktop shell loads editor and tracks dirty session state', async ({ page 
   await page.keyboard.press('Control+1')
 
   await expect(page.locator('.milkup-editor')).toHaveAttribute('data-mode', 'source')
-  await page.getByRole('button', { name: '源码' }).click()
+  await page.keyboard.press('Control+2')
   await expect(page.locator('.milkup-editor')).toHaveAttribute('data-mode', 'live')
   await expect(page.locator('[data-save-label]')).toContainText('未保存')
 
@@ -120,6 +120,11 @@ test('desktop shell loads editor and tracks dirty session state', async ({ page 
 
   await expect(page.locator('[data-stat="external"]')).toHaveText('deleted-clean')
   await expect(page.locator('[data-save-label]')).toContainText('已保存')
+  await page.keyboard.press('Control+r')
+  await expect(page.locator('[data-notice]')).toBeVisible()
+  await expect(page.locator('[data-notice]')).toContainText('已删除，无法重新载入')
+  await expect(page.locator('[data-notice]')).toContainText('另存为')
+  await expect(page.locator('[data-stat="external"]')).toHaveText('deleted-clean')
   await runMenuCommand(page, '保存')
 
   await expect(page.locator('[data-stat="external"]')).toHaveText('deleted-clean')
@@ -141,6 +146,15 @@ test('desktop shell loads editor and tracks dirty session state', async ({ page 
 
   await expect(page.locator('[data-save-label]')).toContainText('未保存')
   await expect(page.locator('[data-stat="external"]')).toHaveText('conflict')
+
+  const beforeReload = await page.locator('.milkup-editor-content').innerText()
+  await page.keyboard.press('Control+r')
+  await expect(page.locator('[data-notice]')).toBeVisible()
+  await expect(page.locator('[data-notice]')).toContainText('请先另存为')
+  await expect(page.locator('[data-notice]')).not.toContainText('conflict')
+  await expect(page.locator('[data-stat="external"]')).toHaveText('conflict')
+  await expect(page.locator('[data-save-label]')).toContainText('未保存')
+  expect(await page.locator('.milkup-editor-content').innerText()).toBe(beforeReload)
 
   await runMenuCommand(page, '新建')
   await page.getByRole('button', { name: '不保存并新建文档', exact: true }).click()

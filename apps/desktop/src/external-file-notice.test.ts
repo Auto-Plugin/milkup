@@ -5,9 +5,17 @@ import {
   createDocumentSession,
   getSaveSafety,
 } from '@milkup/tauri-bridge'
-import { externalFileNotice } from './external-file-notice'
+import { blockedReloadNotice, externalFileNotice } from './external-file-notice'
 
 describe('user-facing external-file warning', () => {
+  it('explains why reload was refused without assuming a conflicted file still exists', () => {
+    expect(blockedReloadNotice('conflict')).toContain('请先另存为')
+    expect(blockedReloadNotice('conflict')).not.toContain('删除')
+    expect(blockedReloadNotice('deleted-clean')).toContain('已删除')
+    expect(blockedReloadNotice('deleted-clean')).toContain('另存为')
+    expect(blockedReloadNotice('none')).toContain('没有可重新载入的外部更改')
+  })
+
   const opened = () =>
     createDocumentSession({
       documentId: 'owned-fixture',

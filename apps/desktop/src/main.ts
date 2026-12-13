@@ -3,7 +3,7 @@ import { isCompleteMermaidPendingFence } from './mermaid-pending-fence'
 import { createDesktopMermaidOwner } from './desktop-mermaid-owner'
 import { formatDisplayPath } from './display-path'
 import { recoveryStatusText } from './recovery-status-presentation'
-import { externalFileNotice } from './external-file-notice'
+import { blockedReloadNotice, externalFileNotice } from './external-file-notice'
 import { getSaveAsDialogSafety } from './save-as-safety'
 import { LargeDocumentSource } from './large-document-source'
 import { moveDesktopFocus, restoreDesktopFocus } from './desktop-focus'
@@ -4089,7 +4089,8 @@ async function reloadExternalDocument(): Promise<void> {
   }
 
   if (session.externalChangeState !== 'modified-clean') {
-    notice = `无法重新载入：${session.externalChangeState}`
+    importantNotice = true
+    notice = blockedReloadNotice(session.externalChangeState)
     renderSession()
     view.inputDOM.focus({ preventScroll: true })
     return
