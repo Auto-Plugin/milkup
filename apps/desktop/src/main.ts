@@ -2333,7 +2333,13 @@ appRoot
 appRoot
   .querySelector('[data-sidebar-dismiss]')
   ?.addEventListener('click', () => setSidebarCollapsed(true))
-window.matchMedia('(max-width: 760px)').addEventListener('change', () => {
+window.matchMedia('(max-width: 760px)').addEventListener('change', (event) => {
+  // A docked panel becomes an overlay at this breakpoint. Collapse it
+  // before the editor goes inert, without moving focus off its input.
+  if (event.matches && !sidebarCollapsed && hasFocusedEditorComposition()) {
+    setSidebarCollapsed(true, 'preserve')
+    return
+  }
   const focused = document.activeElement
   updateSidebarPresentation()
   // A responsive sidebar can hide its resize/close control or make the editor
@@ -4881,7 +4887,7 @@ function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
 
-function setSidebarCollapsed(collapsed: boolean): void {
+function setSidebarCollapsed(collapsed: boolean, focus: 'move' | 'preserve' = 'move'): void {
   sidebarCollapsed = collapsed
   desktopPluginUi.setSlotVisible('sidebar-panel', !collapsed)
   appRoot.dataset.sidebarCollapsed = String(collapsed)
@@ -4893,6 +4899,7 @@ function setSidebarCollapsed(collapsed: boolean): void {
   }
 
   updateSidebarPresentation()
+  if (focus === 'preserve') return
   if (!collapsed && window.matchMedia('(max-width: 760px)').matches)
     appRoot.querySelector<HTMLButtonElement>('[data-sidebar-close]')?.focus()
   else focusActiveView()
