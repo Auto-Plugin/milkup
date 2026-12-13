@@ -4,6 +4,9 @@ export interface ControlledTreeFocus {
   readonly index: number
 }
 
+// A virtual tree can retain its scroll container while replacing all rows.
+const treeListeners = new WeakMap<HTMLElement, AbortController>()
+
 export function decorateControlledTrees(
   root: HTMLElement,
   focus: Map<string, ControlledTreeFocus>,
@@ -12,6 +15,7 @@ export function decorateControlledTrees(
 ): void {
   const trees = Array.from(root.querySelectorAll<HTMLElement>('[role="tree"]'))
   for (const [treeIndex, tree] of trees.entries()) {
+    treeListeners.get(tree)?.abort()
     const toggles = decorateSeparateTreeControls(tree)
     const items = Array.from(
       tree.querySelectorAll<HTMLButtonElement>('button[role="treeitem"]'),
@@ -36,14 +40,14 @@ export function decorateControlledTrees(
     for (const item of items) {
       item.style.setProperty('--plugin-tree-depth', String(Math.min(6, level(item) - 1)))
     }
-    tree.addEventListener('focusin', (event) => {
+    const onFocus = (event: FocusEvent) => {
       if (!(event.target instanceof HTMLButtonElement)) return
       const item = items.includes(event.target)
         ? event.target
         : items.find((candidate) => toggles.get(candidate) === event.target)
       if (item) remember(item)
-    })
-    tree.addEventListener('keydown', (event) => {
+    }
+    const onKey = (event: KeyboardEvent) => {
       if (
         event.defaultPrevented ||
         event.isComposing ||
@@ -97,7 +101,11 @@ export function decorateControlledTrees(
         next.focus({ preventScroll: true })
         next.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
       }
-    })
+    }
+    const listeners = new tree.ownerDocument.defaultView!.AbortController()
+    treeListeners.set(tree, listeners)
+    tree.addEventListener('focusin', onFocus, { signal: listeners.signal })
+    tree.addEventListener('keydown', onKey, { signal: listeners.signal })
   }
 }
 

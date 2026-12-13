@@ -834,6 +834,114 @@ describe('contextual toolbar invalidation', () => {
 })
 
 describe('generic virtual scroll scheduling', () => {
+  it('keeps the scroll target for the first echo after following but not across versions', async () => {
+    const fixture = await createScrollSchedulerFixture()
+    try {
+      await fixture.publishActive(400, 560, 480)
+      const list = fixture.list()
+      const top = list.scrollTop
+      await fixture.controller.invalidate('public-example', 'items')
+      expect(fixture.list() === list).toBe(true)
+      expect(list.scrollTop).toBe(top)
+      expect(list.dataset.virtualFollowActive).toBe('false')
+      fixture.version++
+      await fixture.controller.invalidate('public-example', 'items')
+      expect(fixture.list() === list).toBe(false)
+    } finally {
+      await fixture.dispose()
+    }
+  })
+
+  it.each([false, true])(
+    'refreshes sibling and tree commands when the wrapper has an action: %s',
+    async (interactive) => {
+      vi.useFakeTimers()
+      document.body.innerHTML = '<div data-plugin-slot="sidebar-panel"></div>'
+      const height = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(280)
+      const run = vi.fn()
+      const runtime = createRuntime(
+        [{ pluginId: 'example', id: 'panel', title: 'Tree', slot: 'sidebar-panel' }],
+        [],
+        run,
+        (_phase, state) => {
+          const range = state.virtualViewport as { fromIndex: number; toIndex: number } | undefined
+          const start = range?.fromIndex ?? 0
+          const tree = virtualTreeOutput(start, range?.toIndex ?? 160, 20000)
+          const action = { command: 'example.run', input: { start } }
+          return {
+            type: 'element',
+            tag: 'span',
+            ...(interactive ? { action } : {}),
+            children: [
+              { type: 'element', tag: 'button', text: 'Same caption', action },
+              {
+                ...tree,
+                children: tree.children.map((child, index) => ({
+                  ...child,
+                  action: { command: 'example.run', input: { row: start + index } },
+                })),
+              },
+            ],
+          }
+        },
+      )
+      const controller = new DesktopPluginUiController(document.body, runtime)
+      const list = () => document.querySelector<HTMLElement>('[data-virtual-list]')!
+      try {
+        await controller.sync('doc')
+        const initial = list()
+        initial.scrollTop = 600 * 28
+        initial.dispatchEvent(new WheelEvent('wheel', { deltaY: 100 }))
+        await vi.advanceTimersByTimeAsync(32)
+        const tree = list()
+        expect(tree === initial).toBe(!interactive)
+        const panel = tree.parentElement!
+        panel.querySelector('button')!.click()
+        tree.querySelector('button')!.click()
+        if (interactive) panel.click()
+        expect(run.mock.calls.map((args) => args[1])).toEqual([
+          { start: 440 },
+          { row: 440 },
+          ...(interactive ? [{ start: 440 }] : []),
+        ])
+      } finally {
+        await controller.dispose()
+        height.mockRestore()
+        vi.useRealTimers()
+      }
+    },
+  )
+
+  it('keeps a live scroll target while the compositor is ahead of its scroll events', async () => {
+    const fixture = await createScrollSchedulerFixture()
+    try {
+      fixture.defer = true
+      const tree = fixture.list()
+      fixture.wheel(600)
+      await vi.advanceTimersByTimeAsync(32)
+      // Layout has moved before the corresponding scroll event reaches JS.
+      tree.scrollTop = 607 * 28
+      fixture.resolveNextRange()
+      await vi.advanceTimersByTimeAsync(32)
+      expect(fixture.list() === tree).toBe(true)
+      expect(tree.scrollTop).toBe(607 * 28)
+      fixture.defer = false
+      fixture.wheel(1000)
+      await vi.advanceTimersByTimeAsync(32)
+      expect(fixture.list() === tree).toBe(true)
+      expect(tree.querySelectorAll('.plugin-virtual-spacer')).toHaveLength(2)
+      const rows = tree.querySelectorAll<HTMLButtonElement>('[role="treeitem"]')
+      expect(rows[0]!.textContent).toBe('Heading 840')
+      rows[0]!.focus()
+      rows[0]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+      expect(document.activeElement).toBe(rows[1])
+      expect(tree.querySelectorAll('[tabindex="0"]')).toHaveLength(1)
+      expect(fixture.requests).toHaveLength(2)
+    } finally {
+      await fixture.dispose()
+    }
+  })
+
   it.each([30, 60])('covers a %i-row viewport within one bounded renderer slice', async (rows) => {
     const fixture = await createScrollSchedulerFixture(rows)
     try {

@@ -59,6 +59,7 @@ interface MountedPluginUi {
   readonly forms: ControlledFormState
   readonly treeFocus: Map<string, ControlledTreeFocus>
   virtualViewport?: PluginVirtualViewportState
+  virtualDocument?: { id: string; version: unknown }
   virtualScrollTimer?: ReturnType<typeof setTimeout>
   virtualScrollRequest?: VirtualScrollRequest
   virtualScrollTop?: number
@@ -853,18 +854,27 @@ export class DesktopPluginUiController {
         focused instanceof Element
           ? focused.closest<HTMLElement>('[data-controlled-tree-key]')?.dataset.controlledTreeKey
           : undefined
-      const scrollOffsets = captureScrollOffsets(mount.body)
       const existingClose = mount.body.querySelector('.plugin-ui-close')
       let nodes =
         toolbarNodes ??
         createControlledRendererNodes(this.root.ownerDocument, uiKey(mount.contribution), output)
       if (mount.contribution.slot === 'context-menu' && this.options.contextMenu)
         nodes = this.options.contextMenu.normalize(nodes, uiKey(mount.contribution))
-      mount.forms.reconcile(
-        mount.body,
-        [...(existingClose ? [existingClose] : []), ...nodes],
-        formRevision,
-      )
+      const retained =
+        mount.contribution.slot === 'sidebar-panel' &&
+        mount.virtualDocument?.id === this.documentId &&
+        mount.virtualDocument.version === renderState.documentVersion &&
+        !keyboardFocus &&
+        !existingClose &&
+        nodes.length === 1 &&
+        refreshVirtualTree(mount.body, nodes[0]!)
+      const scrollOffsets = retained ? [] : captureScrollOffsets(mount.body)
+      if (!retained)
+        mount.forms.reconcile(
+          mount.body,
+          [...(existingClose ? [existingClose] : []), ...nodes],
+          formRevision,
+        )
       decorateControlledTrees(
         mount.body,
         mount.treeFocus,
@@ -917,7 +927,10 @@ export class DesktopPluginUiController {
         next.focus({ preventScroll: true })
       }
       decorateControlledUiIcons(mount.body)
-      if (!this.configureVirtualList(mount, scrollOffsets)) {
+      if (this.configureVirtualList(mount, scrollOffsets, retained)) {
+        mount.virtualDocument = { id: this.documentId, version: renderState.documentVersion }
+      } else {
+        delete mount.virtualDocument
         restoreScrollOffsets(mount.body, scrollOffsets)
       }
       keyboardTarget?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
@@ -1136,6 +1149,7 @@ export class DesktopPluginUiController {
   private configureVirtualList(
     mount: MountedPluginUi,
     scrollOffsets: readonly ScrollOffsetSnapshot[],
+    retained: boolean,
   ): boolean {
     const list = mount.body.querySelector<HTMLElement>('[data-virtual-list]')
     if (!list) return false
@@ -1143,17 +1157,10 @@ export class DesktopPluginUiController {
     const metadata = readVirtualListMetadata(list)
     if (!metadata) return false
 
-    const before = this.root.ownerDocument.createElement('span')
-    before.className = 'plugin-virtual-spacer plugin-virtual-spacer-before'
-    before.setAttribute('aria-hidden', 'true')
-    before.style.height = `${metadata.start * metadata.itemHeight}px`
-    const after = this.root.ownerDocument.createElement('span')
-    after.className = 'plugin-virtual-spacer plugin-virtual-spacer-after'
-    after.setAttribute('aria-hidden', 'true')
-    after.style.height = `${(metadata.total - metadata.end) * metadata.itemHeight}px`
-    list.prepend(before)
-    list.append(after)
-    restoreScrollOffsets(mount.body, scrollOffsets)
+    if (!retained) {
+      addVirtualSpacers(list, metadata)
+      restoreScrollOffsets(mount.body, scrollOffsets)
+    }
     if (metadata.followActive) this.resetVirtualScrollRequest(mount)
     const scrollRequest = mount.virtualScrollRequest
     const requested = scrollRequest?.requested
@@ -1185,6 +1192,9 @@ export class DesktopPluginUiController {
     if (!mount.virtualTreeFocus && scrollRequest?.requested)
       mount.virtualViewport = scrollRequest.requested.viewport
 
+    // The live scroller already has passive input listeners and may be ahead
+    // of the latest scroll event. Writing a saved offset would drop that input.
+    if (retained) return true
     if (metadata.followActive && metadata.active >= 0 && list.clientHeight > 0) {
       const maximumScrollTop = Math.max(0, metadata.total * metadata.itemHeight - list.clientHeight)
       list.scrollTop = Math.min(
@@ -1801,6 +1811,83 @@ function readVirtualListMetadata(list: HTMLElement): VirtualListMetadata | undef
     scrollAdjust,
     revision,
   }
+}
+
+function addVirtualSpacers(list: HTMLElement, metadata: VirtualListMetadata): void {
+  const before = list.ownerDocument.createElement('span')
+  before.className = 'plugin-virtual-spacer plugin-virtual-spacer-before'
+  before.setAttribute('aria-hidden', 'true')
+  before.style.height = `${metadata.start * metadata.itemHeight}px`
+  const after = list.ownerDocument.createElement('span')
+  after.className = 'plugin-virtual-spacer plugin-virtual-spacer-after'
+  after.setAttribute('aria-hidden', 'true')
+  after.style.height = `${(metadata.total - metadata.end) * metadata.itemHeight}px`
+  list.prepend(before)
+  list.append(after)
+}
+
+// Keep the compositor's wheel target attached across slice updates. Only reuse
+// inert spans: actions close over their original input, even on identical markup.
+// New children and sibling controls come from the validated controlled renderer.
+function refreshVirtualTree(body: HTMLElement, incoming: Node): boolean {
+  const previous = body.firstElementChild
+  if (
+    body.childNodes.length !== 1 ||
+    !(previous instanceof HTMLElement) ||
+    !(incoming instanceof HTMLElement)
+  )
+    return false
+  const findTree = (root: HTMLElement) => {
+    if (
+      !root.matches('span:not([data-plugin-command], [data-host-icon], [href])') ||
+      root.querySelector('[data-plugin-field]')
+    )
+      return
+    if (root.matches('[role="tree"]:not([data-virtual-list])')) return
+    const list = root.hasAttribute('data-virtual-list')
+      ? root
+      : root.querySelector<HTMLElement>(':scope > [data-virtual-list]')
+    if (
+      list?.matches('span[role="tree"]:not([data-plugin-command], [data-host-icon], [href])') &&
+      root.querySelectorAll('[data-virtual-list], [role="tree"]').length === (list === root ? 0 : 1)
+    )
+      return list
+  }
+  const live = findTree(previous)
+  const next = findTree(incoming)
+  if (!live || !next || (live === previous) !== (next === incoming)) return false
+  const current = readVirtualListMetadata(live)
+  const metadata = readVirtualListMetadata(next)
+  if (
+    !current ||
+    !metadata ||
+    current.id !== metadata.id ||
+    current.total !== metadata.total ||
+    current.itemHeight !== metadata.itemHeight ||
+    metadata.followActive ||
+    metadata.scrollAdjust !== 0
+  )
+    return false
+
+  if (live !== previous) {
+    const oldChildren = Array.from(previous.childNodes)
+    const newChildren = Array.from(incoming.childNodes)
+    if (
+      !previous.cloneNode(false).isEqualNode(incoming.cloneNode(false)) ||
+      oldChildren.length !== newChildren.length ||
+      oldChildren.indexOf(live) !== newChildren.indexOf(next)
+    )
+      return false
+    oldChildren.forEach((child, index) => {
+      if (child !== live) child.replaceWith(newChildren[index]!)
+    })
+  }
+  addVirtualSpacers(next, metadata)
+  for (const name of live.getAttributeNames())
+    if (!next.hasAttribute(name)) live.removeAttribute(name)
+  for (const attr of Array.from(next.attributes)) live.setAttribute(attr.name, attr.value)
+  live.replaceChildren(...Array.from(next.childNodes))
+  return true
 }
 
 function virtualListRange(metadata: VirtualListMetadata, scrollTop: number, height: number) {
