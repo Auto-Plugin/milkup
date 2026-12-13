@@ -6,6 +6,10 @@ import { dirname, resolve } from 'node:path'
 // This script deliberately needs only this plugin directory and its installed public SDK.
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const manifest = JSON.parse(await readFile(resolve(root, 'plugin.json'), 'utf8'))
+const pkg = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'))
+if (!manifest.version || manifest.version !== pkg.version) {
+  throw new Error('The outline manifest and package must declare the same version')
+}
 if (manifest.host !== 'worker' || manifest.main !== './dist/plugin.js') {
   throw new Error('The standalone outline package requires its Worker dist/plugin.js entry')
 }

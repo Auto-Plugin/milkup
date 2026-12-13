@@ -238,7 +238,7 @@ describe('complete paged outline index', () => {
       render('doc', 1, undefined, { from, to })
       await vi.waitFor(() => {
         const list = elements(render(), (e) => e.attributes['data-virtual-list'] === 'outline')[0]!
-        expect(list.attributes.class).toContain('plugin-tree-retain-rows')
+        expect(list.attributes.class).toBe('plugin-virtual-list plugin-tree-retain-rows-v1')
         expect(list.attributes['data-virtual-start']).toBe(String(from))
         expect(list.attributes['data-virtual-end']).toBe(String(to))
       })

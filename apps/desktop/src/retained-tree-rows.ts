@@ -5,6 +5,17 @@ import type { ControlledRendererElement, ControlledRendererOutput } from '@milku
 type Output = ControlledRendererOutput
 type ElementOutput = ControlledRendererElement
 
+// Treat the hint as an optional protocol. An unversioned prototype, a future
+// revision, or conflicting hints must all take the full render path.
+export function retainsTreeRows(className: string | undefined): boolean {
+  if (typeof className !== 'string') return false
+  const prefix = 'plugin-tree-retain-rows'
+  const hints = className
+    .split(/[\t\n\f\r ]+/)
+    .filter((name) => name === prefix || name.startsWith(prefix + '-'))
+  return hints.length === 1 && hints[0] === prefix + '-v1'
+}
+
 // Commands close over their original renderer output. Remember that exact
 // source for as long as its row survives, even across several window shifts.
 const bindings = new WeakMap<
@@ -45,8 +56,7 @@ export function describeTreeWindow(output: Output, limit: number) {
   if (!element(output) || output.tag !== 'span' || !output.children || output.action) return
   const children = output.children
   const tree = children.find(
-    (child) =>
-      element(child) && child.attributes?.class?.split(/\s+/).includes('plugin-tree-retain-rows'),
+    (child) => element(child) && retainsTreeRows(child.attributes?.class),
   )
   if (
     !element(tree) ||
@@ -96,8 +106,9 @@ export function publishTreeWindow(
   window: WindowRows,
   selectionRevision: unknown,
 ): PublishedTreeWindow | undefined {
-  const list = body.querySelector<HTMLElement>('[data-virtual-list].plugin-tree-retain-rows')
-  if (!list || list.childNodes.length !== window.keys.length + 2) return
+  const list = body.querySelector<HTMLElement>('[data-virtual-list]')
+  if (!list || !retainsTreeRows(list.className) || list.childNodes.length !== window.keys.length + 2)
+    return
   const nodes = Array.from(list.childNodes)
   for (const [index, source] of window.tree.children!.entries()) {
     const node = nodes[index + 1]!
@@ -121,6 +132,7 @@ export function planTreeWindow(previous: PublishedTreeWindow, next: WindowRows) 
   const hi = Math.min(end, next.end)
   if (
     lo >= hi ||
+    !retainsTreeRows(list.className) ||
     (start === next.start && end === next.end) ||
     list.childNodes.length !== nodes.length ||
     Number(list.dataset.virtualStart) !== start ||

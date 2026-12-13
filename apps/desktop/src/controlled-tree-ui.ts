@@ -1,3 +1,5 @@
+import { retainsTreeRows } from './retained-tree-rows'
+
 /** Keyboard semantics for public controlled trees; no filesystem or plugin-ID knowledge. */
 export interface ControlledTreeFocus {
   readonly label: string
@@ -123,7 +125,7 @@ function decorateSeparateTreeControls(
   tree: HTMLElement,
 ): Map<HTMLButtonElement, HTMLButtonElement> {
   const toggles = new Map<HTMLButtonElement, HTMLButtonElement>()
-  const retain = tree.classList.contains('plugin-tree-retain-rows')
+  const retain = retainsTreeRows(tree.className)
   for (const row of Array.from(tree.querySelectorAll<HTMLElement>('[role="treeitem"]'))) {
     if (row instanceof HTMLButtonElement) {
       const fold = retain && retainedFolds.get(row)

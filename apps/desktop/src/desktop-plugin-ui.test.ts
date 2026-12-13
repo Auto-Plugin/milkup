@@ -905,6 +905,11 @@ describe('generic virtual scroll scheduling', () => {
 
   it.each([
     'opt-out',
+    'no-epoch',
+    'withdrawn',
+    'unversioned',
+    'unknown-version',
+    'conflicting-versions',
     'generation',
     'identity',
     'caption',
@@ -916,9 +921,14 @@ describe('generic virtual scroll scheduling', () => {
     'button',
     'wrapper',
   ] as const)('uses a complete fresh render for %s on a moving window', async (reason) => {
-    const f = await retainedRowsExample(reason !== 'opt-out')
+    const f = await retainedRowsExample(reason !== 'opt-out', reason !== 'no-epoch')
     try {
       const before = f.nav(100)
+      if (reason === 'withdrawn') f.state.listClass = 'plugin-virtual-list'
+      if (reason === 'unversioned') f.state.listClass = 'plugin-virtual-list plugin-tree-retain-rows'
+      if (reason === 'unknown-version')
+        f.state.listClass = 'plugin-virtual-list plugin-tree-retain-rows-v2'
+      if (reason === 'conflicting-versions') f.state.listClass += ' plugin-tree-retain-rows-v2'
       if (reason === 'generation') f.state.generation++
       if (reason === 'identity') f.state.id = 'new'
       if (reason === 'caption') f.state.caption = 'Updated'
@@ -1365,7 +1375,7 @@ describe('generic virtual scroll scheduling', () => {
   })
 })
 
-async function retainedRowsExample(optIn = true) {
+async function retainedRowsExample(optIn = true, hasEpoch = true) {
   vi.useFakeTimers()
   document.body.innerHTML = '<div data-plugin-slot="sidebar-panel"></div>'
   const height = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(280)
@@ -1378,6 +1388,7 @@ async function retainedRowsExample(optIn = true) {
     echo: false,
     selectionRevision: 2,
     wrapper: 'panel',
+    listClass: optIn ? 'plugin-virtual-list plugin-tree-retain-rows-v1' : 'plugin-virtual-list',
   }
   const run = vi.fn()
   const list = () => document.querySelector<HTMLElement>('[data-virtual-list]')!
@@ -1420,7 +1431,7 @@ async function retainedRowsExample(optIn = true) {
             attributes: {
               ...tree.attributes,
               role: 'tree',
-              class: optIn ? 'plugin-virtual-list plugin-tree-retain-rows' : 'plugin-virtual-list',
+              class: state.listClass,
             },
             children: tree.children.map((_, i) => {
               const ordinal = start + i
@@ -1454,6 +1465,7 @@ async function retainedRowsExample(optIn = true) {
       }
     },
   )
+  if (hasEpoch) runtime.generation = () => 1
   const controller = new DesktopPluginUiController(document.body, runtime, () => ({
     documentVersion: state.version,
     selectionRevision: state.selectionRevision,

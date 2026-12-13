@@ -870,8 +870,14 @@ export class DesktopPluginUiController {
         mount.virtualDocument.version === renderState.documentVersion &&
         !keyboardFocus &&
         !existingClose
+      // The same plugin and view IDs can be reused after an upgrade. Without a
+      // live host execution epoch, never carry command closures across windows.
       const treeWindow =
-        mount.contribution.slot === 'sidebar-panel' && mount.contribution.scope === 'document'
+        mount.contribution.slot === 'sidebar-panel' &&
+        mount.contribution.scope === 'document' &&
+        mount.executionGeneration !== undefined &&
+        Number.isSafeInteger(mount.executionGeneration) &&
+        mount.executionGeneration > 0
           ? describeTreeWindow(output, virtualListMaximumWindowItems)
           : undefined
       const previous = mount.publishedTreeWindow
