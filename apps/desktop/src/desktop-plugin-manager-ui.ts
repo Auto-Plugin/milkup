@@ -76,6 +76,21 @@ class DesktopPluginManagerView {
         this.back()
       }
     })
+    // The last card can sit against the scrollport edge. Reveal its actions on
+    // opening only, without moving focus or scrolling again on status updates.
+    target.addEventListener(
+      'toggle',
+      (event) => {
+        const details = event.target
+        if (!(details instanceof HTMLDetailsElement) || !details.open) return
+        if (details.hasAttribute('data-plugin-card-more')) {
+          details
+            .querySelector('.plugin-card-menu')
+            ?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+        }
+      },
+      true,
+    )
     // Registered before shell Escape handling so one press returns to the list.
     target.ownerDocument.defaultView?.addEventListener(
       'keydown',

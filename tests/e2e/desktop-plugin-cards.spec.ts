@@ -860,3 +860,38 @@ test('beta5 rapid real card switches retain their DOM nodes after asynchronous a
   await expect(card.getByRole('switch')).toHaveAttribute('aria-checked', 'false')
   await expect(page.locator('.plugin-summary-card')).toHaveCount(2)
 })
+
+for (const viewport of [
+  { width: 1100, height: 480 },
+  { width: 390, height: 360 },
+]) {
+  test(`last card actions stay inside the plugin panel at ${viewport.width}px`, async ({
+    page,
+  }, info) => {
+    await page.setViewportSize(viewport)
+    await seed(page, "export default {commands:{'cards.run': () => {}}}", {
+      commands: [{ id: 'cards.run', title: 'Run action', action: 'cards.run' }],
+    })
+    const card = page.locator('.plugin-summary-card[data-plugin-id="cards.beta"]')
+    const trigger = card.locator('[data-plugin-card-more-trigger]')
+    const menu = card.locator('.plugin-card-menu')
+    await card.getByRole('switch').click()
+    await expect(card.getByRole('switch')).toHaveAttribute('aria-checked', 'true')
+    await trigger.scrollIntoViewIfNeeded()
+    await trigger.click()
+    await expect(menu).toBeVisible()
+    await page.screenshot({ path: info.outputPath('last-card.png') })
+    await expect(menu).toBeInViewport({ ratio: 1 })
+    await expect(trigger).toBeFocused()
+    for (const action of ['reload', 'export', 'command', 'remove']) {
+      await page.keyboard.press('Tab')
+      const button = menu.locator(`[data-plugin-action="${action}"]`)
+      await expect(button).toBeFocused()
+      await expect(button).toBeInViewport({ ratio: 1 })
+    }
+    await page.keyboard.press('Escape')
+    await expect(menu).toBeHidden()
+    await expect(trigger).toBeFocused()
+    await expect(trigger).toBeInViewport({ ratio: 1 })
+  })
+}
