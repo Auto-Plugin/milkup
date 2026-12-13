@@ -45,7 +45,14 @@ export async function installedOutlineRegression(app, work, checkpoint) {
     if (await exists('[data-plugin-action="back"]')) await app.click('[data-plugin-action="back"]')
     await app.until(() => exists('article.plugin-summary-card'), 'installed plugin list populated')
   }
-  const closeMenu = () => app.click('[data-menu-close]')
+  const closeMenu = async () => {
+    await app.click('[data-menu-close]')
+    // The overlay still intercepts clicks during its closing animation.
+    await app.until(
+      () => exists('[data-app-menu][hidden]'),
+      'menu has stopped intercepting editor and sidebar input',
+    )
+  }
   const switchTo = async (enabled) => {
     assert.equal(await attr(toggle, 'aria-checked'), String(!enabled))
     await app.click(toggle)
@@ -159,18 +166,34 @@ export async function installedOutlineRegression(app, work, checkpoint) {
   await app.keys('1', true)
   await editFocus()
   await app.keys('# Parent\uE007### Child')
-  await expectTitles([['Parent', '1'], ['Child', '3']], 'added headings replace previous document')
+  await expectTitles(
+    [
+      ['Parent', '1'],
+      ['Child', '3'],
+    ],
+    'added headings replace previous document',
+  )
   await app.click(panel + ' .plugin-list-item[aria-level="3"]')
   await app.until(async () => (await app.state()).cursor === '# Parent\n'.length, 'child offset')
   await app.keys('\uE011')
   await app.keys('#')
   await app.keys('\uE010')
   await app.keys(' renamed')
-  await expectTitles([['Parent', '1'], ['Child renamed', '4']], 'renamed and demoted heading')
+  await expectTitles(
+    [
+      ['Parent', '1'],
+      ['Child renamed', '4'],
+    ],
+    'renamed and demoted heading',
+  )
   await app.keys('\uE011')
   await app.keys('\uE017\uE017\uE017\uE017')
   await expectTitles([['Parent', '1']], 'heading converted to ordinary text')
-  await checkpoint('edited-second-document', { firstDocument, secondDocument, titles: await titles() })
+  await checkpoint('edited-second-document', {
+    firstDocument,
+    secondDocument,
+    titles: await titles(),
+  })
 
   // Discard only the disposable second document before stopping the owned process.
   await app.keys('n', true)
@@ -179,9 +202,18 @@ export async function installedOutlineRegression(app, work, checkpoint) {
   await app.close()
   await app.open(file)
   await openOutlinePanel()
-  await expectTitles([['First', '1'], ['Second', '2']], 'original document repopulates after restart')
+  await expectTitles(
+    [
+      ['First', '1'],
+      ['Second', '2'],
+    ],
+    'original document repopulates after restart',
+  )
   assert.equal((await entry())?.enabled, true)
-  await checkpoint('reopened-enabled', { sourceSha256: bytesHash(await readFile(file)), titles: await titles() })
+  await checkpoint('reopened-enabled', {
+    sourceSha256: bytesHash(await readFile(file)),
+    titles: await titles(),
+  })
   await list()
   await switchTo(false)
   await app.until(async () => !(await exists(panel)), 'outline panel removed immediately')
