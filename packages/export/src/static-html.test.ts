@@ -127,6 +127,18 @@ describe('controlled static HTML document', () => {
     expect(result.html).not.toContain('<script>')
     expect(result.warnings).toEqual([])
   })
+  it('offsets printed link underlines without changing the link or screen style', () => {
+    const label = '\u53ef\u70b9\u51fb\u7684\u9a8c\u6536\u94fe\u63a5'
+    const url = 'https://example.org/milkup-pdf-qa'
+    const { html, warnings } = render('[' + label + '](' + url + ')', options)
+    const [screen, print] = html.split('@media print')
+    expect(screen).not.toContain('text-underline-offset')
+    expect(print).toContain(
+      'a{color:inherit;text-decoration:underline;text-underline-offset:0.18em}',
+    )
+    expect(html).toContain('<a href="' + url + '" rel="noreferrer">' + label + '</a>')
+    expect(warnings).toEqual([])
+  })
   it('splices validated inline MathML inside emphasis without losing surrounding text', () => {
     const source = '前 **公式 $x^2$ 后** 文',
       from = source.indexOf('$'),
