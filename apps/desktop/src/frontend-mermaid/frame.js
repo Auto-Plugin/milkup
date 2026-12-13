@@ -533,7 +533,8 @@
               reader.readAsDataURL(blob)
             })
           : URL.createObjectURL(blob)
-        let png
+        const maxBytes = 16 * 1024 * 1024
+        let bytes
         try {
           const image = new Image()
           image.src = url
@@ -553,16 +554,29 @@
             if (width * height <= 1048576) {
               const prefix = 'data:image/png;base64,'
               const encoded = canvas.toDataURL('image/png')
-              if (!encoded.startsWith(prefix) || encoded.length > prefix.length + 22369624)
+              if (
+                !encoded.startsWith(prefix) ||
+                encoded.length > prefix.length + 4 * Math.ceil(maxBytes / 3)
+              )
                 throw Error('output-budget')
-              const decoded = atob(encoded.slice(prefix.length))
-              png = new Blob([Uint8Array.from(decoded, (char) => char.charCodeAt(0))], {
-                type: 'image/png',
-              })
+              // Transfer the decoded buffer directly. Building a Blob and reading
+              // it back adds a second copy and an async turn before first paint.
+              const payload = encoded.slice(prefix.length)
+              if (typeof Uint8Array.fromBase64 === 'function') {
+                bytes = Uint8Array.fromBase64(payload).buffer
+              } else {
+                const decoded = atob(payload)
+                const data = new Uint8Array(decoded.length)
+                for (let i = 0; i < data.length; i++) data[i] = decoded.charCodeAt(i)
+                bytes = data.buffer
+              }
+              if (bytes.byteLength > maxBytes) throw Error('output-budget')
             } else {
-              png = await new Promise((resolve, reject) =>
+              const png = await new Promise((resolve, reject) =>
                 canvas.toBlob((b) => (b ? resolve(b) : reject(Error('png-failed'))), 'image/png'),
               )
+              if (png.size > maxBytes) throw Error('output-budget')
+              bytes = await png.arrayBuffer()
             }
           } finally {
             canvas.width = 0
@@ -571,8 +585,6 @@
         } finally {
           if (!usesHtmlText) URL.revokeObjectURL(url)
         }
-        if (png.size > 16 * 1024 * 1024) throw Error('output-budget')
-        const bytes = await png.arrayBuffer()
         target.replaceChildren()
         port.postMessage(
           { kind: 'result', nonce, requestId, width, height, bytes, engine: '12.2.0' },

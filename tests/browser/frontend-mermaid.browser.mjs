@@ -226,10 +226,26 @@ test(
           }
         })
         try {
-          assert((await render('flowchart LR\nA[Bounded]-->B[PNG]')).bytes > 100)
+          await child.evaluate(() => {
+            window.base64Decoder = Uint8Array.fromBase64
+            window.readBlob = Blob.prototype.arrayBuffer
+            Blob.prototype.arrayBuffer = function () {
+              throw Error('Unexpected small PNG Blob round trip')
+            }
+          })
+          const source = 'flowchart LR\nA[Bounded]-->B[PNG]'
+          const direct = await render(source)
+          assert.ok(direct.bytes > 100)
           assert.equal(await child.evaluate(() => boundedEncodes), 1)
+          await child.evaluate(() => {
+            Uint8Array.fromBase64 = undefined
+          })
+          assert.deepEqual(await render(source), direct)
+          assert.equal(await child.evaluate(() => boundedEncodes), 2)
         } finally {
           await child.evaluate(() => {
+            Uint8Array.fromBase64 = base64Decoder
+            Blob.prototype.arrayBuffer = readBlob
             HTMLCanvasElement.prototype.toBlob = originalCanvasToBlob
             HTMLCanvasElement.prototype.toDataURL = originalCanvasData
           })
