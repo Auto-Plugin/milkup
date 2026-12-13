@@ -157,3 +157,139 @@ test('save, close, reopen and undo preserve Unicode and CRLF through desktop com
   await expect(tail).toHaveText('round (中😀) added')
   await page.screenshot({ path: info.outputPath('reopened.png') })
 })
+
+// This exercises Chromium's composition pipeline. OS candidate choice and
+// native file dialogs still require an installed-product run.
+for (const windowed of [false, true]) {
+  for (const mode of ['source', 'live'] as const) {
+    test(`${windowed ? 'windowed' : 'ordinary'} ${mode} keeps the IME target across drag, cancellation and Unicode clicks`, async ({
+      page,
+    }, info) => {
+      const padding = windowed ? ('\r\n' + 'padding text '.repeat(8)).repeat(24000) : ''
+      const file = await openFixture(page, info, 'A旧😀B\r\nkeep 👩🏽‍💻 tail' + padding)
+      if (mode === 'source') await page.keyboard.press('Control+1')
+      await expect(page.locator('.milkup-source-document-view')).toHaveCount(windowed ? 1 : 0)
+      const input = page.locator('.milkup-input-proxy')
+      const cursor = page.locator('.milkup-cursor')
+      const preedit = page.locator('.milkup-composition')
+      const first = page.locator('.milkup-line[data-line="1"]')
+      const second = page.locator('.milkup-line[data-line="2"]')
+      const ime = await page.context().newCDPSession(page)
+      const compose = (text: string) =>
+        ime.send('Input.imeSetComposition', {
+          text,
+          selectionStart: text.length,
+          selectionEnd: text.length,
+        })
+      await input.focus()
+      await page.keyboard.press('Control+Home')
+      await page.keyboard.press('ArrowRight')
+      await expect(cursor).toHaveAttribute('data-position', '1')
+      const anchor = await input.evaluate((element) => [element.style.left, element.style.top])
+      await page.keyboard.press('Shift+ArrowRight')
+      await page.keyboard.press('Shift+ArrowRight')
+      await expect(cursor).toHaveAttribute('data-position', '4')
+      await compose('ni')
+      await expect(preedit).toHaveText('ni')
+      await expect(cursor).toHaveAttribute('data-position', '1')
+      // A shortcut without isComposing must not close a still-clean document
+      // or change mode under the native candidate.
+      for (const key of ['w', mode === 'source' ? '2' : '1']) {
+        const prevented = await input.evaluate((element, key) => {
+          const event = new KeyboardEvent('keydown', {
+            key,
+            ctrlKey: true,
+            bubbles: true,
+            cancelable: true,
+          })
+          element.dispatchEvent(event)
+          return event.defaultPrevented
+        }, key)
+        expect(prevented).toBe(true)
+      }
+      await expect(page.locator('.milkup-editor')).toHaveAttribute('data-mode', mode)
+      await expect(preedit).toHaveText('ni')
+      expect(await input.evaluate((element) => [element.style.left, element.style.top])).toEqual(
+        anchor,
+      )
+      await compose('')
+      await expect(preedit).toHaveCount(0)
+      await expect(cursor).toHaveAttribute('data-position', '4')
+      await expect(first).toHaveText('A旧😀B')
+
+      await compose('ni')
+      const other = await second.boundingBox()
+      if (!other) throw new Error('Second row is not visible')
+      await page.mouse.move(other.x + 3, other.y + other.height / 2)
+      await page.mouse.down()
+      await page.mouse.move(other.x + 40, other.y + other.height / 2, { steps: 4 })
+      await page.mouse.up()
+      await expect(input).toBeFocused()
+      await expect(preedit).toHaveText('ni')
+      await expect(cursor).toHaveAttribute('data-position', '1')
+      await page.screenshot({ path: info.outputPath('preedit-target.png') })
+      await ime.send('Input.insertText', { text: '你' })
+      await expect(first).toHaveText('A你B')
+      await expect(second).toHaveText('keep 👩🏽‍💻 tail')
+      await page.keyboard.press('Control+z')
+      await expect(first).toHaveText('A旧😀B')
+      await page.keyboard.press('Control+Shift+z')
+      await expect(first).toHaveText('A你B')
+
+      const glyph = await second.evaluate((line, emoji) => {
+        const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT)
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const index = node.textContent?.indexOf(emoji) ?? -1
+          if (index < 0) continue
+          const range = document.createRange()
+          range.setStart(node, index)
+          range.setEnd(node, index + emoji.length)
+          const rect = range.getBoundingClientRect()
+          return { left: rect.left, width: rect.width, y: rect.top + rect.height / 2 }
+        }
+        throw new Error('Emoji missing')
+      }, '👩🏽‍💻')
+      expect(glyph.width).toBeGreaterThan(0)
+      const before = 'A你B\r\nkeep '
+      await page.mouse.click(glyph.left + glyph.width * 0.25, glyph.y)
+      await expect(cursor).toHaveAttribute('data-position', String(before.length))
+      await page.mouse.click(glyph.left + glyph.width * 0.75, glyph.y)
+      const prefix = before + '👩🏽‍💻'
+      await expect(cursor).toHaveAttribute('data-position', String(prefix.length))
+      for (const text of ['文', '文']) {
+        await compose('wen')
+        await ime.send('Input.insertText', { text })
+      }
+      await ime.send('Input.insertText', { text: '，。？！：；' })
+      const committed = prefix + '文文，。？！：；'
+      await expect(cursor).toHaveAttribute('data-position', String(committed.length))
+      await page.waitForTimeout(2600)
+      await expect(cursor).toHaveAttribute('data-position', String(committed.length))
+      await page.keyboard.type('X')
+      await page.keyboard.press('Control+s')
+      const expected = Buffer.from(committed + 'X tail' + padding)
+      await expect.poll(async () => (await readFile(file)).equals(expected)).toBe(true)
+      await expect(page.locator('[data-save-label]')).toContainText('已保存')
+      await page.keyboard.press('Control+w')
+      await expect(page.getByRole('heading', { name: '未命名' })).toBeVisible()
+      await page.getByRole('button', { name: '菜单', exact: true }).click()
+      await page.getByRole('button', { name: '打开', exact: true }).click()
+      await expect(page.locator('#app')).toHaveAttribute('data-loading', 'ready')
+      await expect(first).toHaveText('A你B')
+      await expect(second).toHaveText('keep 👩🏽‍💻文文，。？！：；X tail')
+      const reopened = await readFile(file)
+      expect(reopened.equals(expected)).toBe(true)
+      await info.attach('ime-fixture.json', {
+        contentType: 'application/json',
+        body: JSON.stringify({
+          mode,
+          windowed,
+          browser: page.context().browser()?.version(),
+          input: 'Chromium CDP',
+          bytes: reopened.length,
+          sha256: createHash('sha256').update(reopened).digest('hex'),
+        }),
+      })
+    })
+  }
+}

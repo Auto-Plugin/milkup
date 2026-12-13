@@ -686,11 +686,15 @@ let importantNotice = false
 let resourceSaveWarning: string | undefined
 let saveState: DocumentSaveState = Object.freeze({ phase: 'idle' })
 let transitionPrompt: DocumentTransitionPrompt | undefined
+const pendingCompositionNotice = '请先确认或取消正在输入的文字，再试一次。'
 const documentTransitions = createDocumentTransitionController({
   session: () => session,
   busy: () => isDocumentBusy() || isDocumentSaving(),
   flushEdits: async () => {
     await sourceView?.flushPendingEdits()
+    // A clean document can still have a native candidate awaiting its final
+    // event. Do not replace its input or infer a commit from blur.
+    if ((sourceView ?? view)?.isComposing) throw new Error(pendingCompositionNotice)
   },
   save: () => saveDocument(),
   saveFailureMessage: () => notice,
@@ -1375,7 +1379,7 @@ function createDesktopLegacyCommandEditor(): Editor {
 }
 
 function applyEditHistory(direction: 'undo' | 'redo'): boolean {
-  if (isDocumentReadonly()) return false
+  if (isDocumentReadonly() || (sourceView ?? view)?.isComposing) return false
   const activeSourceView = sourceView
   if (activeSourceView) {
     const documentId = session.documentId
@@ -2461,6 +2465,13 @@ globalThis.addEventListener(
     }
     if (event.isComposing || event.keyCode === 229) return
     if (event.target instanceof HTMLElement && event.target.closest('.plugin-ui-modal')) return
+    const activeEditor = sourceView ?? view
+    if (activeEditor?.isComposing && event.target === activeEditor.inputDOM) {
+      // Some platforms omit isComposing on the boundary key. Keep shortcuts
+      // from replacing the editor or moving focus before compositionend.
+      if (getDesktopShortcutAction(event)) event.preventDefault()
+      return
+    }
     if (menuOpen && (event.key === 'Tab' || event.code === 'Tab')) {
       const controls = [
         ...visibleFocusTargets(appRoot.querySelector('.titlebar')!),
@@ -2793,7 +2804,7 @@ editorRoot.addEventListener(
 
 function bindEditorViewClipboard(editorView: EditorView): void {
   editorView.inputDOM.addEventListener('cut', (event) => {
-    if (isDocumentReadonly()) {
+    if (isDocumentReadonly() || editorView.isComposing) {
       event.preventDefault()
       return
     }
@@ -3644,8 +3655,17 @@ function isDocumentInputLocked(): boolean {
   return saveState.phase === 'saving' && !saveState.allowEditing
 }
 
+function blockDuringComposition(): boolean {
+  if (!(sourceView ?? view)?.isComposing) return false
+  importantNotice = true
+  notice = pendingCompositionNotice
+  renderSession()
+  return true
+}
+
 function runDocumentSave(task: () => Promise<boolean>, allowEditing = false): Promise<boolean> {
   if (saveState.phase === 'saving') return saveState.promise
+  if (blockDuringComposition()) return Promise.resolve(false)
   importantNotice = false
   const watchEvents: FileWatchEvent[] = []
   resourceSaveWarning = undefined
@@ -4470,6 +4490,7 @@ function closeCurrentDocument(): void {
 }
 
 function setViewMode(mode: SessionViewMode): void {
+  if (blockDuringComposition()) return
   if (mode === 'source') desktopDocumentPresentation.pausePrefetch()
   if (sourceView) {
     sourceView.setMode(mode)
@@ -5074,6 +5095,10 @@ async function runDocumentSearch(query: string, navigate = true): Promise<void> 
   }
 }
 
+function compositionOwnsSelection(): boolean {
+  return sourceView?.hasPendingComposition ?? view?.isComposing ?? false
+}
+
 async function jumpToSearchMatch(
   searchState: DesktopSearchState | undefined,
   index: number,
@@ -5097,7 +5122,7 @@ async function jumpToSearchMatch(
     }
   }
   const match = searchState?.matches[index - (searchState.matchOffset ?? 0)]
-  if (!match) return
+  if (!match || compositionOwnsSelection()) return
   const selection = Selection.range(match.from, match.to)
   if (sourceView) {
     await sourceView.revealSelection(match.line, selection)
@@ -5116,6 +5141,7 @@ async function jumpToSearchMatch(
 }
 
 function replaceSearchMatches(all: boolean): void {
+  if (compositionOwnsSelection()) return
   const result = searchResultState
   if (!canReplaceSearch() || !result || (all && !result.complete)) return
   if (largeDocumentPreview) {
@@ -5343,6 +5369,7 @@ async function revealPluginLocation(
   const assertCurrent = () => {
     context.assertActive()
     context.signal.throwIfAborted()
+    if (compositionOwnsSelection()) throw new Error(pendingCompositionNotice)
     const current = currentPresentationDocument()
     if (
       !initial ||
@@ -5387,6 +5414,7 @@ async function revealPluginLocation(
 }
 
 async function revealPluginLine(line: number): Promise<void> {
+  if (compositionOwnsSelection()) throw new Error(pendingCompositionNotice)
   if (!sidebarCollapsed && window.matchMedia('(max-width: 760px)').matches)
     setSidebarCollapsed(true)
   cancelScheduledPluginUiViewportUpdate()

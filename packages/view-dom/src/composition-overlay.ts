@@ -3,10 +3,11 @@ export function renderCompositionOverlay(
   layer: HTMLElement,
   content: HTMLElement,
   text: string,
+  mainIndex = 0,
 ): void {
   layer.querySelector('.milkup-composition')?.remove()
   if (!text) return
-  const cursor = layer.querySelector<HTMLElement>('.milkup-cursor')
+  const cursor = layer.querySelectorAll<HTMLElement>('.milkup-cursor')[mainIndex]
   if (!cursor) return
 
   const document = layer.ownerDocument

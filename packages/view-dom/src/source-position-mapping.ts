@@ -1,4 +1,5 @@
 import type { ViewRect } from './types'
+import { graphemeSegments } from './grapheme-navigation'
 
 export interface SourcePositionRectOptions {
   readonly fallbackLineHeight?: number
@@ -1081,11 +1082,19 @@ function nearestTextOffsetFromPointer(
   let nearestOffset = clamp(fallbackOffset, 0, node.length)
   let nearestDistance = Number.POSITIVE_INFINITY
   const candidates = new Set<number>()
+  // A collapsed DOM range inside an emoji can cover the whole glyph and
+  // wrongly beat both real caret edges. Measure only grapheme boundaries.
+  const segments = graphemeSegments(node.data)
+  nearestOffset = segments.containing(nearestOffset)?.index ?? nearestOffset
+  const addCandidate = (offset: number) => {
+    const segment = segments.containing(offset)
+    candidates.add(segment?.index ?? offset)
+    if (segment && segment.index !== offset) candidates.add(segment.index + segment.segment.length)
+  }
 
   if (node.length <= 256) {
-    for (let offset = 0; offset <= node.length; offset += 1) {
-      candidates.add(offset)
-    }
+    for (const segment of segments) candidates.add(segment.index)
+    candidates.add(node.length)
   } else {
     let low = 0
     let high = node.length
@@ -1094,7 +1103,7 @@ function nearestTextOffsetFromPointer(
       const offset = Math.floor((low + high) / 2)
       const rect = caretRectForTextOffset(node, offset)
 
-      candidates.add(offset)
+      addCandidate(offset)
 
       if (!rect) {
         break
@@ -1109,7 +1118,7 @@ function nearestTextOffsetFromPointer(
 
     for (const offset of [0, node.length, fallbackOffset, low, high]) {
       for (let nearby = offset - 2; nearby <= offset + 2; nearby += 1) {
-        candidates.add(clamp(nearby, 0, node.length))
+        addCandidate(clamp(nearby, 0, node.length))
       }
     }
   }

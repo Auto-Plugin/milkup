@@ -4,6 +4,10 @@ import type { TextDocument } from '@milkup/core'
 // Segment only the current line, never the entire document on each key press.
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 
+export function graphemeSegments(text: string): Intl.Segments {
+  return segmenter.segment(text)
+}
+
 export function previousGraphemePosition(doc: TextDocument, position: number): number {
   const line = doc.lineAt(position)
   if (position === line.from) return line.number > 1 ? doc.line(line.number - 1).to : 0

@@ -99,6 +99,7 @@ import {
 } from './source-position-mapping'
 
 import { renderCompositionOverlay } from './composition-overlay'
+import { CompositionSession } from './composition-session'
 
 const defaultViewMetrics: ViewMetrics = Object.freeze({
   charWidth: 8,
@@ -164,8 +165,7 @@ export class EditorView {
   private readonly markdownSyntax: readonly ControlledMarkdownSyntax[]
   private readonly externalDispatch: EditorViewDispatch | undefined
   private selectionGeneration = 0
-  private composing = false
-  private compositionText = ''
+  private readonly composition = new CompositionSession()
   private dragAnchor: number | undefined
   private isDraggingSelection = false
   private hasDraggedSelection = false
@@ -191,10 +191,10 @@ export class EditorView {
     // WebKitGTK external preedit can omit compositionstart/update and send a
     // composing input before compositionend. The end event owns this commit.
     const input = event as InputEvent
-    if (this.editable && (input.isComposing || this.composing)) {
-      if (!this.composing) this.handleCompositionStartEvent()
+    if (this.editable && (input.isComposing || this.isComposing)) {
+      if (!this.isComposing) this.handleCompositionStartEvent()
       // Some IMEs update only the native textarea between start and end.
-      this.compositionText = this.inputDOM.value || (input.data ?? '')
+      this.composition.update(this.inputDOM.value || (input.data ?? ''))
       this.renderCompositionText()
       return
     }
@@ -212,7 +212,7 @@ export class EditorView {
   }
   private readonly handleCodeLanguageEvent = (event: Event): void => {
     const picker = codeLanguagePicker(event, this.contentDOM)
-    if (!picker || !this.editable || this.composing || this.mode !== 'live') return
+    if (!picker || !this.editable || this.isComposing || this.mode !== 'live') return
     const from = Number(picker.dataset.codeFrom)
     if (!Number.isInteger(from) || from < 0 || from > this.currentState.doc.length) return
     const line = this.currentState.doc.lineAt(from)
@@ -261,14 +261,15 @@ export class EditorView {
   private readonly handleMouseUpEvent = (event: MouseEvent): void => {
     this.finishSelectionDrag(event)
   }
-  private readonly handleCompositionStartEvent = (): void => {
-    this.composing = true
-    this.compositionText = ''
-    this.renderCompositionText()
+  private readonly handleCompositionStartEvent = (event?: CompositionEvent): void => {
+    if (!this.editable) return
+    this.clearSelectionDrag()
+    this.composition.start(event?.data || this.inputDOM.value)
+    this.renderCompositionBoundary()
   }
   private readonly handleCompositionUpdateEvent = (event: CompositionEvent): void => {
-    this.composing = true
-    this.compositionText = event.data
+    if (!this.isComposing) return
+    this.composition.update(event.data)
     this.renderCompositionText()
   }
   private readonly handleCompositionEndEvent = (event: CompositionEvent): void => {
@@ -353,6 +354,7 @@ export class EditorView {
         if (!this.destroyed) this.renderSelectionAndCursor()
       },
       (from, to) => {
+        if (this.isComposing) return
         this.dispatch({ selection: Selection.range(from, to), addToHistory: false })
         this.inputDOM.focus({ preventScroll: true })
       },
@@ -366,7 +368,7 @@ export class EditorView {
   }
 
   get isComposing(): boolean {
-    return this.composing
+    return this.composition.active
   }
 
   setDocumentPresentation(config: DocumentPresentationConfig | undefined): void {
@@ -470,7 +472,7 @@ export class EditorView {
   }
 
   runTableCommand(command: TableCommand): boolean {
-    if (!this.editable || this.composing) return false
+    if (!this.editable || this.isComposing) return false
     const context = tableContext(this.currentState, this.markdownParseState.cache.root)
     if (!context) return false
     const transaction = tableCommand(this.currentState, context, command)
@@ -730,18 +732,9 @@ export class EditorView {
         typedListMarkers: this.typedListMarkers,
       }),
     )
-    this.cursorLayerDOM.replaceChildren(
-      ...renderCursorOverlay(this.ownerDocument, this.currentState, this.mode, {
-        root: this.markdownParseState.cache.root,
-        metrics: this.presentationMetrics(),
-        typedListMarkers: this.typedListMarkers,
-      }),
-    )
     this.alignSelectionOverlayToDOM()
-    this.alignCursorOverlayToDOM()
     this.renderSearchHighlights()
-    this.syncInputProxyToCursor()
-    this.renderCompositionText()
+    this.renderCursors()
   }
 
   private renderSelectionAndCursor(): void {
@@ -753,16 +746,21 @@ export class EditorView {
         typedListMarkers: this.typedListMarkers,
       }),
     )
+    this.alignSelectionOverlayToDOM()
+    this.renderSearchHighlights()
+    this.renderCursors()
+  }
+
+  private renderCursors(): void {
     this.cursorLayerDOM.replaceChildren(
       ...renderCursorOverlay(this.ownerDocument, this.currentState, this.mode, {
         root: this.markdownParseState.cache.root,
         metrics: this.presentationMetrics(),
         typedListMarkers: this.typedListMarkers,
+        composing: this.isComposing,
       }),
     )
-    this.alignSelectionOverlayToDOM()
     this.alignCursorOverlayToDOM()
-    this.renderSearchHighlights()
     this.syncInputProxyToCursor()
     this.renderCompositionText()
   }
@@ -1142,6 +1140,14 @@ export class EditorView {
     }
   }
 
+  private renderCompositionBoundary(): void {
+    // A forward selection is replaced at its start. Move only the painted
+    // caret and native anchor. Cancellation restores the original active end.
+    const range = this.currentState.selection.main
+    if (range.from !== range.head) this.renderCursors()
+    else this.renderCompositionText()
+  }
+
   private renderCompositionText(): void {
     // The real textarea stays focused at the native IME anchor. Its text is
     // transparent, so paint the uncommitted candidate in the existing overlay
@@ -1149,12 +1155,16 @@ export class EditorView {
     renderCompositionOverlay(
       this.cursorLayerDOM,
       this.contentDOM,
-      this.composing ? this.compositionText : '',
+      this.composition.text,
+      this.currentState.selection.mainIndex,
     )
   }
 
   private syncInputProxyToCursor(): void {
-    const cursor = this.cursorLayerDOM.querySelector<HTMLElement>('.milkup-cursor')
+    const cursor =
+      this.cursorLayerDOM.querySelectorAll<HTMLElement>('.milkup-cursor')[
+        this.currentState.selection.mainIndex
+      ]
 
     if (!cursor) {
       return
@@ -1180,7 +1190,7 @@ export class EditorView {
   }
 
   private toggleTask(task: HTMLButtonElement): void {
-    if (!this.editable || this.composing || this.destroyed || this.mode !== 'live') return
+    if (!this.editable || this.isComposing || this.destroyed || this.mode !== 'live') return
     const from = Number(task.dataset.from),
       to = Number(task.dataset.to)
     if (!Number.isInteger(from) || !Number.isInteger(to)) return
@@ -1215,7 +1225,7 @@ export class EditorView {
       return
     }
 
-    if (this.composing) {
+    if (this.isComposing) {
       return
     }
 
@@ -1230,13 +1240,13 @@ export class EditorView {
   }
 
   private commitComposition(data: string): void {
-    // Empty final data is cancellation, never the last uncommitted candidate.
-    const text = data
+    // Only an accepted start (or a composing input for external preedit)
+    // owns an end. A late end after retirement cannot edit the new selection.
+    const text = this.isComposing ? data : ''
 
-    this.composing = false
-    this.compositionText = ''
+    this.composition.end()
     this.inputDOM.value = ''
-    this.renderCompositionText()
+    this.renderCompositionBoundary()
 
     if (!this.editable) {
       return
@@ -1253,7 +1263,7 @@ export class EditorView {
       return
     }
 
-    if (event.defaultPrevented || this.composing) return
+    if (event.defaultPrevented || this.isComposing) return
     if (this.imagePaste.handle(event, this.currentState.selection.main)) return
 
     const payload = collectClipboardPayload(event)
@@ -1331,9 +1341,8 @@ export class EditorView {
   }
 
   private handleEditingKey(event: KeyboardEvent): boolean {
-    if (this.composing || isCompositionKeyEvent(event)) {
-      return false
-    }
+    if (this.composition.ownsKey(event, this.inputDOM)) return false
+    if (this.isComposing) this.commitComposition('')
 
     // WebKitGTK may report the native ISO_Left_Tab keysym as Unidentified.
     const isTab = event.key === 'Tab' || (event.key === 'Unidentified' && event.code === 'Tab')
@@ -1404,10 +1413,6 @@ export class EditorView {
     }
 
     if (event.key.length === 1) {
-      if (this.composing) {
-        return false
-      }
-
       return this.insertText(event.key)
     }
 
@@ -1637,6 +1642,10 @@ export class EditorView {
       return
     }
 
+    if (this.isComposing) {
+      event.preventDefault()
+      return
+    }
     this.dispatch({
       selection: Selection.cursor(pos),
       origin: { type: 'command', id: 'view.pointer.clickSelection' },
@@ -1660,6 +1669,10 @@ export class EditorView {
       return
     }
 
+    if (this.isComposing) {
+      event.preventDefault()
+      return
+    }
     this.dragAnchor = pos
     this.isDraggingSelection = true
     this.hasDraggedSelection = false
@@ -1709,10 +1722,14 @@ export class EditorView {
       this.updateSelectionDrag(event)
     }
 
+    this.clearSelectionDrag()
+    event.preventDefault()
+  }
+
+  private clearSelectionDrag(): void {
     this.isDraggingSelection = false
     this.hasDraggedSelection = false
     this.dragAnchor = undefined
-    event.preventDefault()
   }
 
   private positionFromLineEvent(event: MouseEvent): number | undefined {
@@ -1789,10 +1806,11 @@ export class EditorView {
     const x = Math.max(0, event.clientX - rect.left - paddingLeft)
     const y = Math.max(0, event.clientY - rect.top - paddingTop)
 
-    return this.coordinateToPosition({ x, y })
+    return snapGraphemePosition(this.currentState.doc, this.coordinateToPosition({ x, y }))
   }
 
   private normalizeRenderedClickPosition(position: number): number {
+    position = snapGraphemePosition(this.currentState.doc, position)
     if (this.mode === 'source') {
       return position
     }
@@ -1913,10 +1931,6 @@ function isTextEditingKey(event: KeyboardEvent): boolean {
   }
 
   return ['Enter', 'Backspace', 'Delete', 'Tab'].includes(event.key)
-}
-
-function isCompositionKeyEvent(event: KeyboardEvent): boolean {
-  return event.isComposing || event.key === 'Process' || event.keyCode === 229
 }
 
 export interface EditorMarkdownParseState {
@@ -3813,6 +3827,7 @@ function shouldScrollSelectionIntoView(transactions: readonly Transaction[]): bo
 }
 
 export interface RenderOverlayOptions {
+  readonly composing?: boolean
   readonly metrics?: Partial<ViewMetrics>
   readonly root?: SyntaxNode
   readonly editable?: boolean
@@ -3827,7 +3842,8 @@ export function renderCursorOverlay(
 ): readonly HTMLElement[] {
   return Object.freeze(
     state.selection.ranges.map((range, index) => {
-      const position = range.head
+      const position =
+        options.composing && index === state.selection.mainIndex ? range.from : range.head
       const { line, offset } = positionToVisualLineOffset(
         state,
         mode,

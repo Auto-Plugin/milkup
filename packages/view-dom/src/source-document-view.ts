@@ -8,6 +8,7 @@ import {
 import { DocumentPresentation, type DocumentPresentationConfig } from './document-presentation'
 import { mapLineSourceRanges } from './source-range-mapping'
 import { renderCompositionOverlay } from './composition-overlay'
+import { CompositionSession } from './composition-session'
 import {
   blocksForListInput,
   isLiteralBulletMarker,
@@ -234,12 +235,10 @@ export class SourceDocumentView {
   private readonly markdownWarmupDelayMs: number
   private readonly markdownCache = new Map<string, Promise<MarkdownWindowParseResult>>()
   private markdownWarmupTimer: ReturnType<typeof setTimeout> | undefined
-  private composing = false
-  private compositionText = ''
+  private readonly composition = new CompositionSession()
   private documentGeneration = 0
   private compositionGeneration: number | undefined
-  private compositionCommitQueue: Promise<void> = Promise.resolve()
-  private compositionCommitError: unknown
+  private pendingCompositions = 0
   private visibleEditQueue: Promise<void> = Promise.resolve()
   private editCommitQueue: Promise<void> = Promise.resolve()
   private readonly activeVisibleEditTasks = new Set<Promise<void>>()
@@ -326,7 +325,7 @@ export class SourceDocumentView {
       !picker ||
       !this.editable ||
       !this.onEdit ||
-      this.composing ||
+      this.isComposing ||
       this.destroyed ||
       this.mode === 'source' ||
       this.taskTogglePending ||
@@ -351,7 +350,7 @@ export class SourceDocumentView {
           !this.editable ||
           this.destroyed ||
           this.mode === 'source' ||
-          this.composing ||
+          this.isComposing ||
           source !== this.currentSource ||
           version !== source.version ||
           revision !== this.editRevision
@@ -379,47 +378,52 @@ export class SourceDocumentView {
     // Establish document ownership even when external preedit has no DOM start
     // event. Do not queue a second edit for the input preceding compositionend.
     const input = event as InputEvent
-    if (this.editable && (input.isComposing || this.composing)) {
-      if (!this.composing) this.handleCompositionStartEvent()
+    if (this.editable && (input.isComposing || this.isComposing)) {
+      if (!this.isComposing) this.handleCompositionStartEvent()
       // Some IMEs update only the native textarea between start and end.
-      this.compositionText = this.inputDOM.value || (input.data ?? '')
+      this.composition.update(this.inputDOM.value || (input.data ?? ''))
       this.renderCompositionText()
       return
     }
     this.readInputProxy(input.inputType)
   }
-  private readonly handleCompositionStartEvent = (): void => {
+  private readonly handleCompositionStartEvent = (event?: CompositionEvent): void => {
+    if (!this.editable) return
+    this.clearSelectionDrag()
+    this.navigationRevision++
     this.compositionGeneration = this.documentGeneration
-    this.composing = true
-    this.compositionText = ''
-    this.renderCompositionText()
+    this.composition.start(event?.data || this.inputDOM.value)
+    this.renderCompositionBoundary()
   }
   private readonly handleCompositionUpdateEvent = (event: CompositionEvent): void => {
     if (this.compositionGeneration !== this.documentGeneration) return
-    this.composing = true
-    this.compositionText = event.data
+    this.composition.update(event.data)
     this.renderCompositionText()
   }
   private readonly handleCompositionEndEvent = (event: CompositionEvent): void => {
     // compositionend.data is authoritative, including cancellation's empty string.
     const text = event.data
     const generation = this.compositionGeneration
+    this.endComposition()
+    if (!this.editable || !text || generation !== this.documentGeneration) return
+
+    // Accept the final input before a save can lock the proxy. Resolve its
+    // range in FIFO order, after earlier typing, without reclaiming focus.
+    this.pendingCompositions++
+    void this.trackVisibleEditTask(async () => {
+      const { from, to } = this.getSelectedRange()
+      await this.applyTextInput(from, to, text, 'isolate', false)
+    }).finally(() => {
+      if (generation === this.documentGeneration) this.pendingCompositions--
+    })
+  }
+  private endComposition(): void {
     this.compositionGeneration = undefined
     // Clear this synchronously so the next Enter/Delete is handled as an editor key,
     // even while the finalized IME text waits for an earlier native edit to finish.
-    this.composing = false
-    this.compositionText = ''
+    this.composition.end()
     this.inputDOM.value = ''
-    this.renderCompositionText()
-    this.compositionCommitError = undefined
-    this.compositionCommitQueue = this.enqueueVisibleEdit(async () => {
-      // A finalized composition belongs to the document where preedit started.
-      // Unlike a key, its final event may arrive after updateSource or destroy.
-      if (!this.destroyed && generation === this.documentGeneration)
-        await this.commitComposition(text)
-    }).catch((error: unknown) => {
-      this.compositionCommitError = error
-    })
+    this.renderCompositionBoundary()
   }
   private readonly handlePasteEvent = (event: ClipboardEvent): void => {
     if (event.defaultPrevented) {
@@ -431,7 +435,7 @@ export class SourceDocumentView {
       return
     }
 
-    if (this.composing) return
+    if (this.isComposing) return
     if (this.imagePaste.handle(event, this.currentSelection().main)) return
 
     const text = event.clipboardData?.getData('text/plain') ?? ''
@@ -461,7 +465,7 @@ export class SourceDocumentView {
     event.preventDefault()
   }
   private readonly handleCutEvent = (event: ClipboardEvent): void => {
-    if (!this.editable) {
+    if (!this.editable || this.isComposing || this.pendingCompositions) {
       event.preventDefault()
       return
     }
@@ -655,6 +659,7 @@ export class SourceDocumentView {
         }
       },
       (from, to) => {
+        if (this.hasPendingComposition) return
         const line =
           this.contentDOM.querySelector<HTMLElement>(`.milkup-line[data-from="${from}"]`) ??
           Array.from(this.contentDOM.querySelectorAll<HTMLElement>('.milkup-line')).find(
@@ -675,7 +680,12 @@ export class SourceDocumentView {
   }
 
   get isComposing(): boolean {
-    return this.composing
+    return this.composition.active
+  }
+
+  /** External navigation must not retarget an accepted, still queued commit. */
+  get hasPendingComposition(): boolean {
+    return this.isComposing || this.pendingCompositions > 0
   }
 
   setDocumentPresentation(config: DocumentPresentationConfig | undefined): void {
@@ -832,10 +842,11 @@ export class SourceDocumentView {
     this.cancelMarkdownWarmup()
     this.markdownCache.clear()
     if (documentChanged) {
-      this.documentGeneration += 1
+      this.retireDocumentEdits()
       this.compositionGeneration = undefined
-      this.composing = false
-      this.compositionText = ''
+      this.composition.end()
+      this.pendingCompositions = 0
+      this.clearSelectionDrag()
       this.inputDOM.value = ''
       this.cursorPosition = 0
       this.selectionAnchor = 0
@@ -909,7 +920,7 @@ export class SourceDocumentView {
    * responsibility and must never be inferred from a byte-size snapshot. */
   setSelection(selection: Selection): void {
     if (this.destroyed) throw new Error('Cannot set selection on a destroyed source view')
-    if (this.composing) throw new Error('Cannot set selection during composition')
+    if (this.hasPendingComposition) throw new Error('Cannot set selection during composition')
     if (selection.ranges.length !== 1)
       throw new RangeError('Source view supports exactly one selection range')
     const target = selection.main
@@ -965,6 +976,11 @@ export class SourceDocumentView {
   ): Promise<void> {
     options.signal?.throwIfAborted()
     options.assertCurrent?.()
+    if (this.isComposing) {
+      if (options.signal || options.assertCurrent)
+        throw new DOMException('Composition in progress', 'AbortError')
+      return
+    }
     const revision = ++this.navigationRevision
     const selectionRevision = this.selectionGeneration
     const editRevision = this.editRevision
@@ -1199,6 +1215,7 @@ export class SourceDocumentView {
   // transaction exists, and following keys must wait for the history operation.
   runAfterPendingEdits(action: () => Promise<void> | void): Promise<void> {
     const queued = this.enqueueVisibleEdit(async () => {
+      this.throwPreparationError()
       await this.flushPendingVisibleEdit()
       await action()
     })
@@ -1211,25 +1228,44 @@ export class SourceDocumentView {
   }
 
   async flushPendingEdits(): Promise<void> {
-    await this.compositionCommitQueue
-
-    if (this.compositionCommitError !== undefined) {
-      const error = this.compositionCommitError
-      this.compositionCommitError = undefined
-      throw error
+    // More input can arrive while waiting for a native write or a history
+    // command. Include every accepted edit up to the last settled write.
+    for (;;) {
+      while (this.activeVisibleEditTasks.size > 0) {
+        await Promise.all([...this.activeVisibleEditTasks])
+      }
+      this.throwPreparationError()
+      const commit = this.flushPendingVisibleEdit()
+      await commit
+      if (
+        !this.activeVisibleEditTasks.size &&
+        !this.pendingVisibleEdit &&
+        commit === this.editCommitQueue
+      ) {
+        this.throwPreparationError()
+        return
+      }
     }
+  }
 
-    while (this.activeVisibleEditTasks.size > 0) {
-      await Promise.all([...this.activeVisibleEditTasks])
-    }
-
+  private throwPreparationError(): void {
     if (this.visibleEditPreparationError !== undefined) {
       const error = this.visibleEditPreparationError
       this.visibleEditPreparationError = undefined
       throw error
     }
+  }
 
-    await this.flushPendingVisibleEdit()
+  private retireDocumentEdits(): void {
+    // A document switch invalidates even a round trip to the same ID. Detach
+    // its unflushed batch so it cannot merge with typing in the new document.
+    this.documentGeneration++
+    this.editRevision++
+    this.visibleEditPreparationError = undefined
+    if (this.editCommitTimer !== undefined) clearTimeout(this.editCommitTimer)
+    this.editCommitTimer = undefined
+    this.pendingVisibleEdit = undefined
+    for (const waiter of this.pendingVisibleEditResolutions.splice(0)) waiter.resolve()
   }
 
   destroy(): void {
@@ -1241,10 +1277,7 @@ export class SourceDocumentView {
     this.destroyed = true
     this.navigationRevision += 1
     this.cancelMarkdownWarmup()
-    if (this.editCommitTimer !== undefined) {
-      clearTimeout(this.editCommitTimer)
-      this.editCommitTimer = undefined
-    }
+    this.retireDocumentEdits()
     this.contentDOM.removeEventListener('scroll', this.handleInnerScrollEvent, true)
     this.contentDOM.removeEventListener('click', this.handleTaskClickEvent)
     this.contentDOM.removeEventListener('change', this.handleCodeLanguageEvent)
@@ -1712,10 +1745,15 @@ export class SourceDocumentView {
   runTableCommand(command: TableCommand): Promise<void> {
     return this.trackVisibleEditTask(async () => {
       if (this.mode !== 'source') return this.applyTableCommand(command)
-      if (!this.editable || this.composing) return
+      if (!this.editable || this.isComposing) return
       const revision = this.selectionRevision
       const context = await this.readEditingContext()
-      if (!context.table || !this.editable || this.composing || this.selectionRevision !== revision)
+      if (
+        !context.table ||
+        !this.editable ||
+        this.isComposing ||
+        this.selectionRevision !== revision
+      )
         return
       const table = context.table
       const text = table.text + (this.editingContextCache?.window.text.slice(table.to) ?? '')
@@ -1790,7 +1828,7 @@ export class SourceDocumentView {
 
   private async applyTableCommand(command: TableCommand): Promise<void> {
     const table = this.localTable()
-    if (!table || !this.editable || this.composing) return
+    if (!table || !this.editable || this.isComposing) return
     const transaction = tableCommand(table.state, table.context, command)
     if (transaction) await this.applyLocalTableTransaction(transaction, table.offset)
   }
@@ -1958,7 +1996,7 @@ export class SourceDocumentView {
       return
     }
 
-    if (this.composing) {
+    if (this.isComposing) {
       return
     }
 
@@ -1976,21 +2014,9 @@ export class SourceDocumentView {
     })
   }
 
-  private async commitComposition(data: string): Promise<void> {
-    if (!this.editable || data.length === 0) {
-      return
-    }
-
-    const range = this.getSelectedRange()
-    // The native input survives rendering. Finalizing an IME after blur must
-    // retain the user's new focus, including while this async edit is queued.
-    await this.applyTextInput(range.from, range.to, data, 'isolate', false)
-  }
-
   private handleEditingKey(event: KeyboardEvent): boolean {
-    if (this.composing || isCompositionKeyEvent(event)) {
-      return false
-    }
+    if (this.composition.ownsKey(event, this.inputDOM)) return false
+    if (this.isComposing) this.endComposition()
 
     if (!this.editable) {
       return false
@@ -2060,10 +2086,6 @@ export class SourceDocumentView {
     }
 
     if (event.key.length === 1) {
-      if (this.composing) {
-        return false
-      }
-
       void this.trackVisibleEditTask(() => {
         const range = this.getSelectedRange()
         return this.applyTextInput(range.from, range.to, event.key)
@@ -2096,7 +2118,7 @@ export class SourceDocumentView {
       const navigate = () => {
         if (
           !this.destroyed &&
-          !this.composing &&
+          !this.isComposing &&
           generation === this.documentGeneration &&
           selectionRevision === this.selectionGeneration &&
           this.ownerDocument.activeElement === focused &&
@@ -2460,7 +2482,7 @@ export class SourceDocumentView {
     if (
       !this.editable ||
       !this.onEdit ||
-      this.composing ||
+      this.isComposing ||
       this.destroyed ||
       this.mode === 'source' ||
       this.taskTogglePending
@@ -2488,7 +2510,7 @@ export class SourceDocumentView {
       const current = result.lines[0]
       if (
         !this.editable ||
-        this.composing ||
+        this.isComposing ||
         this.destroyed ||
         this.mode === 'source' ||
         committed !== this.currentSource ||
@@ -2538,6 +2560,7 @@ export class SourceDocumentView {
       return
     }
 
+    const generation = this.documentGeneration
     const editedLine =
       this.findRenderedSourceLineAtPosition(from) ?? this.findRenderedLineAtPosition(from)
     const liveTableEdit = !!this.localTable()
@@ -2555,6 +2578,7 @@ export class SourceDocumentView {
     // Return preview-owned source nodes before changing their text or ranges.
     this.documentPresentation.selectionChanged()
     const { text: deletedText, lineNumber } = await this.readVisibleEditRange(from, to)
+    if (generation !== this.documentGeneration) return
     const added =
       typed && this.mode === 'live' && editedLine
         ? typedListMarker(editedLine, { from, to, insert })
@@ -2582,16 +2606,19 @@ export class SourceDocumentView {
 
       if (optimistic) {
         await this.renderOptimisticSourceWindow(optimistic.window, optimistic.lineCount)
+        if (generation !== this.documentGeneration) return
         const commit = this.queueVisibleEditCommit(edit)
         void commit.then(
           () => this.refreshAfterOptimisticCommit(editRevision),
-          (error: unknown) => this.rollbackOptimisticEdit(editRevision, error),
+          (error: unknown) => this.rollbackOptimisticEdit(generation, editRevision, error),
         )
       } else {
         await this.queueVisibleEditCommit(edit, { immediate: true })
         await this.refreshAfterOptimisticCommit(editRevision)
       }
+      if (generation !== this.documentGeneration) return
       await this.ensureCursorRendered(lineNumber)
+      if (generation !== this.documentGeneration) return
       this.renderCursor()
     } else {
       const optimistic = this.updateOptimisticSourceWindow(from, to, insert)
@@ -2606,6 +2633,7 @@ export class SourceDocumentView {
           },
           { fromLine: optimistic.window.fromLine, toLine: optimistic.window.toLine },
         )
+        if (generation !== this.documentGeneration) return
         const line = optimistic.window.lines.find((line) => line.number === editedLine.number)!
         this.contentDOM
           .querySelector(`.milkup-line[data-line="${editedLine.number}"]`)
@@ -2625,6 +2653,7 @@ export class SourceDocumentView {
       this.revealHorizontalCursor()
       this.renderSelection()
       this.renderCursor()
+      if (generation !== this.documentGeneration) return
       const commit = this.queueVisibleEditCommit(edit)
       if (this.mode !== 'source') {
         void commit
@@ -2639,7 +2668,7 @@ export class SourceDocumentView {
             this.renderSelection()
             this.renderCursor()
           })
-          .catch((error: unknown) => this.rollbackOptimisticEdit(editRevision, error))
+          .catch((error: unknown) => this.rollbackOptimisticEdit(generation, editRevision, error))
       }
     }
 
@@ -2701,6 +2730,7 @@ export class SourceDocumentView {
     let lines: readonly HTMLElement[]
 
     if (this.mode !== 'source') {
+      const generation = this.documentGeneration
       const parsed = await parseMarkdownWindow(
         {
           documentId: `${this.currentSource.documentId}:optimistic`,
@@ -2709,6 +2739,7 @@ export class SourceDocumentView {
         },
         { fromLine: window.fromLine, toLine: window.toLine },
       )
+      if (generation !== this.documentGeneration) return
       const blocks = (parsed.root.children ?? []).filter(
         (node) => node.type !== 'table' || this.tableStarts.includes(node.from),
       )
@@ -2767,9 +2798,13 @@ export class SourceDocumentView {
     }
   }
 
-  private async rollbackOptimisticEdit(editRevision: number, error: unknown): Promise<void> {
-    this.visibleEditPreparationError = error
-
+  private async rollbackOptimisticEdit(
+    generation: number,
+    editRevision: number,
+    error: unknown,
+  ): Promise<void> {
+    if (generation !== this.documentGeneration) return
+    this.visibleEditPreparationError ??= error
     if (editRevision !== this.editRevision) {
       return
     }
@@ -2787,11 +2822,11 @@ export class SourceDocumentView {
   }
 
   private trackVisibleEditTask(task: () => Promise<void>): Promise<void> {
-    const documentId = this.currentSource.documentId
+    const generation = this.documentGeneration
     const tracked = this.enqueueVisibleEdit(async () => {
-      if (!this.destroyed && documentId === this.currentSource.documentId) await task()
+      if (!this.destroyed && generation === this.documentGeneration) await task()
     }).catch((error: unknown) => {
-      this.visibleEditPreparationError = error
+      if (generation === this.documentGeneration) this.visibleEditPreparationError ??= error
     })
     this.activeVisibleEditTasks.add(tracked)
     void tracked.then(() => this.activeVisibleEditTasks.delete(tracked))
@@ -2803,7 +2838,8 @@ export class SourceDocumentView {
     options: { readonly immediate?: boolean } = {},
   ): Promise<void> {
     if (options.immediate) {
-      return this.flushPendingVisibleEdit().then(() => this.commitVisibleEdit(edit))
+      const generation = this.documentGeneration
+      return this.flushPendingVisibleEdit().then(() => this.commitVisibleEdit(edit, generation))
     }
 
     const mergedEdit = this.pendingVisibleEdit
@@ -2855,7 +2891,7 @@ export class SourceDocumentView {
       return this.editCommitQueue
     }
 
-    const commit = this.commitVisibleEdit(edit)
+    const commit = this.commitVisibleEdit(edit, this.documentGeneration)
 
     commit.then(
       () => resolutions.forEach((resolution) => resolution.resolve()),
@@ -2865,11 +2901,11 @@ export class SourceDocumentView {
     return commit
   }
 
-  private commitVisibleEdit(edit: SourceDocumentEdit): Promise<void> {
+  private commitVisibleEdit(edit: SourceDocumentEdit, generation: number): Promise<void> {
     this.editCommitQueue = this.editCommitQueue
       .catch(() => undefined)
       .then(async () => {
-        if (!this.onEdit) {
+        if (!this.onEdit || generation !== this.documentGeneration) {
           return
         }
 
@@ -2954,6 +2990,10 @@ export class SourceDocumentView {
       return
     }
 
+    if (this.hasPendingComposition) {
+      event.preventDefault()
+      return
+    }
     const previousPosition = this.cursorPosition
     this.dragAnchor = position
     this.isDraggingSelection = true
@@ -3130,11 +3170,12 @@ export class SourceDocumentView {
   }
 
   private normalizeRenderedClickPosition(position: number): number {
+    const line = this.findRenderedSourceLineAtPosition(position)
+    if (line) position = line.from + snapGraphemeOffset(line.text, position - line.from)
     if (this.mode === 'source') {
       return position
     }
 
-    const line = this.findRenderedSourceLineAtPosition(position)
     const contentStart = line
       ? listSyntaxContentStart(
           line.text,
@@ -3540,16 +3581,18 @@ export class SourceDocumentView {
   private renderCursor(notifySelection = true): void {
     syncTaskAvailability(this.contentDOM, this.editable && !!this.onEdit && !this.taskTogglePending)
     this.cursorLayerDOM.querySelector<HTMLElement>('.milkup-cursor')?.remove()
+    this.cursorLayerDOM.querySelector('.milkup-composition')?.remove()
 
     if (!this.editable) {
       return
     }
 
+    const position = this.isComposing ? this.getSelectedRange().from : this.cursorPosition
     const line = Array.from(this.contentDOM.querySelectorAll<HTMLElement>('.milkup-line')).find(
       (item) => {
         const from = Number(item.dataset.from)
         const to = Number(item.dataset.to)
-        return this.cursorPosition >= from && this.cursorPosition <= to
+        return position >= from && position <= to
       },
     )
 
@@ -3566,14 +3609,14 @@ export class SourceDocumentView {
 
     const cursor = this.ownerDocument.createElement('div')
     cursor.className = 'milkup-cursor'
-    cursor.dataset.position = String(this.cursorPosition)
+    cursor.dataset.position = String(position)
     cursor.dataset.line = String(lineNumber)
-    cursor.dataset.offset = String(Math.max(0, this.cursorPosition - lineFrom))
+    cursor.dataset.offset = String(Math.max(0, position - lineFrom))
     const rect = domRectForLineSourcePosition(
       this.ownerDocument,
       line,
       this.cursorLayerDOM,
-      this.cursorPosition,
+      position,
       { allowGeometryFallback: true, fallbackLineHeight: this.getLineHeight() },
     )
     const height = lineCursorHeight(line, this.getLineHeight())
@@ -3586,7 +3629,7 @@ export class SourceDocumentView {
       cursor.style.top = `${rect.top}px`
       cursor.style.height = `${height}px`
     } else {
-      cursor.style.left = `${sourcePositionToVisualOffsetInLine(line, this.cursorPosition) * 8}px`
+      cursor.style.left = `${sourcePositionToVisualOffsetInLine(line, position) * 8}px`
       cursor.style.top = `${lineLayerTop(
         line,
         this.cursorLayerDOM,
@@ -3601,12 +3644,13 @@ export class SourceDocumentView {
     if (notifySelection) this.dom.dispatchEvent(new Event('milkup-selection-change'))
   }
 
+  private renderCompositionBoundary(): void {
+    if (this.selectionAnchor < this.cursorPosition) this.renderCursor(false)
+    else this.renderCompositionText()
+  }
+
   private renderCompositionText(): void {
-    renderCompositionOverlay(
-      this.cursorLayerDOM,
-      this.contentDOM,
-      this.composing ? this.compositionText : '',
-    )
+    renderCompositionOverlay(this.cursorLayerDOM, this.contentDOM, this.composition.text)
   }
 
   private syncInputProxyToCursor(): void {
@@ -4559,10 +4603,6 @@ function listSyntaxContentStart(
   if (!prefix) return undefined
   const from = prefix[0].length
   return lineFrom + from + (presentedTaskMarkerLength(lineText.slice(from)) ?? 0)
-}
-
-function isCompositionKeyEvent(event: KeyboardEvent): boolean {
-  return event.isComposing || event.key === 'Process' || event.keyCode === 229
 }
 
 type InlinePieceKind = 'content' | 'marker' | 'syntax' | 'taskMarker'
