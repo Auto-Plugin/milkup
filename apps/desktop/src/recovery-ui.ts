@@ -1,13 +1,16 @@
 import { formatRecoveryError, type RecoveryRecord, type RecoveryStorageStatus } from './recovery'
 
+interface RecoveryListing {
+  records: readonly RecoveryRecord[]
+  warnings: readonly string[]
+  storage?: RecoveryStorageStatus | null
+}
+
 export function createRecoveryUi(
   root: HTMLElement,
   options: {
-    list: (includeArchived: boolean) => Promise<{
-      records: readonly RecoveryRecord[]
-      warnings: readonly string[]
-      storage?: RecoveryStorageStatus | null
-    }>
+    list: (includeArchived: boolean) => Promise<RecoveryListing>
+    capturePromptGuard: (startup: boolean) => (warning: boolean) => boolean
     restore: (record: RecoveryRecord) => Promise<void>
     dismiss: (record: RecoveryRecord) => Promise<void>
     exportRecord: (record: RecoveryRecord) => Promise<string | undefined>
@@ -29,6 +32,7 @@ export function createRecoveryUi(
   const error = overlay.querySelector<HTMLElement>('[data-recovery-error]')!
   const closeButton = overlay.querySelector<HTMLButtonElement>('[data-recovery-close]')!
   const hide = () => {
+    if (overlay.hidden) return
     overlay.hidden = true
     options.changed(false)
   }
@@ -66,10 +70,12 @@ export function createRecoveryUi(
     for (const button of Array.from(overlay.querySelectorAll<HTMLButtonElement>('button')))
       button.disabled = value
   }
-  const render = async () => {
+  const loadListing = () => {
     error.hidden = true
     overlay.querySelector<HTMLElement>('[data-recovery-export-result]')!.hidden = true
-    const result = await options.list(includeArchived)
+    return options.list(includeArchived)
+  }
+  const render = (result: RecoveryListing) => {
     const storage = overlay.querySelector<HTMLElement>('[data-recovery-storage]')!
     const mib = (value: number) => `${(value / 1024 / 1024).toFixed(1)} MiB`
     storage.textContent = result.storage
@@ -135,7 +141,7 @@ export function createRecoveryUi(
         setBusy(true)
         try {
           await options.dismiss(record)
-          await render()
+          render(await loadListing())
           setBusy(false)
           closeButton.focus()
         } catch (e) {
@@ -152,19 +158,28 @@ export function createRecoveryUi(
       list.append(empty)
     }
     if (result.warnings.length) showError(result.warnings.join('\n'))
-    return result.records.length + result.warnings.length
   }
+  let request = 0
   const open = async (archived = false, onlyIfNeeded = false) => {
+    // Startup is a one-time suggestion. Never replace a newer manual listing
+    // or reopen a dialog the user has already visited.
+    if (onlyIfNeeded && request !== 0) return
+    const current = ++request
+    const deferPrompt = options.capturePromptGuard(onlyIfNeeded)
     includeArchived = archived
     try {
-      const count = await render()
-      if (onlyIfNeeded && !count) return
+      const result = await loadListing()
+      if (current !== request) return
+      if (onlyIfNeeded && !result.records.length && !result.warnings.length) return
+      if (deferPrompt(result.warnings.length > 0)) return
+      render(result)
     } catch (e) {
+      if (current !== request || deferPrompt(true)) return
       showError(e)
     }
     overlay.hidden = false
     options.changed(true)
     closeButton.focus()
   }
-  return { open, close, hide, isOpen: () => !overlay.hidden }
+  return { open, retry: () => open(includeArchived), close, hide, isOpen: () => !overlay.hidden }
 }

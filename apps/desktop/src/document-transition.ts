@@ -177,6 +177,8 @@ export function createDocumentTransitionController(options: {
   }
 
   return {
+    // A close can already be waiting on pending edits before the prompt appears.
+    hasPendingTransition: () => Boolean(pending || executing || deferredWindowClose),
     /** Preserves the legacy promise: a dirty document resolves after showing its prompt. */
     request(kind: DocumentTransitionKind, action: () => void | Promise<void>): Promise<void> {
       if (kind === 'window') {

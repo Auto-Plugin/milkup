@@ -6,7 +6,7 @@ import { recoveryStatusText } from './recovery-status-presentation'
 import { blockedReloadNotice, blockedSaveNotice, externalFileNotice } from './external-file-notice'
 import { getSaveAsDialogSafety } from './save-as-safety'
 import { LargeDocumentSource } from './large-document-source'
-import { moveDesktopFocus, restoreDesktopFocus } from './desktop-focus'
+import { canRestoreFocus, moveDesktopFocus, restoreDesktopFocus } from './desktop-focus'
 import { TitlebarMenu, isTitlebarDragGesture } from './titlebar-menu'
 import { locateDocumentPresentationTarget } from './document-navigation'
 import {
@@ -579,6 +579,7 @@ app.innerHTML = `
           ${iconSvg(PanelLeft)}
         </button>
       </div>
+      <button type="button" class="statusbar-button" data-review-recovery aria-haspopup="dialog" hidden></button>
       <span class="statusbar-notice" data-mermaid-availability role="status" aria-live="polite" hidden></span>
       <span class="statusbar-notice" data-notice role="status" aria-live="polite" hidden></span>
       <span class="recovery-status" data-recovery-status role="status" hidden></span>
@@ -1045,7 +1046,51 @@ const recovery = isTauriRuntime()
       onStatus: renderRecoveryStatus,
     })
   : undefined
+
+// The save lock makes the proxy readonly while the chooser is open. Readonly
+// alone does not mean the proxy lost its identity or its focus.
+function currentEditorInput(): HTMLTextAreaElement | undefined {
+  const input = (sourceView ?? view)?.inputDOM
+  if (!input || !editorRoot.contains(input) || !canRestoreFocus(input)) return undefined
+  if (sourceView ? sourceView.source.documentId !== session.documentId : view?.state.doc !== state.doc)
+    return undefined
+  return input
+}
+
+function backgroundFocusBlocked(): boolean {
+  return (
+    !document.hasFocus() ||
+    menuOpen ||
+    closeConfirmOpen ||
+    documentTransitions.hasPendingTransition() ||
+    isDocumentBusy() ||
+    compositionOwnsSelection() ||
+    !!appRoot.querySelector('.plugin-ui-modal')
+  )
+}
+
+const reviewRecovery = appRoot.querySelector<HTMLButtonElement>('[data-review-recovery]')!
 const recoveryUi = createRecoveryUi(appRoot, {
+  capturePromptGuard: (startup) => {
+    const trigger = document.activeElement
+    const documentId = session.documentId
+    // A slow listing must not displace a newer control or document. A manual
+    // review may start outside the editor, including from the status bar.
+    return (warning) => {
+      if (
+        !backgroundFocusBlocked() &&
+        !isDocumentSaving() &&
+        documentId === session.documentId &&
+        trigger &&
+        trigger === document.activeElement &&
+        (!startup || trigger === currentEditorInput())
+      )
+        return false
+      reviewRecovery.textContent = warning ? '恢复检查异常，重试' : '查看恢复记录'
+      reviewRecovery.hidden = false
+      return true
+    }
+  },
   list: async (includeArchived) => {
     const result = await recoveryInvoke<{
       records: readonly RecoveryRecord[]
@@ -1106,9 +1151,18 @@ const recoveryUi = createRecoveryUi(appRoot, {
   },
   changed: (open) => {
     recoveryDialogOpen = open
+    if (open) reviewRecovery.hidden = true
     appRoot.querySelector<HTMLElement>('.desktop-shell')!.inert = open
-    if (!open) focusActiveView()
+    if (!open) {
+      // Release any editing lock rendered while the dialog was up and
+      // let a queued native close resume.
+      renderSession()
+      if (document.hasFocus()) focusActiveView()
+    }
   },
+})
+reviewRecovery.addEventListener('click', () => {
+  void recoveryUi.retry()
 })
 appRoot.querySelector('[data-open-recovery]')?.addEventListener('click', () => {
   setMenuOpen(false)
@@ -1453,8 +1507,8 @@ void fileService
       notice = `已忽略外部文件事件：${getErrorMessage(error)}`
     }
 
+    // Even an echo of our own write can arrive after focus has moved.
     renderSession()
-    view?.inputDOM.focus({ preventScroll: true })
   })
   .then((unlisten) => {
     disposeFileWatchEvents = unlisten
@@ -2127,7 +2181,6 @@ updateMermaidAvailability(view.viewMode)
 focusActiveView()
 void waitForNextPaint().then(() => {
   markStartupStage('shell-painted')
-  focusActiveView()
 })
 
 const initialDocumentOpenPromise = openInitialDocument(initialOpenFilePathPromise)
@@ -2305,21 +2358,32 @@ appRoot
 appRoot
   .querySelector('[data-sidebar-dismiss]')
   ?.addEventListener('click', () => setSidebarCollapsed(true))
-window.matchMedia('(max-width: 760px)').addEventListener('change', () => {
+window.matchMedia('(max-width: 760px)').addEventListener('change', (event) => {
   const focused = document.activeElement
-  updateSidebarPresentation()
-  // A responsive sidebar can hide its resize/close control or make the editor
-  // inert. Preserve all other focus, including modal fields during native zoom.
+  const known = document.hasFocus() && focused instanceof HTMLElement && appRoot.contains(focused)
+  const inEditorPanel = known && focused.closest('.editor-panel')
+  // Never make an active search field, preedit or save owner inert. Without a
+  // known owner (e.g. a native chooser), do not redirect focus to the sidebar.
   if (
-    focused instanceof HTMLElement &&
-    (focused === document.body ||
-      focused === document.documentElement ||
-      focused.closest('[inert]') ||
-      focused.getClientRects().length === 0 ||
-      getComputedStyle(focused).visibility === 'hidden')
+    event.matches &&
+    !sidebarCollapsed &&
+    (!known ||
+      (inEditorPanel &&
+        (compositionOwnsSelection() || isDocumentSaving() || focused !== currentEditorInput())))
   ) {
-    focusActiveView()
+    setSidebarCollapsed(true, 'preserve')
+    return
   }
+  updateSidebarPresentation()
+  // Only repair an actual control invalidated by this layout change.
+  if (
+    known &&
+    (inEditorPanel || focused.matches('[data-sidebar-resize], [data-sidebar-close]')) &&
+    !canRestoreFocus(focused) &&
+    !backgroundFocusBlocked() &&
+    !isDocumentSaving()
+  )
+    focusActiveView()
 })
 
 app.querySelector<HTMLButtonElement>('[data-sidebar-toggle]')?.addEventListener('click', () => {
@@ -2780,7 +2844,8 @@ function runDesktopAction(
         refreshPluginContributionsInViews()
       }
       renderSession()
-      if (!id.startsWith('plugin.')) view?.inputDOM.focus({ preventScroll: true })
+      if (!id.startsWith('plugin.') && id !== 'file.save' && id !== 'file.saveAs')
+        view?.inputDOM.focus({ preventScroll: true })
     })
 }
 
@@ -2800,11 +2865,6 @@ function focusActiveView(): void {
   }
 
   sourceView?.inputDOM.focus({ preventScroll: true })
-}
-
-function focusEditableView(): void {
-  if (closeConfirmOpen) return
-  view?.inputDOM.focus({ preventScroll: true })
 }
 
 appRoot.addEventListener('milkup-selection-change', schedulePluginUiViewportUpdate, true)
@@ -3694,6 +3754,8 @@ function showPendingCompositionNotice(): void {
   renderSession()
 }
 
+// Saving never owns focus. Menu dismissal and the native destination chooser
+// handle their own return paths before any asynchronous write completes.
 function runDocumentSave(task: () => Promise<boolean>, allowEditing = false): Promise<boolean> {
   if (saveState.phase === 'saving') return saveState.promise
   if (blockDuringComposition()) return Promise.resolve(false)
@@ -3770,7 +3832,6 @@ async function saveDocumentOnce(): Promise<boolean> {
     }
     notice = '当前没有可保存的编辑视图。'
     renderSession()
-    focusActiveView()
     return false
   }
 
@@ -3786,7 +3847,6 @@ async function saveDocumentOnce(): Promise<boolean> {
     importantNotice = true
     notice = blockedSaveNotice(safety.reason, session.externalChangeState)
     renderSession()
-    focusEditableView()
     return false
   }
 
@@ -3799,7 +3859,6 @@ async function saveDocumentOnce(): Promise<boolean> {
     importantNotice = true
     notice = messages.notices.saveCancelled
     renderSession()
-    focusEditableView()
     return false
   }
 
@@ -3809,7 +3868,6 @@ async function saveDocumentOnce(): Promise<boolean> {
   watchCurrentFile()
   notice = resourceSaveWarning ?? messages.notices.saved
   renderSession()
-  focusEditableView()
   return true
 }
 
@@ -3827,7 +3885,6 @@ async function saveMemorySourceDocument(inEditQueue = false): Promise<boolean> {
     importantNotice = true
     notice = blockedSaveNotice(safety.reason, session.externalChangeState)
     renderSession()
-    focusActiveView()
     return false
   }
 
@@ -3840,7 +3897,6 @@ async function saveMemorySourceDocument(inEditQueue = false): Promise<boolean> {
     importantNotice = true
     notice = messages.notices.saveCancelled
     renderSession()
-    focusActiveView()
     return false
   }
 
@@ -3850,7 +3906,6 @@ async function saveMemorySourceDocument(inEditQueue = false): Promise<boolean> {
   watchCurrentFile()
   notice = resourceSaveWarning ?? messages.notices.saved
   renderSession()
-  focusActiveView()
   return true
 }
 
@@ -3865,7 +3920,6 @@ async function saveLargeDocument(inEditQueue = false): Promise<boolean> {
     importantNotice = true
     notice = blockedSaveNotice(safety.reason, session.externalChangeState)
     renderSession()
-    focusActiveView()
     return false
   }
 
@@ -3915,7 +3969,6 @@ async function saveLargeDocument(inEditQueue = false): Promise<boolean> {
     }
     notice = resourceSaveWarning ?? messages.notices.saved
     renderSession()
-    focusActiveView()
     return true
   } catch (error: unknown) {
     console.error(`Large document save failed while ${saveStage}`, error)
@@ -3924,7 +3977,6 @@ async function saveLargeDocument(inEditQueue = false): Promise<boolean> {
       ? '原文件正被其他程序占用，未覆盖。请关闭占用程序后重试，或使用“另存为”。'
       : `大文件保存失败（${saveStage}）：${translateSaveSafetyMessage(message)}`
     renderSession()
-    focusActiveView()
     return false
   }
 }
@@ -4282,11 +4334,46 @@ async function* readNativeResourceChunks(
   if (preview.source.version !== version) throw new Error('扫描图片资源期间文档已改变。')
 }
 
+async function selectDocumentSaveTarget(defaultPath: string) {
+  const documentId = session.documentId
+  const owner = currentEditorInput()
+  if (!owner || document.activeElement !== owner || backgroundFocusBlocked())
+    return resourceService.selectSaveTarget(defaultPath)
+
+  // Body alone is ambiguous. Require a window blur during the chooser and
+  // stop repairing on any focus return, even if that control later blurs.
+  let leftWindow = false
+  let superseded = false
+  const onBlur = () => {
+    leftWindow = true
+  }
+  const onFocus = () => {
+    superseded = true
+  }
+  window.addEventListener('blur', onBlur)
+  document.addEventListener('focusin', onFocus, true)
+  try {
+    return await resourceService.selectSaveTarget(defaultPath)
+  } finally {
+    window.removeEventListener('blur', onBlur)
+    document.removeEventListener('focusin', onFocus, true)
+    if (
+      leftWindow &&
+      !superseded &&
+      session.documentId === documentId &&
+      document.activeElement === document.body &&
+      !backgroundFocusBlocked() &&
+      currentEditorInput() === owner
+    )
+      owner.focus({ preventScroll: true })
+  }
+}
+
 /** The save lock is held by runDocumentSave through chooser, copy and write. */
 async function saveMemoryWithResourceRelocation() {
   const text = prepareTextForFileSave(session, state.doc.text)
   if (!isTauriRuntime()) return fileService.saveFileAs(session, text)
-  const target = await resourceService.selectSaveTarget(session.file?.path ?? 'untitled.md')
+  const target = await selectDocumentSaveTarget(session.file?.path ?? 'untitled.md')
   if (!target) return undefined
   const references = scanResourceReferences(state.doc.text)
   if (!session.file && references.length)
@@ -4322,7 +4409,6 @@ async function saveDocumentAsOnce(): Promise<boolean> {
     }
     notice = '当前没有可另存为的编辑视图。'
     renderSession()
-    focusActiveView()
     return false
   }
 
@@ -4337,7 +4423,6 @@ async function saveDocumentAsOnce(): Promise<boolean> {
     importantNotice = true
     notice = blockedSaveNotice(safety.reason, session.externalChangeState)
     renderSession()
-    view.inputDOM.focus({ preventScroll: true })
     return false
   }
 
@@ -4349,7 +4434,6 @@ async function saveDocumentAsOnce(): Promise<boolean> {
     importantNotice = true
     notice = messages.notices.saveAsCancelled
     renderSession()
-    view.inputDOM.focus({ preventScroll: true })
     return false
   }
 
@@ -4359,7 +4443,6 @@ async function saveDocumentAsOnce(): Promise<boolean> {
   watchCurrentFile()
   notice = resourceSaveWarning ?? messages.notices.savedAs
   renderSession()
-  view.inputDOM.focus({ preventScroll: true })
   return true
 }
 
@@ -4375,7 +4458,6 @@ async function saveMemorySourceDocumentAs(): Promise<boolean> {
     importantNotice = true
     notice = blockedSaveNotice(safety.reason, session.externalChangeState)
     renderSession()
-    focusActiveView()
     return false
   }
 
@@ -4388,7 +4470,6 @@ async function saveMemorySourceDocumentAs(): Promise<boolean> {
     importantNotice = true
     notice = messages.notices.saveAsCancelled
     renderSession()
-    focusActiveView()
     return false
   }
 
@@ -4398,7 +4479,6 @@ async function saveMemorySourceDocumentAs(): Promise<boolean> {
   watchCurrentFile()
   notice = resourceSaveWarning ?? messages.notices.savedAs
   renderSession()
-  focusActiveView()
   return true
 }
 
@@ -4409,12 +4489,11 @@ async function saveLargeDocumentAs(): Promise<boolean> {
   if (!preview || !editSession) {
     notice = '当前没有可另存为的大文件。'
     renderSession()
-    focusActiveView()
     return false
   }
 
   const target = isTauriRuntime()
-    ? await resourceService.selectSaveTarget(session.file?.path ?? preview.source.path)
+    ? await selectDocumentSaveTarget(session.file?.path ?? preview.source.path)
     : undefined
   const selected = isTauriRuntime()
     ? target?.path
@@ -4424,7 +4503,6 @@ async function saveLargeDocumentAs(): Promise<boolean> {
     importantNotice = true
     notice = messages.notices.saveAsCancelled
     renderSession()
-    focusActiveView()
     return false
   }
 
@@ -4483,14 +4561,12 @@ async function saveLargeDocumentAs(): Promise<boolean> {
     watchCurrentFile()
     notice = resourceSaveWarning ?? messages.notices.savedAs
     renderSession()
-    focusActiveView()
     return true
   } catch (error: unknown) {
     console.error(`Large document save-as failed while ${saveStage}`, error)
     importantNotice = true
     notice = `大文件另存为失败（${saveStage}）：${getErrorMessage(error)}`
     renderSession()
-    focusActiveView()
     return false
   }
 }
@@ -4853,7 +4929,7 @@ function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
 
-function setSidebarCollapsed(collapsed: boolean): void {
+function setSidebarCollapsed(collapsed: boolean, focus: 'move' | 'preserve' = 'move'): void {
   sidebarCollapsed = collapsed
   desktopPluginUi.setSlotVisible('sidebar-panel', !collapsed)
   appRoot.dataset.sidebarCollapsed = String(collapsed)
@@ -4865,6 +4941,7 @@ function setSidebarCollapsed(collapsed: boolean): void {
   }
 
   updateSidebarPresentation()
+  if (focus === 'preserve') return
   if (!collapsed && window.matchMedia('(max-width: 760px)').matches)
     appRoot.querySelector<HTMLButtonElement>('[data-sidebar-close]')?.focus()
   else focusActiveView()
@@ -5999,7 +6076,6 @@ function showStartupWindow(): Promise<void> {
     .then(async ({ getCurrentWindow }) => {
       await getCurrentWindow().show()
       markStartupStage('window-shown')
-      focusActiveView()
     })
     .catch((error: unknown) => {
       startupWindowShowPromise = undefined
