@@ -834,6 +834,108 @@ describe('contextual toolbar invalidation', () => {
 })
 
 describe('generic virtual scroll scheduling', () => {
+  it.each([30, 60])('covers a %i-row viewport within one bounded renderer slice', async (rows) => {
+    const fixture = await createScrollSchedulerFixture(rows)
+    try {
+      for (const top of [600, 1000, 400]) {
+        fixture.wheel(top)
+        await vi.advanceTimersByTimeAsync(32)
+        const { fromIndex, toIndex } = fixture.requests.at(-1)!.range
+        expect(toIndex - fromIndex).toBeLessThanOrEqual(500)
+        expect(fromIndex).toBeLessThanOrEqual(top)
+        expect(toIndex).toBeGreaterThanOrEqual(top + rows)
+        expect(fixture.list().scrollTop).toBe(top * 28)
+      }
+      expect(fixture.requests).toHaveLength(3)
+    } finally {
+      await fixture.dispose()
+    }
+  })
+
+  it('continues across slices during inertia without extending the original wheel intent', async () => {
+    const fixture = await createScrollSchedulerFixture()
+    try {
+      fixture.wheel(600)
+      await vi.advanceTimersByTimeAsync(32)
+      expect(fixture.requests).toHaveLength(1)
+      fixture.scroll(900)
+      await vi.advanceTimersByTimeAsync(32)
+      expect(fixture.requests).toHaveLength(2)
+      expect(fixture.list().dataset.virtualStart).toBe('740')
+      await vi.advanceTimersByTimeAsync(700)
+      fixture.scroll(1300)
+      await vi.advanceTimersByTimeAsync(32)
+      expect(fixture.requests).toHaveLength(2)
+    } finally {
+      await fixture.dispose()
+    }
+  })
+
+  it('keeps only the final inertial range during a delayed render and ignores restored offsets', async () => {
+    const fixture = await createScrollSchedulerFixture()
+    fixture.defer = true
+    try {
+      fixture.wheel(600)
+      await vi.advanceTimersByTimeAsync(32)
+      fixture.scroll(900)
+      fixture.scroll(1200)
+      expect(fixture.requests).toHaveLength(1)
+      fixture.resolveNextOldSlice()
+      await vi.advanceTimersByTimeAsync(32)
+      expect(fixture.requests).toHaveLength(2)
+      expect(fixture.requests[1]!.range.fromIndex).toBe(1040)
+      const reads = fixture.stateReads
+      fixture.scroll(1200)
+      expect(fixture.stateReads).toBe(reads)
+    } finally {
+      await fixture.dispose()
+    }
+  })
+
+  it.each(['version', 'selectionRevision'] as const)(
+    'does not carry an inertial request into a new %s',
+    async (field) => {
+      const fixture = await createScrollSchedulerFixture()
+      try {
+        fixture.wheel(600)
+        await vi.advanceTimersByTimeAsync(32)
+        fixture[field]++
+        fixture.scroll(900)
+        await vi.advanceTimersByTimeAsync(32)
+        expect(fixture.requests).toHaveLength(1)
+        fixture.wheel(900)
+        await vi.advanceTimersByTimeAsync(32)
+        expect(fixture.requests).toHaveLength(2)
+        expect(fixture.list().dataset.virtualStart).toBe('740')
+      } finally {
+        await fixture.dispose()
+      }
+    },
+  )
+
+  it('skips editor snapshots and timers for wheel bursts inside a buffered slice', async () => {
+    const fixture = await createScrollSchedulerFixture()
+    try {
+      fixture.wheel(600)
+      await vi.advanceTimersByTimeAsync(32)
+      const reads = fixture.stateReads
+      const timers = vi.getTimerCount()
+      for (let index = 1; index <= 10; index++) {
+        fixture.wheel(600 + index)
+        fixture.scroll(600 + index + 0.5)
+      }
+      expect(fixture.stateReads).toBe(reads)
+      expect(vi.getTimerCount()).toBe(timers)
+      await vi.advanceTimersByTimeAsync(32)
+      expect(fixture.requests).toHaveLength(1)
+      fixture.scroll(765)
+      await vi.advanceTimersByTimeAsync(32)
+      expect(fixture.requests).toHaveLength(2)
+    } finally {
+      await fixture.dispose()
+    }
+  })
+
   it('publishes a near-edge range within one frame window during sustained scrolling', async () => {
     const fixture = await createScrollSchedulerFixture()
     try {
@@ -1043,7 +1145,7 @@ describe('generic virtual scroll scheduling', () => {
   })
 })
 
-async function createScrollSchedulerFixture() {
+async function createScrollSchedulerFixture(visibleRows = 10) {
   vi.useFakeTimers()
   vi.setSystemTime(0)
   document.body.innerHTML =
@@ -1051,7 +1153,7 @@ async function createScrollSchedulerFixture() {
   const height = vi
     .spyOn(HTMLElement.prototype, 'clientHeight', 'get')
     .mockImplementation(function (this: HTMLElement) {
-      return this.matches('[data-virtual-list]') ? 280 : 0
+      return this.matches('[data-virtual-list]') ? visibleRows * 28 : 0
     })
   type Range = { id: string; fromIndex: number; toIndex: number; userInitiated?: boolean }
   const requests: { at: number; range: Range }[] = []
@@ -1094,14 +1196,15 @@ async function createScrollSchedulerFixture() {
   const controller: DesktopPluginUiController = new DesktopPluginUiController(
     document.body,
     runtime,
-    (): Readonly<Record<string, unknown>> => ({
-      documentVersion: fixture.version,
-      selectionRevision: fixture.selectionRevision,
-    }),
+    (): Readonly<Record<string, unknown>> => {
+      fixture.stateReads++
+      return { documentVersion: fixture.version, selectionRevision: fixture.selectionRevision }
+    },
   )
   const fixture = {
     controller,
     requests,
+    stateReads: 0,
     version: 1,
     selectionRevision: 1,
     published: undefined as ReturnType<typeof output> | undefined,
@@ -1109,6 +1212,11 @@ async function createScrollSchedulerFixture() {
     defer: false,
     listOptional: () => document.querySelector<HTMLElement>('[data-virtual-list="public-items"]'),
     list: () => document.querySelector<HTMLElement>('[data-virtual-list="public-items"]')!,
+    scroll(position: number) {
+      const list = this.list()
+      list.scrollTop = position * 28
+      list.dispatchEvent(new Event('scroll'))
+    },
     wheel(position: number) {
       const list = this.list()
       list.scrollTop = position * 28
@@ -1488,10 +1596,15 @@ describe('DesktopPluginUiController', () => {
     const controller = new DesktopPluginUiController(document.body, runtime)
     controller.setSlotVisible('sidebar-panel', false)
     await controller.sync('doc')
-    expect(calls).toEqual([
-      { id: 'tree', visible: false },
-      { id: 'page', visible: true },
-    ])
+    expect(calls).toEqual([{ id: 'tree', visible: false }])
+    calls.length = 0
+    controller.selectMenuPage('example:page')
+    await vi.waitFor(() =>
+      expect(calls).toEqual([
+        { id: 'tree', visible: false },
+        { id: 'page', visible: true },
+      ]),
+    )
     calls.length = 0
     controller.setSlotVisible('sidebar-panel', false)
     expect(calls).toHaveLength(0)

@@ -109,6 +109,7 @@ interface VirtualScrollRequest {
 const sidebarPanelMinimumHeight = 96
 const virtualListScrollDelay = 16
 const virtualListMinimumBufferItems = 160
+const virtualListMaximumWindowItems = 500
 const virtualListMinimumRefreshMarginItems = 12
 
 export class DesktopPluginUiController {
@@ -1156,17 +1157,19 @@ export class DesktopPluginUiController {
     if (metadata.followActive) this.resetVirtualScrollRequest(mount)
     const scrollRequest = mount.virtualScrollRequest
     const requested = scrollRequest?.requested
-    if (
-      requested &&
-      (scrollRequest.documentId !== this.documentId ||
-        scrollRequest.documentVersion !== this.renderState().documentVersion ||
-        scrollRequest.selectionRevision !== this.renderState().selectionRevision ||
+    if (requested) {
+      const state = this.renderState()
+      if (
+        scrollRequest.documentId !== this.documentId ||
+        scrollRequest.documentVersion !== state.documentVersion ||
+        scrollRequest.selectionRevision !== state.selectionRevision ||
         scrollRequest.id !== metadata.id ||
         requested.total !== metadata.total ||
         (metadata.start <= requested.viewport.fromIndex &&
-          metadata.end >= requested.viewport.toIndex))
-    )
-      delete scrollRequest.requested
+          metadata.end >= requested.viewport.toIndex)
+      )
+        delete scrollRequest.requested
+    }
     if (!mount.virtualTreeFocus)
       mount.virtualViewport = Object.freeze({
         id: metadata.id,
@@ -1222,12 +1225,7 @@ export class DesktopPluginUiController {
               : list.scrollTop > startScrollTop
                 ? 'after'
                 : undefined
-          this.scheduleVirtualViewportUpdate(
-            mount,
-            list,
-            direction && isVirtualListAtEdge(list, direction) ? direction : undefined,
-            true,
-          )
+          this.scheduleVirtualViewportUpdate(mount, list, direction, true)
         }
         mount.virtualPointerCleanup = () => {
           ownerDocument.removeEventListener('pointerup', finishPointerInteraction)
@@ -1246,12 +1244,7 @@ export class DesktopPluginUiController {
         this.cancelVirtualTreeFocus(mount)
         this.markVirtualUserIntent(mount, 750)
         const direction = event.deltaY < 0 ? 'before' : event.deltaY > 0 ? 'after' : undefined
-        this.scheduleVirtualViewportUpdate(
-          mount,
-          list,
-          direction && isVirtualListAtEdge(list, direction) ? direction : undefined,
-          true,
-        )
+        this.scheduleVirtualViewportUpdate(mount, list, direction, true)
       },
       { passive: true },
     )
@@ -1312,7 +1305,11 @@ export class DesktopPluginUiController {
       })
       return false
     }
-    const count = Math.min(metadata.total, 500, Math.max(160, metadata.end - metadata.start))
+    const count = Math.min(
+      metadata.total,
+      virtualListMaximumWindowItems,
+      Math.max(virtualListMinimumBufferItems, metadata.end - metadata.start),
+    )
     const fromIndex = Math.max(0, Math.min(metadata.total - count, target - Math.floor(count / 2)))
     mount.virtualViewport = Object.freeze({
       id: metadata.id,
@@ -1383,15 +1380,35 @@ export class DesktopPluginUiController {
   private scheduleVirtualViewportUpdate(
     mount: MountedPluginUi,
     list: HTMLElement,
-    edgeHint?: 'before' | 'after',
+    direction?: 'before' | 'after',
     replaceEdgeHint = false,
   ): void {
-    mount.virtualScrollTop = list.scrollTop
-    if (mount.virtualPointerActive) return
-    if ((mount.virtualUserIntentUntil ?? 0) < Date.now()) return
+    if (!mount.body.contains(list)) return
+    const scrollTop = list.scrollTop
+    // Restoring the offset on replacement can emit a scroll with no movement.
+    // A fresh wheel at an edge must still be able to request adjacent content.
+    if (!replaceEdgeHint && mount.virtualScrollTop === scrollTop) return
+    mount.virtualScrollTop = scrollTop
+    if (mount.virtualPointerActive || (mount.virtualUserIntentUntil ?? 0) <= Date.now()) return
     const metadata = readVirtualListMetadata(list)
     if (!metadata) return
+    const edgeHint =
+      direction &&
+      (direction === 'before' ? metadata.hasBefore : metadata.hasAfter) &&
+      isVirtualListAtEdge(list, direction, metadata)
+        ? direction
+        : undefined
     let request = mount.virtualScrollRequest
+    // During a burst the scroll event reports the actual offset after the wheel.
+    // Inside an idle buffer neither event needs an editor snapshot or a timer.
+    if (
+      !edgeHint &&
+      !request?.pending &&
+      !request?.inFlight &&
+      !request?.requested &&
+      !virtualListRange(metadata, scrollTop, list.clientHeight).needsRange
+    )
+      return
     const { documentVersion, selectionRevision } = this.renderState()
     if (
       !request ||
@@ -1402,6 +1419,9 @@ export class DesktopPluginUiController {
     ) {
       const userIntentUntil = mount.virtualUserIntentUntil ?? 0
       this.resetVirtualScrollRequest(mount)
+      // A passive scroll cannot transfer the previous gesture across a new
+      // document, version, selection or list. A fresh wheel or drag may do so.
+      if (request && !replaceEdgeHint) return
       mount.virtualUserIntentUntil = userIntentUntil
       request = {
         documentId: this.documentId,
@@ -1428,34 +1448,30 @@ export class DesktopPluginUiController {
         this.mounts.get(uiKey(mount.contribution)) !== mount ||
         mount.virtualScrollRequest !== request ||
         request.documentId !== this.documentId ||
-        request.documentVersion !== this.renderState().documentVersion ||
-        request.selectionRevision !== this.renderState().selectionRevision ||
-        mount.virtualTreeFocus
-      ) {
+        mount.virtualTreeFocus ||
+        mount.virtualPointerActive
+      )
         return
-      }
-      if (mount.virtualPointerActive) return
+      const state = this.renderState()
+      if (
+        request.documentVersion !== state.documentVersion ||
+        request.selectionRevision !== state.selectionRevision
+      )
+        return
       request.pending = false
       const list = mount.body.querySelector<HTMLElement>('[data-virtual-list]')
       const metadata = list && readVirtualListMetadata(list)
-      if (!list || metadata?.id !== request.id) return
-      if (!metadata || list.clientHeight <= 0) return
+      if (!list || !metadata || metadata.id !== request.id) return
+      const height = list.clientHeight
+      if (height <= 0) return
       const requestedEdge = mount.virtualPendingEdgeHint
       delete mount.virtualPendingEdgeHint
 
-      const visibleStart = Math.max(0, Math.floor(list.scrollTop / metadata.itemHeight))
-      const visibleEnd = Math.min(
-        metadata.total,
-        Math.ceil((list.scrollTop + list.clientHeight) / metadata.itemHeight),
+      const { visibleStart, visibleEnd, bufferItems, needsRange } = virtualListRange(
+        metadata,
+        list.scrollTop,
+        height,
       )
-      const visibleCount = Math.max(1, visibleEnd - visibleStart)
-      const bufferItems = Math.max(virtualListMinimumBufferItems, visibleCount * 8)
-      const refreshMarginItems = Math.max(
-        virtualListMinimumRefreshMarginItems,
-        Math.ceil(visibleCount * 1.5),
-      )
-      const fromIndex = Math.max(0, visibleStart - bufferItems)
-      const toIndex = Math.min(metadata.total, visibleEnd + bufferItems)
       const edge =
         requestedEdge === 'before' &&
         metadata.hasBefore &&
@@ -1467,11 +1483,7 @@ export class DesktopPluginUiController {
             ? 'after'
             : undefined
 
-      const needsRangeBefore =
-        metadata.start > 0 && visibleStart - metadata.start < refreshMarginItems
-      const needsRangeAfter =
-        metadata.end < metadata.total && metadata.end - visibleEnd < refreshMarginItems
-      if (!edge && !needsRangeBefore && !needsRangeAfter) return
+      if (!edge && !needsRange) return
       const requested = request.requested
       if (
         !edge &&
@@ -1480,13 +1492,14 @@ export class DesktopPluginUiController {
         visibleEnd <= requested.viewport.toIndex
       )
         return
-      mount.virtualUserIntentUntil = 0
+      // Keep the original gesture deadline: inertial scroll events can cross
+      // another slice after this dispatch, but cannot renew the gesture.
       const requestId = (mount.virtualRequestSequence ?? 0) + 1
       mount.virtualRequestSequence = requestId
       mount.virtualViewport = Object.freeze({
         id: metadata.id,
-        fromIndex,
-        toIndex,
+        fromIndex: Math.max(0, visibleStart - bufferItems),
+        toIndex: Math.min(metadata.total, visibleEnd + bufferItems),
         userInitiated: true,
         ...(edge ? { edge, requestId } : {}),
       })
@@ -1790,12 +1803,32 @@ function readVirtualListMetadata(list: HTMLElement): VirtualListMetadata | undef
   }
 }
 
+function virtualListRange(metadata: VirtualListMetadata, scrollTop: number, height: number) {
+  const visibleStart = Math.max(0, Math.floor(scrollTop / metadata.itemHeight))
+  const visibleEnd = Math.min(metadata.total, Math.ceil((scrollTop + height) / metadata.itemHeight))
+  const visibleCount = Math.max(1, visibleEnd - visibleStart)
+  // Reserve the visible rows before sharing the keyboard window budget between
+  // both margins. Truncating only the far end can leave visible rows unrendered.
+  const bufferItems = Math.min(
+    Math.max(virtualListMinimumBufferItems, visibleCount * 8),
+    Math.max(0, Math.floor((virtualListMaximumWindowItems - visibleCount) / 2)),
+  )
+  const margin = Math.min(
+    bufferItems,
+    Math.max(virtualListMinimumRefreshMarginItems, Math.ceil(visibleCount * 1.5)),
+  )
+  const needsRange =
+    (metadata.start > 0 && visibleStart - metadata.start < margin) ||
+    (metadata.end < metadata.total && metadata.end - visibleEnd < margin)
+  return { visibleStart, visibleEnd, bufferItems, needsRange }
+}
+
 function isVirtualListAtEdge(
   list: HTMLElement,
   direction: 'before' | 'after',
-  metadata = readVirtualListMetadata(list),
+  metadata: VirtualListMetadata,
 ): boolean {
-  if (!metadata || list.clientHeight <= 0) return false
+  if (list.clientHeight <= 0) return false
   if (direction === 'before') return list.scrollTop <= 0.5
 
   const estimatedMaximumScrollTop = Math.max(
