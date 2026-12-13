@@ -342,6 +342,19 @@
         deterministicIds: true,
         deterministicIDSeed: 'milkup-private-mermaid',
         theme: data.theme,
+        // Mermaid 12.2 uses black tree labels and connectors even on dark paper.
+        // Supply a fresh palette per request so switching back restores the defaults.
+        themeVariables: {
+          treeView:
+            data.theme === 'dark'
+              ? {
+                  labelColor: '#e2e4e9',
+                  lineColor: '#e2e4e9',
+                  iconColor: '#a6c9db',
+                  descriptionColor: '#add69c',
+                }
+              : {},
+        },
         fontFamily: 'Arial, sans-serif',
         htmlLabels: true,
         look: data.look,
@@ -371,6 +384,13 @@
       await document.fonts.ready
       await frame()
       await frame()
+      // The pinned renderer explicitly sets Wardley anchor text to black.
+      // Leave other node colors and the light theme unchanged.
+      if (data.theme === 'dark' && result.diagramType === 'wardley') {
+        const anchors = svg.querySelectorAll('.wardley-node-label[fill="#000"][text-anchor="middle"]')
+        for (const anchor of anchors)
+          anchor.style.setProperty('fill', '#e2e4e9', 'important')
+      }
       improveC4NodeContrast(svg)
       const adjustedC4Labels = liftC4Labels(svg, background, data.theme)
       const { width, height, box } = measureNaturalOutput(svg, target)

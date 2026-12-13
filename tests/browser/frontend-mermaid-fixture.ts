@@ -129,6 +129,7 @@ Object.assign(window, {
       body: string,
       theme = 'light',
       settings: { signal?: AbortSignal; deadline?: number } = {},
+      inspectPixels = false,
     ) {
       const source = '```mermaid\n' + body + '\n```\n'
       const result = await owner.render(
@@ -167,7 +168,20 @@ Object.assign(window, {
         const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', lease.bytes)))
           .map((x) => x.toString(16).padStart(2, '0'))
           .join('')
+        let pixels
+        if (inspectPixels) {
+          const bitmap = await createImageBitmap(new Blob([new Uint8Array(lease.bytes)]))
+          try {
+            const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
+            const context = canvas.getContext('2d')!
+            context.drawImage(bitmap, 0, 0)
+            pixels = Array.from(context.getImageData(0, 0, bitmap.width, bitmap.height).data)
+          } finally {
+            bitmap.close()
+          }
+        }
         return {
+          pixels,
           width: content.width,
           height: content.height,
           bytes: lease.bytes.length,

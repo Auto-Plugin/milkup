@@ -34,6 +34,7 @@ async function startBrowser() {
       '--no-first-run',
       '--remote-debugging-port=0',
       `--user-data-dir=${profile}`,
+      'about:blank',
     ],
     { stdio: 'ignore' },
   )
@@ -47,7 +48,8 @@ async function startBrowser() {
       await stopped
       clearTimeout(forced)
     }
-    await rm(profile, { recursive: true, force: true })
+    // On Windows the renderer can release its profile handles after browser exit.
+    await rm(profile, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 })
   }
   try {
     let port
@@ -234,6 +236,40 @@ test(
     const contrastRecords = []
     try {
       for (const theme of ['default', 'dark']) {
+        await t.test(`treeView labels and connectors follow ${theme} theme`, async () => {
+          const result = await browser.render('treeView-beta\n  notes/\n    draft.md\n    review.md', {
+            theme,
+          })
+          assert.equal(result.phase, 'rendered', result.message)
+          const tree = await browser.evaluate(`(() => {
+            const colors = (selector, key) => Array.from(
+              document.querySelectorAll('#target .tree-view ' + selector),
+              node => getComputedStyle(node)[key],
+            )
+            return {
+              labels: colors('.treeView-node-label', 'fill'),
+              lines: colors('.treeView-node-line', 'stroke'),
+            }
+          })()`)
+          assert.ok(tree.labels.length >= 3 && tree.lines.length >= 3)
+          const expected = theme === 'dark' ? 'rgb(226, 228, 233)' : 'rgb(0, 0, 0)'
+          for (const color of [...tree.labels, ...tree.lines]) assert.equal(color, expected)
+          await browser.snapshot(`tree-view-${theme}`)
+        })
+        await t.test(`Wardley anchor text follows ${theme} theme`, async () => {
+          const result = await browser.render(
+            'wardley-beta\nanchor Reader [0.9, 0.8]\ncomponent Editor [0.6, 0.5]\nReader -> Editor',
+            { theme },
+          )
+          assert.equal(result.phase, 'rendered', result.message)
+          const anchor = await browser.evaluate(`(() => {
+            const label = document.querySelector('.wardley-node-label[text-anchor="middle"]')
+            return { text: label.textContent, color: getComputedStyle(label).fill }
+          })()`)
+          assert.equal(anchor.text, 'Reader')
+          assert.equal(anchor.color, theme === 'dark' ? 'rgb(226, 228, 233)' : 'rgb(0, 0, 0)')
+          await browser.snapshot(`wardley-${theme}`)
+        })
         await t.test(`wide diagram remains natural size in ${theme}`, async () => {
           const result = await browser.render(wide, { width: 320, theme })
           assert.equal(result.phase, 'rendered', result.message)
@@ -337,13 +373,27 @@ test(
         await t.test(
           `C4 edge correction does not run into a nearby relationship label in ${theme}`,
           async () => {
-            const source =
+            const source = (offset) =>
               c4.replace(
                 'Rel(parser',
                 'Component(third, "Third", "TypeScript", "Third node")\nRel(parser',
               ) +
-              '\nRel(view, third, "Calls")\nUpdateRelStyle(view, third, $offsetX="-33", $offsetY="-97")'
-            const result = await browser.render(source, { theme })
+              `\nRel(view, third, "Calls")\nUpdateRelStyle(view, third, $offsetX="${offset}", $offsetY="-97")`
+            // The same literal offset overlaps the neighbour with Windows font
+            // metrics. Place the authored labels 1–2 px apart before correction.
+            const control = await browser.render(source(0), { theme })
+            assert.equal(control.phase, 'rendered', control.message)
+            const gap = await browser.evaluate(`(() => {
+              const raw = text => {
+                const label = [...document.querySelectorAll('[data-milkup-c4-label]')]
+                  .find(node => node.textContent === text)
+                const box = label.getBoundingClientRect()
+                const dx = label.transform.baseVal.consolidate().matrix.e
+                return { left: box.left - dx, right: box.right - dx }
+              }
+              return raw('Presents').left - raw('Calls').right
+            })()`)
+            const result = await browser.render(source(Math.floor(gap - 1)), { theme })
             assert.equal(result.phase, 'rendered', result.message)
             const geometry = await browser.evaluate(`(()=>{
             const boxes=[...document.querySelectorAll('[data-milkup-c4-label]')].map(e=>{

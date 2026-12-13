@@ -5,7 +5,7 @@ import { chromium } from '@playwright/test'
 import { createServer } from 'node:http'
 import { readFile, readdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve, extname } from 'node:path'
+import { join, resolve, extname, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { syntaxCases } from '../windows/mermaid-product-e2e.mjs'
 const root = fileURLToPath(new URL('../../', import.meta.url))
@@ -62,7 +62,7 @@ test(
           return
         }
         const file = resolve(output, '.' + pathname)
-        if (!file.startsWith(output + '/')) {
+        if (!file.startsWith(output + sep)) {
           res.writeHead(404)
           res.end()
           return
@@ -305,6 +305,69 @@ test(
             }
           })
         }
+      })
+      await t.test('all registered diagram types render in both themes', async (st) => {
+        const fixtures = JSON.parse(
+          await readFile(join(root, 'tests/fixtures/mermaid-12.2.0.json'), 'utf8'),
+        )
+        const frame = page.frames().find((child) => child !== page.mainFrame())
+        const types = await frame.evaluate(() =>
+          mermaid.getRegisteredDiagramsMetadata().map((entry) => entry.id),
+        )
+        // Mermaid registers two diagnostic sentinels which are not diagrams.
+        assert.deepEqual(
+          types.filter((id) => id !== 'error' && id !== '---').sort(),
+          Object.keys(fixtures).sort(),
+        )
+        for (const [id, source] of Object.entries(fixtures)) {
+          await st.test(id, async () => {
+            assert.equal(await frame.evaluate((body) => mermaid.detectType(body), source), id)
+            for (const theme of ['light', 'dark']) {
+              const result = await page.evaluate(
+                ([source, theme]) => window.frontendMermaidFixture.render(source, theme),
+                [source, theme],
+              )
+              assert.ok(result.bytes > 100 && result.width > 0 && result.height > 0, theme)
+            }
+          })
+        }
+        assert.deepEqual(external, [])
+        assert.deepEqual(cspErrors, [])
+      })
+      await t.test('treeView text remains visible across dark, light and dark renders', async () => {
+        const hashes = []
+        for (const theme of ['dark', 'light', 'dark']) {
+          const result = await page.evaluate(
+            (theme) =>
+              window.frontendMermaidFixture.render(
+                'treeView-beta\n  notes/\n    draft.md\n    review.md',
+                theme,
+                {},
+                true,
+              ),
+            theme,
+          )
+          const { pixels, width, height } = result
+          const dark = theme === 'dark'
+          assert.deepEqual(pixels.slice(0, 4), dark ? [30, 30, 30, 255] : [255, 255, 255, 255])
+          // Read the final PNG. Exclude the connectors and require three distinct
+          // high-contrast text bands, not just a non-empty encoded image.
+          let bands = 0
+          let inBand = false
+          for (let y = 0; y < height; y++) {
+            let ink = 0
+            for (let x = Math.ceil(width / 3); x < width; x++) {
+              const red = pixels[(y * width + x) * 4]
+              if (dark ? red >= 160 : red <= 100) ink++
+            }
+            if (ink >= 3 && !inBand) bands++
+            inBand = ink >= 3
+          }
+          assert.ok(bands >= 3, `${theme} tree has ${bands} readable text bands`)
+          hashes.push(result.sha256)
+        }
+        assert.equal(hashes[0], hashes[2])
+        assert.notEqual(hashes[0], hashes[1])
       })
       if (process.env.MILKUP_FRONTEND_CORPUS === '1') {
         await page
