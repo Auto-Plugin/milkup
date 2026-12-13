@@ -6,6 +6,9 @@ export interface ControlledTreeFocus {
 
 // A virtual tree can retain its scroll container while replacing all rows.
 const treeListeners = new WeakMap<HTMLElement, AbortController>()
+// Decoration moves the treeitem role to the navigation button. A retained row
+// therefore won't go through the wrapper discovery pass a second time.
+const retainedFolds = new WeakMap<HTMLButtonElement, HTMLButtonElement>()
 
 export function decorateControlledTrees(
   root: HTMLElement,
@@ -120,8 +123,14 @@ function decorateSeparateTreeControls(
   tree: HTMLElement,
 ): Map<HTMLButtonElement, HTMLButtonElement> {
   const toggles = new Map<HTMLButtonElement, HTMLButtonElement>()
+  const retain = tree.classList.contains('plugin-tree-retain-rows')
   for (const row of Array.from(tree.querySelectorAll<HTMLElement>('[role="treeitem"]'))) {
-    if (row instanceof HTMLButtonElement || row.closest('[role="tree"]') !== tree) continue
+    if (row instanceof HTMLButtonElement) {
+      const fold = retain && retainedFolds.get(row)
+      if (fold && fold.parentElement === row.parentElement) toggles.set(row, fold)
+      continue
+    }
+    if (row.closest('[role="tree"]') !== tree) continue
     const buttons = Array.from(row.children).filter(
       (child): child is HTMLButtonElement => child instanceof HTMLButtonElement,
     )
@@ -150,6 +159,7 @@ function decorateSeparateTreeControls(
       item.setAttribute('aria-expanded', expanded)
       other[0]!.tabIndex = -1
       toggles.set(item, other[0]!)
+      if (retain) retainedFolds.set(item, other[0]!)
     }
   }
   return toggles

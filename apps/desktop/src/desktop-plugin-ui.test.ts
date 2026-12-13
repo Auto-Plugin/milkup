@@ -834,6 +834,118 @@ describe('contextual toolbar invalidation', () => {
 })
 
 describe('generic virtual scroll scheduling', () => {
+  it('keeps equivalent rows attached in both directions and binds fresh tree controls', async () => {
+    const f = await retainedRowsExample()
+    try {
+      const list = f.list()
+      const kept = f.nav(100)
+      const gone = f.nav(1)
+      const removed: Node[] = []
+      const observer = new MutationObserver((records) => {
+        for (const record of records) removed.push(...Array.from(record.removedNodes))
+      })
+      observer.observe(list, { childList: true })
+      await f.wheel(180)
+      expect(f.list()).toBe(list)
+      expect(list.dataset.virtualStart).toBe('20')
+      expect(list.dataset.virtualEnd).toBe('350')
+      expect(f.nav(100)).toBe(kept)
+      expect(gone.isConnected).toBe(false)
+      expect(list.scrollTop).toBe(180 * 28)
+      expect(list.querySelectorAll('.plugin-virtual-spacer')).toHaveLength(2)
+      expect((list.firstElementChild as HTMLElement).style.height).toBe('560px')
+      const added = f.nav(349)
+      added.click()
+      gone.click()
+      expect(f.run.mock.calls.map((args) => args[1])).toEqual([f.payload(349, 'go')])
+
+      await f.wheel(22)
+      observer.disconnect()
+      expect(f.list()).toBe(list)
+      expect(list.dataset.virtualStart).toBe('0')
+      expect(list.dataset.virtualEnd).toBe('192')
+      expect(added.isConnected).toBe(false)
+      expect(f.nav(100)).toBe(kept)
+      expect(removed.includes(kept.parentElement!)).toBe(false)
+      expect(list.querySelectorAll('[role="treeitem"]')).toHaveLength(192)
+      expect(list.querySelectorAll('[tabindex="0"]')).toHaveLength(1)
+      expect(kept.getAttribute('aria-current')).toBe('location')
+      kept.focus()
+      kept.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
+      kept.click()
+      f.nav(1).click()
+      expect(f.run.mock.calls.slice(1).map((args) => args[1])).toEqual([
+        f.payload(100, 'fold'),
+        f.payload(100, 'go'),
+        f.payload(1, 'go'),
+      ])
+      expect(document.activeElement).toBe(kept)
+    } finally {
+      await f.dispose()
+    }
+  })
+
+  it('waits for the asynchronous slice after a scroll echoes the existing range', async () => {
+    const f = await retainedRowsExample()
+    try {
+      const existing = f.nav(100)
+      f.state.echo = true
+      await f.wheel(180)
+      expect(f.list().dataset.virtualStart).toBe('0')
+      f.state.echo = false
+      await f.publish()
+      expect(f.list().dataset.virtualStart).toBe('20')
+      expect(f.nav(100)).toBe(existing)
+      f.nav(349).click()
+      expect(f.run.mock.calls.map((args) => args[1])).toEqual([f.payload(349, 'go')])
+    } finally {
+      await f.dispose()
+    }
+  })
+
+  it.each([
+    'opt-out',
+    'generation',
+    'identity',
+    'caption',
+    'active',
+    'focus',
+    'selection',
+    'version',
+    'owner',
+    'button',
+    'wrapper',
+  ] as const)('uses a complete fresh render for %s on a moving window', async (reason) => {
+    const f = await retainedRowsExample(reason !== 'opt-out')
+    try {
+      const before = f.nav(100)
+      if (reason === 'generation') f.state.generation++
+      if (reason === 'identity') f.state.id = 'new'
+      if (reason === 'caption') f.state.caption = 'Updated'
+      if (reason === 'active') f.state.active = 101
+      if (reason === 'focus') before.focus()
+      if (reason === 'selection') f.state.selectionRevision++
+      if (reason === 'version') f.state.version++
+      if (reason === 'owner')
+        before.parentElement!.replaceWith(before.parentElement!.cloneNode(true))
+      if (reason === 'button') before.replaceWith(before.cloneNode(true))
+      if (reason === 'wrapper') f.state.wrapper = 'different'
+      await f.wheel(180)
+      const current = f.nav(100)
+      expect(current === before).toBe(false)
+      expect(current.textContent).toBe(f.state.caption)
+      expect(f.nav(f.state.active).getAttribute('aria-current')).toBe('location')
+      expect(f.list().querySelectorAll('[tabindex="0"]')).toHaveLength(1)
+      expect(f.list().querySelectorAll('[role="treeitem"]')).toHaveLength(330)
+      if (reason === 'focus') expect(document.activeElement).toBe(current)
+      before.click()
+      current.click()
+      expect(f.run.mock.calls.map((args) => args[1])).toEqual([f.payload(100, 'go')])
+    } finally {
+      await f.dispose()
+    }
+  })
+
   it('keeps the scroll target for the first echo after following but not across versions', async () => {
     const fixture = await createScrollSchedulerFixture()
     try {
@@ -1252,6 +1364,121 @@ describe('generic virtual scroll scheduling', () => {
     }
   })
 })
+
+async function retainedRowsExample(optIn = true) {
+  vi.useFakeTimers()
+  document.body.innerHTML = '<div data-plugin-slot="sidebar-panel"></div>'
+  const height = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(280)
+  const state = {
+    version: 11,
+    generation: 3,
+    id: 'a',
+    active: 100,
+    caption: 'Same title',
+    echo: false,
+    selectionRevision: 2,
+    wrapper: 'panel',
+  }
+  const run = vi.fn()
+  const list = () => document.querySelector<HTMLElement>('[data-virtual-list]')!
+  const nav = (index: number) =>
+    list().querySelector<HTMLButtonElement>(`button[aria-label="Go ${index}"]`)!
+  const payload = (ordinal: number, action: string) => ({
+    documentId: 'doc',
+    version: state.version,
+    generation: state.generation,
+    ordinal,
+    id: state.id + ordinal,
+    action,
+  })
+  const runtime = createRuntime(
+    [
+      {
+        pluginId: 'public-example',
+        id: 'items',
+        title: 'Items',
+        scope: 'document',
+        slot: 'sidebar-panel',
+      },
+    ],
+    [],
+    run,
+    (_phase, snapshot) => {
+      const range = state.echo
+        ? undefined
+        : (snapshot.virtualViewport as { fromIndex: number; toIndex: number } | undefined)
+      const start = range?.fromIndex ?? 0
+      const tree = virtualListOutput(start, range?.toIndex ?? 160, 20000, state.active, false)
+      return {
+        type: 'element',
+        tag: 'span',
+        attributes: { class: state.wrapper },
+        children: [
+          { type: 'element', tag: 'span', children: ['Summary'] },
+          {
+            ...tree,
+            attributes: {
+              ...tree.attributes,
+              role: 'tree',
+              class: optIn ? 'plugin-virtual-list plugin-tree-retain-rows' : 'plugin-virtual-list',
+            },
+            children: tree.children.map((_, i) => {
+              const ordinal = start + i
+              return {
+                type: 'element',
+                tag: 'span',
+                attributes: { role: 'treeitem', 'aria-expanded': 'true', 'aria-level': '1' },
+                children: [
+                  {
+                    type: 'element',
+                    tag: 'button',
+                    text: 'Fold',
+                    attributes: { 'aria-expanded': 'true' },
+                    action: { command: 'example.run', input: payload(ordinal, 'fold') },
+                  },
+                  {
+                    type: 'element',
+                    tag: 'button',
+                    text: state.caption,
+                    attributes: {
+                      'aria-label': 'Go ' + ordinal,
+                      'aria-current': state.active === ordinal ? 'location' : 'false',
+                    },
+                    action: { command: 'example.run', input: payload(ordinal, 'go') },
+                  },
+                ],
+              }
+            }),
+          },
+        ],
+      }
+    },
+  )
+  const controller = new DesktopPluginUiController(document.body, runtime, () => ({
+    documentVersion: state.version,
+    selectionRevision: state.selectionRevision,
+  }))
+  await controller.sync('doc')
+  return {
+    list,
+    nav,
+    state,
+    run,
+    payload,
+    publish: () => controller.invalidate('public-example', 'items'),
+    async wheel(position: number) {
+      const tree = list()
+      tree.scrollTop = position * 28
+      tree.dispatchEvent(new WheelEvent('wheel', { deltaY: position === 22 ? -28 : 28 }))
+      await vi.advanceTimersByTimeAsync(32)
+    },
+    async dispose() {
+      await controller.dispose()
+      height.mockRestore()
+      vi.useRealTimers()
+    },
+  }
+}
 
 async function createScrollSchedulerFixture(visibleRows = 10) {
   vi.useFakeTimers()

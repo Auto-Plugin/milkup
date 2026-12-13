@@ -110,6 +110,10 @@ plugin may use to inspect the DOM: `plugin-list-panel`, `plugin-list-item`,
 `plugin-ui-state-icon`, `plugin-ui-state-message`, and `plugin-ui-loading-icon`.
 Tree views can use `plugin-tree-row`, `plugin-tree-toggle`, and
 `plugin-tree-toolbar`, with the same level and active classes.
+A document sidebar with a two-control virtual tree can opt into
+`plugin-tree-retain-rows` on the list. This permits a host to retain overlapping
+rows during scrolling when the entire row output, including command inputs,
+matches at the same visible rank. Hosts may always rebuild the rows instead.
 The host owns their theme/zoom adaptation. `data-host-icon` accepts the documented
 host icons `list-tree`, `circle-alert`, `loader-circle`, `chevron-right`, and
 `chevron-down`.

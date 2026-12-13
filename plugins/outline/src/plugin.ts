@@ -541,7 +541,7 @@ function panel(current: Session): SdkRendererOutput {
   children.push(
     span(
       current.rows.map((item) => treeRow(current, item)),
-      'plugin-virtual-list',
+      state === 'complete' ? 'plugin-virtual-list plugin-tree-retain-rows' : 'plugin-virtual-list',
       {
         role: 'tree',
         'aria-label': '文档大纲',

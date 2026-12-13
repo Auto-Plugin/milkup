@@ -13,6 +13,14 @@ import {
   type ControlledRendererOutput,
 } from '@milkup/view-dom'
 
+import {
+  describeTreeWindow,
+  planTreeWindow,
+  publishTreeWindow,
+  insertTreeEdges,
+  type PublishedTreeWindow,
+  type TreeWindowPlan,
+} from './retained-tree-rows'
 import { ControlledFormState, revealModalFocus } from './controlled-form-ui'
 
 import type { DesktopPluginUiPhase } from './desktop-plugin-manager'
@@ -59,6 +67,7 @@ interface MountedPluginUi {
   readonly forms: ControlledFormState
   readonly treeFocus: Map<string, ControlledTreeFocus>
   virtualViewport?: PluginVirtualViewportState
+  publishedTreeWindow?: PublishedTreeWindow | undefined
   virtualDocument?: { id: string; version: unknown }
   virtualScrollTimer?: ReturnType<typeof setTimeout>
   virtualScrollRequest?: VirtualScrollRequest
@@ -855,19 +864,40 @@ export class DesktopPluginUiController {
           ? focused.closest<HTMLElement>('[data-controlled-tree-key]')?.dataset.controlledTreeKey
           : undefined
       const existingClose = mount.body.querySelector('.plugin-ui-close')
-      let nodes =
-        toolbarNodes ??
-        createControlledRendererNodes(this.root.ownerDocument, uiKey(mount.contribution), output)
-      if (mount.contribution.slot === 'context-menu' && this.options.contextMenu)
-        nodes = this.options.contextMenu.normalize(nodes, uiKey(mount.contribution))
-      const retained =
+      const canRetain =
         mount.contribution.slot === 'sidebar-panel' &&
         mount.virtualDocument?.id === this.documentId &&
         mount.virtualDocument.version === renderState.documentVersion &&
         !keyboardFocus &&
-        !existingClose &&
-        nodes.length === 1 &&
-        refreshVirtualTree(mount.body, nodes[0]!)
+        !existingClose
+      const treeWindow =
+        mount.contribution.slot === 'sidebar-panel' && mount.contribution.scope === 'document'
+          ? describeTreeWindow(output, virtualListMaximumWindowItems)
+          : undefined
+      const previous = mount.publishedTreeWindow
+      const plan =
+        canRetain &&
+        previous &&
+        treeWindow &&
+        requestedScroll?.requested?.viewport.userInitiated &&
+        requestedScroll === mount.virtualScrollRequest &&
+        previous.selectionRevision === renderState.selectionRevision &&
+        !mount.virtualPointerActive &&
+        !mount.body.contains(focused)
+          ? planTreeWindow(previous, treeWindow)
+          : undefined
+      const render = (value: ControlledRendererOutput) =>
+        createControlledRendererNodes(this.root.ownerDocument, uiKey(mount.contribution), value)
+      let nodes = toolbarNodes ?? render(plan?.output ?? output)
+      if (mount.contribution.slot === 'context-menu' && this.options.contextMenu)
+        nodes = this.options.contextMenu.normalize(nodes, uiKey(mount.contribution))
+      let retained =
+        canRetain && nodes.length === 1 && refreshVirtualTree(mount.body, nodes[0]!, plan)
+      if (plan && !retained) {
+        // The detached edges are never a complete fallback for an incompatible shell.
+        nodes = render(output)
+        retained = nodes.length === 1 && refreshVirtualTree(mount.body, nodes[0]!)
+      }
       const scrollOffsets = retained ? [] : captureScrollOffsets(mount.body)
       if (!retained)
         mount.forms.reconcile(
@@ -927,7 +957,14 @@ export class DesktopPluginUiController {
         next.focus({ preventScroll: true })
       }
       decorateControlledUiIcons(mount.body)
+      delete mount.publishedTreeWindow
       if (this.configureVirtualList(mount, scrollOffsets, retained)) {
+        if (treeWindow)
+          mount.publishedTreeWindow = publishTreeWindow(
+            mount.body,
+            treeWindow,
+            renderState.selectionRevision,
+          )
         mount.virtualDocument = { id: this.documentId, version: renderState.documentVersion }
       } else {
         delete mount.virtualDocument
@@ -953,6 +990,7 @@ export class DesktopPluginUiController {
       const message = this.root.ownerDocument.createElement('span')
       message.className = 'plugin-ui-error'
       message.textContent = error instanceof Error ? error.message : String(error)
+      delete mount.publishedTreeWindow
       mount.body.replaceChildren(message)
       mount.renderSignature = undefined
       this.didRender(mount)
@@ -1826,10 +1864,9 @@ function addVirtualSpacers(list: HTMLElement, metadata: VirtualListMetadata): vo
   list.append(after)
 }
 
-// Keep the compositor's wheel target attached across slice updates. Only reuse
-// inert spans: actions close over their original input, even on identical markup.
-// New children and sibling controls come from the validated controlled renderer.
-function refreshVirtualTree(body: HTMLElement, incoming: Node): boolean {
+// The live tree owns the compositor's wheel target. Siblings and all rows
+// outside a proven overlap come from the controlled renderer.
+function refreshVirtualTree(body: HTMLElement, incoming: Node, plan?: TreeWindowPlan): boolean {
   const previous = body.firstElementChild
   if (
     body.childNodes.length !== 1 ||
@@ -1864,6 +1901,10 @@ function refreshVirtualTree(body: HTMLElement, incoming: Node): boolean {
     current.id !== metadata.id ||
     current.total !== metadata.total ||
     current.itemHeight !== metadata.itemHeight ||
+    (plan &&
+      (live !== plan.list ||
+        current.active !== metadata.active ||
+        next.childNodes.length !== plan.edgeCount)) ||
     metadata.followActive ||
     metadata.scrollAdjust !== 0
   )
@@ -1886,7 +1927,8 @@ function refreshVirtualTree(body: HTMLElement, incoming: Node): boolean {
   for (const name of live.getAttributeNames())
     if (!next.hasAttribute(name)) live.removeAttribute(name)
   for (const attr of Array.from(next.attributes)) live.setAttribute(attr.name, attr.value)
-  live.replaceChildren(...Array.from(next.childNodes))
+  if (plan) insertTreeEdges(plan, next)
+  else live.replaceChildren(...Array.from(next.childNodes))
   return true
 }
 
