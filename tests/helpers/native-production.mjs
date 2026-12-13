@@ -13,7 +13,11 @@ import {
 export function unwrapWebDriverValue(data) {
   return Object.prototype.hasOwnProperty.call(data, 'value') ? data.value : data
 }
-export async function startProduction(file, output, { diagnostics = true } = {}) {
+export async function startProduction(
+  file,
+  output,
+  { diagnostics = true, bindWindow = false } = {},
+) {
   const application = path.resolve(
     process.env.TAURI_APP_PATH ?? 'apps/desktop/src-tauri/target/release/milkup-desktop',
   )
@@ -93,7 +97,7 @@ export async function startProduction(file, output, { diagnostics = true } = {})
         capabilities: { alwaysMatch: { 'tauri:options': { application, args: [file] } } },
       })
     pending.catch(() => {})
-    await waitForNativeWindow(started)
+    const windowOwner = await waitForNativeWindow(started)
     sid = (await pending).sessionId
     await until(
       async () => {
@@ -113,6 +117,12 @@ export async function startProduction(file, output, { diagnostics = true } = {})
     )
       .trim()
       .split('\n')
+    if (bindWindow) {
+      assert.equal(windows.length, 1, 'Ambiguous installed Milkup window')
+      assert.equal(Number(windows[0]), windowOwner.windowId, 'Unexpected installed Milkup window')
+      const pid = execFileSync('xdotool', ['getwindowpid', windows[0]], { env, encoding: 'utf8' })
+      assert.equal(Number(pid.trim()), windowOwner.pid, 'Installed window owner changed')
+    }
     execFileSync('xdotool', ['windowfocus', '--sync', windows.at(-1)], { env })
     const initial = await execute(
       `return {url:location.href,origin:location.origin,csp:document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content??null,scripts:Array.from(document.scripts).map(s=>s.src).filter(Boolean),styles:Array.from(document.querySelectorAll('link[rel="stylesheet"]')).map(e=>e.href),developmentProbe:typeof window.__searchProbe}`,
@@ -133,6 +143,7 @@ export async function startProduction(file, output, { diagnostics = true } = {})
       )
     return {
       application,
+      windowOwner,
       request,
       execute,
       until,

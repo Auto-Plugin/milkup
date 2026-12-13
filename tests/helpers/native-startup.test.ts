@@ -34,6 +34,8 @@ const window = (pid: number) =>
   `0x${pid.toString(16)} "milkup": ("milkup-desktop" "milkup-desktop")`
 let kill: ReturnType<typeof vi.spyOn>
 beforeEach(() => {
+  // These X11/procfs fixtures exercise Linux even on a non-Linux test host.
+  vi.stubGlobal('process', Object.create(process, { platform: { value: 'linux' } }))
   mock.tree = ''
   mock.vanished = false
   mock.treeRaces = 0
@@ -44,6 +46,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
+  vi.unstubAllGlobals()
 })
 
 it('keeps startup and normal interaction deadlines separate', () => {
@@ -55,7 +58,11 @@ it('only cleans a new process with the same executable and birth time', async ()
   const started = beginNativeStartup()
   mock.tree = `0x64 "hidden": ("milkup-desktop" "milkup-desktop")\n${window(200)}`
   mock.identities.set(200, 'birth1')
-  await waitForNativeWindow(started)
+  await expect(waitForNativeWindow(started)).resolves.toEqual({
+    pid: 200,
+    start: 'birth1',
+    windowId: 200,
+  })
   cleanupNativeApplication('/test/milkup')
   expect(kill).toHaveBeenCalledExactlyOnceWith(200, 'SIGTERM')
 })

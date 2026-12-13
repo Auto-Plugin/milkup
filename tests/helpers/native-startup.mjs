@@ -65,11 +65,12 @@ export async function waitForNativeWindow(started) {
         }
       }
       const windows = [...output.matchAll(/(0x[0-9a-f]+) "milkup": \("milkup-desktop"/g)]
-      if (windows.length === 1 && started.owned.has(windowPid(windows[0][1]))) {
+      const pid = windows.length === 1 ? windowPid(windows[0][1]) : undefined
+      if (pid && started.owned.has(pid)) {
         console.log(
           `${new Date().toISOString()} NATIVE_STARTUP_WINDOW ${Math.round(performance.now() - started.at)}ms`,
         )
-        return
+        return { pid, start: started.owned.get(pid), windowId: Number(windows[0][1]) }
       }
     } catch (error) {
       if (error.code !== 'ETIMEDOUT') throw error

@@ -1,5 +1,7 @@
 """Small synthetic ELF/deb tests. No engine build, package installation or PDF verdict."""
+import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -8,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import private_webkit as pkg
@@ -51,6 +54,194 @@ class ContractTest(unittest.TestCase):
                             tar.addfile(item, io.BytesIO())
                     with self.assertRaises(ValueError):
                         pkg.extract_runtime(archive, listing, root)
+
+
+class InstallationTest(unittest.TestCase):
+    def test_package_database_requires_exact_status_architecture_inventory_and_owner(self):
+        rows = {pkg.APP: {}, pkg.MARKER: {}, **{pkg.LIB + "/" + str(i): {} for i in range(130)}}
+        paths = ["/" + name for name in rows]
+        status = "install ok installed 0.1 amd64"
+        listing = ["/.", "/usr", "/usr/bin", *paths]
+
+        def check(state=status, listed=listing, owner="milkup"):
+            def query(args, *, text, env):
+                self.assertEqual(args[0], "dpkg-query")
+                if args[1] == "-W":
+                    self.assertEqual(args[2:], ["-f", "${Status} ${Version} ${Architecture}", "milkup"])
+                    return state
+                if args[1] == "-L":
+                    self.assertEqual(args[2:], ["milkup"])
+                    return "\n".join(listed)
+                self.assertEqual(args[1], "-S")
+                self.assertLessEqual(len(args[2:]), 128)
+                return "".join(f"{owner}: {path}\n" for path in args[2:])
+
+            with mock.patch.object(pkg.subprocess, "check_output", side_effect=query) as call:
+                pkg.check_package_database(rows, "0.1")
+                self.assertEqual(call.call_count, 4)
+
+        check()
+        for bad in ("install ok unpacked 0.1 amd64", "install ok installed 0.1 arm64",
+                    "install ok installed 0.2 amd64"):
+            with self.assertRaisesRegex(ValueError, "wrong installed package"):
+                check(state=bad)
+        for bad in (listing[:-1], listing + ["/usr/bin/unknown"], listing + [paths[0]]):
+            with self.assertRaisesRegex(ValueError, "file list"):
+                check(listed=bad)
+        for bad in ("another", "milkup, another"):
+            with self.assertRaisesRegex(ValueError, "wrong installed owner"):
+                check(owner=bad)
+
+    def test_runtime_inventory_rejects_unowned_entries_and_unreadable_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            name = pkg.LIB + "/member"
+            node = root / name
+            node.parent.mkdir(parents=True)
+            node.write_bytes(b"member")
+            pkg.check_runtime_inventory(root, {name: {}})
+            with mock.patch.object(Path, "iterdir", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    pkg.check_runtime_inventory(root, {name: {}})
+            (node.parent / "extra").mkdir()
+            with self.assertRaisesRegex(ValueError, "inventory mismatch"):
+                pkg.check_runtime_inventory(root, {name: {}})
+
+    def test_empty_frozen_tables_cannot_be_witnesses(self):
+        with self.assertRaisesRegex(ValueError, "frozen PDF"):
+            pkg.check_gates({"fixtureTemplates": {}, "frozenChecks": {}, "patches": []})
+
+
+class BindingTest(unittest.TestCase):
+    """Synthetic bytes and pins exercise receipt joins independently of Linux tooling."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.bound = self.root / "bound"
+        self.bound.mkdir()
+        (self.bound / "fixtures").mkdir()
+        original = self.root / "original-pdf-checks"
+        original.mkdir()
+
+        def sha(data):
+            return hashlib.sha256(data.encode()).hexdigest()
+
+        self.template = "CONTRACT='" + pkg.PINS["nine-original/contract.json"] + "'\ncheck_sandbox()\n"
+        self.enterContext(mock.patch.object(pkg, "ADMISSION_SHA256", sha(self.template)))
+        for name in ("evaluate.py", "fixtures/file.md"):
+            (self.bound / name).write_text(name, encoding="utf-8")
+        (original / "check.py").write_bytes(b"check")
+        fixture = "fixtures/file.md"
+        gates = {"fixtureTemplates": {"file.md": sha(fixture)}, "frozenChecks": {"check.py": sha("check")},
+                 "patches": [["test.patch", sha("test")]]}
+        pin = sha(json.dumps(gates, sort_keys=True, separators=(",", ":")))
+        self.enterContext(mock.patch.object(pkg, "GATES_SHA256", pin))
+        self.enterContext(mock.patch.dict(pkg.PINS, {"nine-original/evaluate.py": sha("evaluate.py")}))
+        self.roles, self.rows = {}, {}
+        for key, leaf in {**pkg.SONAMES, **pkg.HELPERS}.items():
+            file = pkg.LIB + "/" + leaf
+            self.roles[key] = {"relative": file[len(pkg.PREFIX) + 1:], "sha256": sha(key)}
+            self.rows[file] = {"sha256": sha(key), "bytes": 1, "mode": 0o755}
+        self.rows[pkg.APP] = {"sha256": sha("app"), "bytes": 3, "mode": 0o755}
+        self.rows[pkg.MARKER] = {"sha256": sha(sha("install") + "\n"), "bytes": 65, "mode": 0o644}
+        self.identity = {"appELFSHA256": sha("app"), "installSHA256": sha("install"),
+                         "engineProbeELF": sha("probe"), "webKitDSO": sha("webkit"),
+                         "javaScriptCoreDSO": sha("jsc"), "webProcessELF": sha("web")}
+        self.commit = "b" * 40
+        deb = f"milkup-0.1-linux-deb-private-{self.commit[:12]}.deb"
+        (self.root / deb).write_bytes(b"deb")
+        self.contract = {**self.identity, **gates, "parentContract": pkg.PINS["nine-original/contract.json"],
+                         "variant": "joint", "appCommit": self.commit,
+                         "appPackageSHA256": sha("deb"), "runtimePackageSHA256": sha("deb")}
+        self.receipt = {"schema": 3, "sourceSha": self.commit, "variant": "linux-deb-private",
+                        "version": "0.1", "runtime": "/" + pkg.PREFIX, "architecture": "x86_64",
+                        "signed": False, "releasePublished": False, "status": "built-not-installed",
+                        "installedAcceptance": "not-run", "rollbackAcceptance": "not-run",
+                        "nativePdfAcceptance": "not-run", "sourceArchive": pkg.UPSTREAM, "joint": pkg.JOINT,
+                        "installer": {"name": deb, "bytes": 3, "sha256": sha("deb")},
+                        "installSHA256": sha("install"), "depends": "fixture", "roles": self.roles}
+
+    def seal(self):
+        def save(path, obj):
+            path.write_text(json.dumps(obj), encoding="utf-8")
+            return pkg.digest(path)
+
+        self.identity["contractSHA256"] = save(self.bound / "contract.json", self.contract)
+        save(self.bound / "identity.json", self.identity)
+        code = self.template.replace(pkg.PINS["nine-original/contract.json"], self.identity["contractSHA256"])
+        (self.bound / "admission.py").write_bytes(code.encode())
+        self.receipt["binding"] = {p.relative_to(self.bound).as_posix(): pkg.digest(p)
+                                   for p in self.bound.rglob("*") if p.is_file()}
+        self.receipt["payloadSHA256"] = save(self.root / "payload.json", self.rows)
+        return save(self.root / "manifest.json", self.receipt)
+
+    def test_verified_output_is_bound_and_does_not_grant_pdf_acceptance(self):
+        pin = self.seal()
+        with mock.patch.object(pkg, "verify_payload") as packed, \
+                mock.patch.object(pkg, "check_installation") as installed:
+            result = pkg.verify(self.root, self.commit, pin, installed=True)
+            packed.assert_called_once()
+            installed.assert_called_once_with(self.rows, "0.1")
+            self.assertEqual(result, {"sourceSha": self.commit, "deb": self.receipt["installer"]["sha256"],
+                                     "members": len(self.rows), "manifestSHA256": pin,
+                                     "appELFSHA256": self.identity["appELFSHA256"],
+                                     "installSHA256": self.identity["installSHA256"],
+                                     "identitySHA256": self.receipt["binding"]["identity.json"],
+                                     "variant": "linux-deb-private", "version": "0.1",
+                                     "installedBytesChecked": True, "nativePdfTested": False})
+            with self.assertRaisesRegex(ValueError, "manifest.json"):
+                pkg.verify(self.root, self.commit, "0" * 64)
+
+    def test_resealed_mismatches_are_rejected_before_package_inspection(self):
+        for key in ("appELFSHA256", "installSHA256", "engineProbeELF", "webProcessELF"):
+            with self.subTest(key=key), mock.patch.dict(self.identity, {key: self.identity["webKitDSO"]}):
+                with self.assertRaisesRegex(ValueError, "unbound identity"):
+                    pkg.verify(self.root, self.commit, self.seal())
+        with mock.patch.dict(self.identity, engineProbeELF="0" * 64), \
+                mock.patch.dict(self.contract, engineProbeELF="0" * 64):
+            with self.assertRaisesRegex(ValueError, "unbound identity"):
+                pkg.verify(self.root, self.commit, self.seal())
+        for key, value in (("frozenChecks", {}), ("fixtureTemplates", {}), ("patches", [])):
+            with self.subTest(key=key), mock.patch.dict(self.contract, {key: value}):
+                with self.assertRaisesRegex(ValueError, "frozen PDF"):
+                    pkg.verify(self.root, self.commit, self.seal())
+        (self.bound / "fixtures/file.md").write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "wrong PDF binding"):
+            pkg.verify(self.root, self.commit, self.seal())
+
+    def test_resealed_admission_requires_exact_template_with_one_bound_contract(self):
+        self.seal()
+        script = self.bound / "admission.py"
+        valid = script.read_bytes()
+        contract = self.identity["contractSHA256"].encode()
+        for bad in (b"", b"pass\n", contract, valid + contract, valid + b"\n",
+                    valid.replace(contract, b"a" * 64), valid.replace(b"check_sandbox()", b"pass")):
+            with self.subTest(bad=bad):
+                script.write_bytes(bad)
+                self.receipt["binding"]["admission.py"] = pkg.digest(script)
+                manifest = self.root / "manifest.json"
+                manifest.write_bytes(json.dumps(self.receipt).encode())
+                with self.assertRaisesRegex(ValueError, "admission"):
+                    pkg.verify(self.root, self.commit, pkg.digest(manifest))
+
+    def test_role_aliases_names_and_sha_must_match(self):
+        pkg.check_roles(self.rows, self.roles)
+        for key, bad in (("network", self.roles["web"]), ("webkit", self.roles["jsc"]),
+                         ("gpu", {**self.roles["gpu"], "sha256": self.roles["network"]["sha256"]})):
+            with self.subTest(key=key), mock.patch.dict(self.roles, {key: bad}):
+                with self.assertRaises(ValueError):
+                    pkg.check_roles(self.rows, self.roles)
+        so = pkg.SONAMES["webkit"]
+        path = pkg.LIB + "/" + so
+        self.roles["webkit"]["relative"] += ".1"
+        self.rows[path + ".1"] = self.rows[path]
+        self.rows[path] = {"link": so + ".1"}
+        pkg.check_roles(self.rows, self.roles)
+        self.rows[path] = {"link": "other"}
+        with self.assertRaisesRegex(ValueError, "wrong private SONAME"):
+            pkg.check_roles(self.rows, self.roles)
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires native Linux ELF and Debian tools")

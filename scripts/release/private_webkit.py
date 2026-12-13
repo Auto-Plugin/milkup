@@ -4,6 +4,7 @@ Only the build subcommand invokes the desktop build. No command installs softwar
 The private contract intentionally differs from the system-WebKit schema 1 deb.
 """
 import argparse
+import ast
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -44,6 +45,12 @@ PROOF = {"sdk-bootstrap.json", "compiler21-signed.json", "live-recheck.json",
          "target-inputs.json", "joint-source.json", "actual-cmake-stream-summary.json",
          "trace-receipt.json", "engine-build.log", "private-install.log", "install.json"}
 GIB = 1024**3
+# Canonical JSON of the two frozen tables in PINS["nine-original/contract.json"]
+# and the ordered (name, SHA-256) pairs in JOINT's series/manifest.json. Verify
+# this pin both against the original inputs and in the standalone deliverable.
+GATES_SHA256 = "4c4f0a582a17d67c1916c8244444a9b288cdcf3820b6da365cd94c4b383c40ad"
+# Output of admission_template(), before inserting a candidate-specific contract digest.
+ADMISSION_SHA256 = "3029156cf43c7c5fab5efb332ea8e3a89d84bee76da225c547bb51710781eae8"
 
 
 def need(value, message):
@@ -76,6 +83,53 @@ def safe(name):
     return name
 
 
+def check_gates(contract):
+    gates = {key: contract.get(key) for key in ("fixtureTemplates", "frozenChecks", "patches")}
+    data = json.dumps(gates, sort_keys=True, separators=(",", ":")).encode()
+    need(hashlib.sha256(data).hexdigest() == GATES_SHA256, "changed or missing frozen PDF gates")
+
+
+def checked_bytes(path, expected):
+    need(path.is_file() and not path.is_symlink(), f"expected regular file {path.name}")
+    data = path.read_bytes()
+    need(hashlib.sha256(data).hexdigest() == expected, f"wrong SHA-256 for {path.name}")
+    return data
+
+
+def checked_json(path, expected):
+    # Parse exactly the bytes that were hashed, including the external manifest pin.
+    return json.loads(checked_bytes(path, expected))
+
+
+def check_admission(script, contract_sha):
+    # Only the candidate contract digest varies in the binder's Linux output.
+    # Preserve all other bytes, including the live and offline sandbox checks.
+    token = contract_sha.encode("ascii")
+    need(script.count(token) == 1, "missing or duplicate admission contract")
+    original = PINS["nine-original/contract.json"].encode("ascii")
+    normalized = script.replace(token, original, 1)
+    need(hashlib.sha256(normalized).hexdigest() == ADMISSION_SHA256, "changed admission template")
+
+
+def admission_template(engine):
+    """Reproduce the pinned binder's normalized output without running its code."""
+    binder = checked_bytes(engine / "bind-nine.py", PINS["bind-nine.py"])
+    source = checked_bytes(engine / "nine-original/admission.py", PINS["nine-original/admission.py"]).decode()
+    # Statement positions refer only to the byte-pinned bind-nine.py. Retain
+    # the parent digest at line 92 and read the three edits as AST literals.
+    values = {n.lineno: n.value for n in ast.walk(ast.parse(binder)) if isinstance(n, ast.Assign)}
+    start = source.index("def build(path,expected):")
+    end = source.index("def source(", start)
+    source = source[:start] + values[94].left.right.value + source[end:]
+    for line, prefix in ((104, values[106].args[1].left.value), (114, values[116].value + "\n")):
+        marker = values[line].value
+        need(source.count(marker) == 1, "ambiguous admission marker")
+        source = source.replace(marker, prefix + marker, 1)
+    data = source.encode()
+    check_admission(data, PINS["nine-original/contract.json"])
+    return data
+
+
 def independent_source(engine, dest):
     # Never import arbitrary Python or bytecode from a supplied build tree.
     def copy(name, expected):
@@ -86,6 +140,7 @@ def independent_source(engine, dest):
 
     for name, pin in PINS.items():
         copy(name, pin)
+    admission_template(dest)
     contract = read(dest / "nine-original/contract.json")
     for name, pin in contract["fixtureTemplates"].items():
         copy("nine-original/fixtures/" + safe(name), pin)
@@ -99,7 +154,9 @@ def independent_source(engine, dest):
             need(hashlib.sha256(archive.read(name)).hexdigest() == row["sha256"], "patch bytes")
             if i < 6:
                 copy(name, row["sha256"])
-    return [[row["name"], row["sha256"]] for row in rows]
+    order = [[row["name"], row["sha256"]] for row in rows]
+    check_gates({**contract, "patches": order})
+    return order
 
 
 def commit(value):
@@ -391,64 +448,119 @@ def verify_payload(deb, expected, version, deps):
     need(proc.returncode == 0 and observed == expected, "packed payload differs")
 
 
+def check_roles(rows, files):
+    need(set(files) == set(HELPERS) | set(SONAMES), "missing runtime roles")
+    for key, role in files.items():
+        name = PREFIX + "/" + safe(role["relative"])
+        row = rows.get(name, {})
+        need(row.get("sha256") == role["sha256"] and re.fullmatch("[0-9a-f]{64}", role["sha256"])
+             and row["bytes"] > 0, "role digest")
+        leaf = PurePosixPath(name).name
+        if key in SONAMES:
+            soname = SONAMES[key]
+            alias = LIB + "/" + soname
+            need(name == LIB + "/" + leaf and re.fullmatch(re.escape(soname) + r"(?:\.\d+)*", leaf)
+                 and (alias == name or rows.get(alias) == {"link": leaf}), "wrong private SONAME")
+        else:
+            suffix = "/" + HELPERS[key]
+            found = [n for n in rows if n.startswith(PREFIX + "/") and n.endswith(suffix)]
+            need(found == [name], "missing, duplicate or mislabeled helper")
+            if key in ("web", "network", "gpu"):
+                need(row["mode"] == 0o755, "non-executable helper")
+
+
+def check_binding(directory, receipt, rows):
+    binding = receipt["binding"]
+    required = {"identity.json", "contract.json", "admission.py", "evaluate.py"}
+    need(required <= set(binding), "missing nine-case binding")
+    bound = directory / "bound"
+    contract = checked_json(bound / "contract.json", binding["contract.json"])
+    identity = checked_json(bound / "identity.json", binding["identity.json"])
+    check_gates(contract)
+    fixtures = {"fixtures/" + safe(n): pin for n, pin in contract["fixtureTemplates"].items()}
+    need(contract["parentContract"] == PINS["nine-original/contract.json"]
+         and set(binding) == required | set(fixtures)
+         and binding["evaluate.py"] == PINS["nine-original/evaluate.py"]
+         and all(binding[n] == pin for n, pin in fixtures.items()), "wrong PDF binding")
+    script = checked_bytes(bound / "admission.py", binding["admission.py"])
+    check_admission(script, binding["contract.json"])
+    for name in {"evaluate.py"} | set(fixtures):
+        check(bound / name, binding[name])
+    for name, pin in contract["frozenChecks"].items():
+        check(directory / "original-pdf-checks" / safe(name), pin)
+    marker_sha = hashlib.sha256((receipt["installSHA256"] + "\n").encode()).hexdigest()
+    need(contract["appCommit"] == receipt["sourceSha"] and contract["variant"] == "joint"
+         and contract["appPackageSHA256"] == receipt["installer"]["sha256"] == contract["runtimePackageSHA256"]
+         and contract["appELFSHA256"] == rows[APP]["sha256"] and rows[APP]["mode"] == 0o755
+         and contract["installSHA256"] == receipt["installSHA256"]
+         and rows[MARKER]["sha256"] == marker_sha and rows[MARKER]["bytes"] == 65, "unbound package")
+    need(identity["contractSHA256"] == binding["contract.json"], "identity digest mismatch")
+    for key in ("appELFSHA256", "installSHA256", "engineProbeELF", "webKitDSO", "javaScriptCoreDSO", "webProcessELF"):
+        # Mirror admission.py's positive_hash rule. A placeholder cannot stand
+        # in for a measured probe or for any of the installed binaries.
+        value = identity.get(key)
+        need(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+             and len(set(value)) > 1 and value == contract.get(key), f"unbound identity {key}")
+    for role, field in (("webkit", "webKitDSO"), ("jsc", "javaScriptCoreDSO"), ("web", "webProcessELF")):
+        need(receipt["roles"][role]["sha256"] == identity[field], "different bound ELF")
+
+
 def verify(directory, sha, manifest_sha, installed=False):
-    check(directory / "manifest.json", manifest_sha)
-    receipt = read(directory / "manifest.json")
+    receipt = checked_json(directory / "manifest.json", manifest_sha)
     need(receipt["sourceSha"] == commit(sha) and receipt["schema"] == 3
          and receipt["variant"] == "linux-deb-private" and receipt["runtime"] == "/" + PREFIX
          and receipt["status"] == "built-not-installed"
          and receipt["installedAcceptance"] == receipt["rollbackAcceptance"] == "not-run"
          and receipt["signed"] is False and receipt["releasePublished"] is False, "invalid receipt")
+    need(receipt["nativePdfAcceptance"] == "not-run" and receipt["sourceArchive"] == UPSTREAM
+         and receipt["joint"] == JOINT and receipt["architecture"] == "x86_64", "generation mismatch")
     version = receipt["version"]
     need(re.fullmatch(r"[0-9A-Za-z.+-]+", version), "invalid version")
     package = receipt["installer"]
     name = f"milkup-{version}-linux-deb-private-{sha[:12]}.deb"
     need(package["name"] == name, "invalid deb name")
     deb = directory / name
+    need(0 < deb.stat().st_size == package["bytes"] <= 512 * 1024**2, "installer size")
     check(deb, package["sha256"])
-    need(deb.stat().st_size == package["bytes"], "installer size")
-    check(directory / "payload.json", receipt["payloadSHA256"])
-    rows = read(directory / "payload.json")
+    rows = checked_json(directory / "payload.json", receipt["payloadSHA256"])
+    check_roles(rows, receipt["roles"])
+    check_binding(directory, receipt, rows)
     verify_payload(deb, rows, version, receipt["depends"])
-    required = {"identity.json", "contract.json", "admission.py", "evaluate.py"}
-    need(required <= set(receipt["binding"]), "missing nine-case binding")
-    need(receipt["nativePdfAcceptance"] == "not-run" and receipt["sourceArchive"] == UPSTREAM
-         and receipt["joint"] == JOINT and receipt["architecture"] == "x86_64", "generation mismatch")
-    for path, value in receipt["binding"].items():
-        check(directory / "bound" / safe(path), value)
-    contract = read(directory / "bound/contract.json")
-    need(contract["appCommit"] == sha and contract["appPackageSHA256"] == package["sha256"]
-         == contract["runtimePackageSHA256"] and contract["appELFSHA256"] == rows[APP]["sha256"]
-         and contract["installSHA256"] == receipt["installSHA256"] and contract["variant"] == "joint"
-         and rows[MARKER]["sha256"] == hashlib.sha256((receipt["installSHA256"] + "\n").encode()).hexdigest(),
-         "unbound package")
-    identity = read(directory / "bound/identity.json")
-    need(identity["contractSHA256"] == receipt["binding"]["contract.json"], "identity digest mismatch")
-    for path, value in contract["frozenChecks"].items():
-        check(directory / "original-pdf-checks" / safe(path), value)
-    for role, field in (("webkit", "webKitDSO"), ("jsc", "javaScriptCoreDSO"), ("web", "webProcessELF")):
-        need(receipt["roles"][role]["sha256"] == contract[field] == identity[field], "different bound ELF")
-    need(set(receipt["roles"]) == set(HELPERS) | set(SONAMES), "missing runtime roles")
-    for role in receipt["roles"].values():
-        need(rows[PREFIX + "/" + safe(role["relative"])]["sha256"] == role["sha256"], "role digest")
     if installed:
         check_installation(rows, version)
     return {"sourceSha": sha, "deb": package["sha256"], "members": len(rows),
+            "manifestSHA256": manifest_sha, "appELFSHA256": rows[APP]["sha256"],
+            "installSHA256": receipt["installSHA256"], "identitySHA256": receipt["binding"]["identity.json"],
+            "variant": receipt["variant"], "version": version,
             "installedBytesChecked": installed, "nativePdfTested": False}
 
 
+def check_package_database(rows, version):
+    def query(*args):
+        return subprocess.check_output(["dpkg-query", *args], text=True, env=tools_env())
+
+    status = query("-W", "-f", "${Status} ${Version} ${Architecture}", "milkup")
+    need(status == f"install ok installed {version} amd64", "wrong installed package")
+    files = ["/" + safe(name) for name in rows]
+    parents = {str(parent) for name in files for parent in PurePosixPath(name).parents}
+    listed = query("-L", "milkup").splitlines()
+    need(len(listed) == len(set(listed)) and set(listed) - parents - {"/."} == set(files),
+         "installed dpkg file list mismatch")
+    # -L records a package's paths. Check exclusive ownership as well, without
+    # building an unbounded command line for the complete CMake installation.
+    for start in range(0, len(files), 128):
+        batch = files[start:start + 128]
+        owners = query("-S", *batch).splitlines()
+        need(sorted(owners) == sorted("milkup: " + name for name in batch), "wrong installed owner")
+
+
 def check_installation(rows, version):
-    status = subprocess.check_output(["dpkg-query", "-W", "-f", "\u0024{db:Status-Status} \u0024{Version}",
-                                      "milkup"], text=True, env=tools_env())
-    need(status == "installed " + version, "wrong installed package")
+    check_package_database(rows, version)
     root = Path("/")
-    runtime = root / PREFIX
-    actual = {p.relative_to(root).as_posix() for p in runtime.rglob("*") if p.is_symlink() or not p.is_dir()}
-    need(actual == {n for n in rows if n.startswith(PREFIX + "/")}, "installed runtime inventory mismatch")
     seen = set()
     for name, row in rows.items():
         node = root / safe(name)
-        for parent in node.parents:
+        for parent in reversed(node.parents):
             if parent not in seen:
                 info = parent.lstat()
                 need(info.st_uid == 0 and stat.S_ISDIR(info.st_mode) and not info.st_mode & 0o022,
@@ -459,8 +571,20 @@ def check_installation(rows, version):
         if "link" in row:
             need(node.is_symlink() and os.readlink(node) == row["link"], "installed link")
         else:
-            need(stat.S_IMODE(info.st_mode) == row["mode"], "installed mode")
+            need(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == row["mode"]
+                 and row["mode"] in (0o644, 0o755) and info.st_size == row["bytes"], "installed mode, type or size")
             check(node, row["sha256"])
+    check_runtime_inventory(root, rows)
+
+
+def check_runtime_inventory(root, rows):
+    # Enumerate each checked directory directly. A recursive glob can silently
+    # skip unreadable subtrees, and empty unowned directories also count.
+    runtime = root / PREFIX
+    files = {root / name for name in rows if name.startswith(PREFIX + "/")}
+    directories = {p for node in files for p in node.parents if p.is_relative_to(runtime)}
+    actual = {child for folder in directories for child in folder.iterdir()}
+    need(actual == files | (directories - {runtime}), "installed runtime inventory mismatch")
 
 
 def build(args):
@@ -558,6 +682,7 @@ def main():
             order = independent_source(args.engine, Path(tmp))
             checks = frozen_checks(Path(tmp), args.original_checks, Path(tmp) / "original-pdf-checks")
         result = {"upstream": UPSTREAM, "joint": JOINT, "stages": order, "binder": PINS["bind-nine.py"],
+                  "normalizedAdmissionSHA256": ADMISSION_SHA256,
                   "checks": checks, "scope": "source identities only", "nativePdfTested": False}
     elif args.command == "build":
         result = build(args)

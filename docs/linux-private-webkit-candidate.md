@@ -48,6 +48,32 @@ python3 -I -B scripts/release/private_webkit.py verify --sha "$sha" --directory 
 
 `$manifest_sha` 取自独立保存的构建输出。使用实际新包重做依赖求解和干净桌面安装，原 189 项支持清单只证明其包体来源。安装后在同一台一次性验收客机上给第二条命令加 `--installed`，核对 dpkg 状态、所有安装字节、链接、权限和额外运行时文件。该命令不会执行安装。宿主不安装任何包。
 
+## 安装版大纲入口
+
+在一次性 Ubuntu 26.04 amd64 验收客机上运行。使用可信检出中的脚本、普通用户和已经安装的同一份 deb。原系统 WebKit 包沿用 `--installed-deb` 且不设下面的变体和清单摘要。私有包须显式选 `linux-deb-private`。从独立保存的构建记录取完整源码提交 `$sha`、清单摘要 `$manifest_sha`、应用 ELF 摘要 `$app_sha`，不能从待验目录反推这些值。大纲插件归档、摘要和版本也须对应同一轮验收输入。
+
+```sh
+export MILKUP_CANDIDATE_DIR="$out/deliverable" MILKUP_CANDIDATE_SHA="$sha"
+export MILKUP_CANDIDATE_VARIANT=linux-deb-private MILKUP_CANDIDATE_MANIFEST_SHA256="$manifest_sha"
+export TAURI_APP_PATH=/usr/bin/milkup-desktop MILKUP_NATIVE_EXPECTED_BINARY_SHA256="$app_sha"
+export MILKUP_PLUGIN_ARCHIVE="$archive" MILKUP_PLUGIN_ARCHIVE_SHA256="$archive_sha"
+export MILKUP_P7_OUTLINE_VERSION="$archive_version" MILKUP_P7_OUTLINE_CASE=ordinary MILKUP_P7_OUTLINE_PHASE=smoke
+MILKUP_NATIVE_EVIDENCE_DIR="$session_root/outline-preflight" node tests/native/tauri-p7-outline-performance.mjs --installed-deb --preflight
+```
+
+预检调用检出中的 `private_webkit.py verify --installed`，复核 deb、安装文件清单与权限、dpkg 归属和版本、八个运行时角色及完整九项 PDF 绑定。固定输入还包括原判定器、六份夹具、四份冻结检查、补丁顺序和仅替换合约摘要后的原准入脚本。预检写入 `plan.json`，不启动应用。缺失摘要、包型不匹配或验证失败时直接停止。
+
+协调好独占显示和二进制后，使用干净配置、新的证据目录、同一普通用户的 X11 会话和已就绪的本地 Tauri 驱动。保持 WebKit 默认加载路径和沙箱，禁止用 root 或关闭沙箱来解决观测失败。
+
+```sh
+MILKUP_NATIVE_EVIDENCE_DIR="$session_root/outline-smoke" MILKUP_P7_BINARY_CONFIRMED=1 MILKUP_NATIVE_EXCLUSIVE_DISPLAY=1 \
+  node tests/native/tauri-p7-outline-performance.mjs --installed-deb
+```
+
+脚本在窗口就绪和大纲检查结束时分别写 `runtime-start.json`、`runtime-end.json`。核对新窗口的 PID 与出生时间、同一次启动的 UI 进程及其所有 WebProcess 后代，逐项检查实际映射路径、文件哈希、设备号、inode、沙箱及挂载命名空间。完成前再核对一次安装内容。若普通用户无法读取必要的 procfs 记录、进程树在取样时变化或加载了系统库，保留失败记录并检查原因。两次快照只描述取样时的状态。
+
+`completion.json` 中的 `passed` 仅指所选大纲阶段。此处的 smoke 不评定性能、正常关窗或九项 PDF，`nativePdfTested` 始终为 `false`。私有候选不进入原系统包的公开更新选择路径。
+
 ## 实际 PDF 证据
 
 使用受支持的普通用户、全新 HOME、默认字体、WebKit 沙箱及默认加载环境。原绑定器输出的 `identity.json` 取独立记录的摘要。以 `$d` 表示同一份 deliverable，`$deb` 是其中唯一候选包，`$session` 是新证据目录。

@@ -5,13 +5,14 @@
 // MILKUP_P7_OUTLINE_CASE=ordinary|large|dense; PHASE=performance|keyboard|scroll|lifecycle|smoke.
 // --preflight writes fixtures/provenance without launching anything.
 // --installed-deb additionally binds the dpkg installation to MILKUP_CANDIDATE_DIR
-// and MILKUP_CANDIDATE_SHA; use an exclusive disposable desktop/profile for UI runs.
+// and MILKUP_CANDIDATE_SHA. Private debs require MILKUP_CANDIDATE_VARIANT=linux-deb-private
+// and an independent MILKUP_CANDIDATE_MANIFEST_SHA256. Use an exclusive disposable desktop.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { installedDebReceipt } from '../helpers/installed-deb-receipt.mjs'
+import { installedDebReceipt, observePrivateWebKit } from '../helpers/installed-deb-receipt.mjs'
 import {
   focusOutlineEditor,
   outlineArchiveStaged,
@@ -47,14 +48,23 @@ assert.deepEqual(archive.manifest.permissions, ['document:read'])
 assert.equal(archive.manifest.version, required('MILKUP_P7_OUTLINE_VERSION'))
 const binary = path.resolve(required('TAURI_APP_PATH'))
 assert.equal(sha(await readFile(binary)), required('MILKUP_NATIVE_EXPECTED_BINARY_SHA256'))
-const installedPackage = process.argv.includes('--installed-deb')
-  ? await installedDebReceipt(
-      required('MILKUP_CANDIDATE_DIR'),
-      required('MILKUP_CANDIDATE_SHA'),
-      binary,
-    )
-  : undefined
+const useDeb = process.argv.includes('--installed-deb')
+const candidateOptions = {
+  variant: process.env.MILKUP_CANDIDATE_VARIANT,
+  manifestSha256: process.env.MILKUP_CANDIDATE_MANIFEST_SHA256,
+}
+if (candidateOptions.variant !== undefined || candidateOptions.manifestSha256 !== undefined)
+  assert(useDeb, 'Candidate selection requires --installed-deb')
+const candidateDir = useDeb ? required('MILKUP_CANDIDATE_DIR') : undefined
+const checkDeb = () =>
+  installedDebReceipt(candidateDir, required('MILKUP_CANDIDATE_SHA'), binary, candidateOptions)
+const installedPackage = useDeb ? await checkDeb() : undefined
+const privateRuntime = Boolean(installedPackage?.privateWebKit)
+if (useDeb)
+  assert.equal(installedPackage.executableSha256, required('MILKUP_NATIVE_EXPECTED_BINARY_SHA256'))
 await mkdir(output, { recursive: true })
+if (privateRuntime)
+  assert.equal((await readdir(output)).length, 0, 'Private evidence directory must be empty')
 const ordinary =
   '# Guide\nIntro 中文。\n\n## Getting started\nBody\n### Install\nBody\n#### Configure\nBody\n##### Details\nBody\n###### Deep heading\nBody\n\n## Usage\nBody\n\n# Second chapter\n```md\n# Fenced pseudo heading\n```\nTail\n'
 const large = () =>
@@ -137,6 +147,18 @@ await json('plan', {
   archiveSha256: sha(archiveBytes),
   version: archive.manifest.version,
   installedPackage,
+  ...(privateRuntime && {
+    privateVerifierSha256: sha(
+      await readFile(new URL('../../scripts/release/private_webkit.py', import.meta.url)),
+    ),
+    mapsVerifierSha256: sha(
+      await readFile(new URL('../helpers/private_webkit_maps.py', import.meta.url)),
+    ),
+    receiptHelperSha256: sha(
+      await readFile(new URL('../helpers/installed-deb-receipt.mjs', import.meta.url)),
+    ),
+    nativePdfTested: false,
+  }),
   outlineHelperSha256: sha(
     await readFile(new URL('../helpers/native-outline.mjs', import.meta.url)),
   ),
@@ -597,8 +619,12 @@ try {
   app = await startProduction(
     emptyPath,
     output,
-    installedPackage ? { diagnostics: false } : undefined,
+    installedPackage ? { diagnostics: false, bindWindow: privateRuntime } : undefined,
   )
+  const firstRuntime = privateRuntime
+    ? observePrivateWebKit(installedPackage, app.windowOwner)
+    : undefined
+  if (privateRuntime) await json('runtime-start', firstRuntime)
   await install()
   if (phase === 'lifecycle') await lifecycle()
   if (phase === 'smoke') {
@@ -812,6 +838,21 @@ try {
   await observe('complete', { catalog: await catalog() })
   assert(!(await app.probe()).dirty, 'Read-only outline actions do not dirty source')
   await app.shot('complete')
+  if (privateRuntime) {
+    assert.deepEqual(
+      await checkDeb(),
+      installedPackage,
+      'Installed candidate changed during outline run',
+    )
+    const lastRuntime = observePrivateWebKit(installedPackage, app.windowOwner)
+    assert.equal(lastRuntime.bootId, firstRuntime.bootId, 'Boot identity changed')
+    assert.deepEqual(
+      lastRuntime.owner,
+      firstRuntime.owner,
+      'UI identity or mapped libraries changed',
+    )
+    await json('runtime-end', lastRuntime)
+  }
   const groups = {}
   for (const row of measurements.filter((row) => row.status === 'observed'))
     (groups[row.name.replace(/-\d+$/, '')] ??= []).push(row.elapsedMs)
@@ -839,6 +880,10 @@ try {
   await json('completion', {
     passed: true,
     installedPackage,
+    ...(privateRuntime && {
+      runtimeObservations: ['runtime-start.json', 'runtime-end.json'],
+      nativePdfTested: false,
+    }),
     scope:
       phase === 'smoke'
         ? 'Functional compatibility only; no performance, cold-start, physical-screen or reader claims'
