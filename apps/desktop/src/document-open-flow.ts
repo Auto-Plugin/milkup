@@ -80,6 +80,9 @@ export function getDocumentLoadingLabel(state: DocumentLoadingState): string {
 }
 
 export function getDocumentLoadingDetail(state: DocumentLoadingState): string {
+  if (state.phase === 'failed' && state.message === 'stream did not contain valid UTF-8') {
+    return '无法按 UTF-8 读取文件。请用原编码打开，再将副本保存为 UTF-8。'
+  }
   if (state.message) {
     return state.message
   }

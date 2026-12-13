@@ -1,9 +1,20 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { runOpenDocumentFlow } from './document-open-flow'
+import { getDocumentLoadingDetail, runOpenDocumentFlow } from './document-open-flow'
 import { createOpenStageTracker } from './open-stage-diagnostics'
 
 describe('document open flow', () => {
+  it('explains a rejected UTF-8 read without relabeling unrelated failures', () => {
+    const message = 'stream did not contain valid UTF-8'
+    expect(getDocumentLoadingDetail({ phase: 'failed', message })).toBe(
+      '无法按 UTF-8 读取文件。请用原编码打开，再将副本保存为 UTF-8。',
+    )
+    expect(getDocumentLoadingDetail({ phase: 'failed', message: 'disk read failed' })).toBe(
+      'disk read failed',
+    )
+    expect(getDocumentLoadingDetail({ phase: 'opening', message })).toBe(message)
+  })
+
   it('publishes loading state before a delayed open resolves', async () => {
     const states: string[] = []
     let resolveOpen:

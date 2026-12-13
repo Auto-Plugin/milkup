@@ -3478,11 +3478,9 @@ async function openSelectedDocumentAfterConfirmation(
       sizeBytes: metadata.sizeBytes,
     })
   } catch (error) {
-    setDocumentLoadingState({
-      phase: 'failed',
-      message: getErrorMessage(error),
-    })
-    notice = `${messages.errorPrefix}：${getErrorMessage(error)}`
+    const failure = { phase: 'failed', message: getErrorMessage(error) } as const
+    setDocumentLoadingState(failure)
+    notice = `${messages.errorPrefix}：${getDocumentLoadingDetail(failure)}`
     renderSession()
     focusActiveView()
   }
