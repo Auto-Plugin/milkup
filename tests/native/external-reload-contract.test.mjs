@@ -8,6 +8,7 @@ import { stripTypeScriptTypes } from 'node:module'
 import vm from 'node:vm'
 
 const source = readFileSync('apps/desktop/src/main.ts', 'utf8')
+const notices = readFileSync('apps/desktop/src/external-file-notice.ts', 'utf8')
 const bridge = readFileSync('packages/tauri-bridge/src/session/document-session.ts', 'utf8')
 const endings = readFileSync('packages/tauri-bridge/src/file/line-ending.ts', 'utf8')
 function fn(text, name) {
@@ -21,6 +22,7 @@ function fn(text, name) {
 const code = [
   source.includes('let externalReloadSequence = 0') ? 'let externalReloadSequence = 0' : '',
   fn(source, 'reloadExternalDocument'),
+  fn(notices, 'blockedReloadNotice'),
   fn(bridge, 'recordFileReloadResult'),
   fn(bridge, 'assertReloadResultMatchesSession'),
   fn(bridge, 'freezeSession'),
@@ -41,7 +43,12 @@ function setup() {
       readonly: false,
     },
     state: { doc: { text: 'ORIGINAL' } },
-    view: { inputDOM: { focus: () => effects.push('focus') } },
+    importantNotice: false,
+    view: {
+      isComposing: false,
+      compositionRevision: 0,
+      inputDOM: { focus: () => effects.push('focus') },
+    },
     fileService: {
       reloadFile: (admitted) =>
         new Promise((resolve, reject) => reads.push({ admitted, resolve, reject })),
@@ -148,6 +155,8 @@ for (const condition of [
   'document',
   'path',
   'snapshot',
+  'composing',
+  'composition-cancelled',
   'dirty',
   'external',
   'view',
@@ -163,6 +172,8 @@ for (const condition of [
     if (condition === 'path')
       f.c.session = { ...f.c.session, file: { path: '/synthetic/renamed.md' } }
     if (condition === 'snapshot') f.c.session = { ...f.c.session, diskSnapshotHash: 'saved-later' }
+    if (condition === 'composing') f.c.view.isComposing = true
+    if (condition === 'composition-cancelled') f.c.view.compositionRevision++
     if (condition === 'dirty') f.c.session = { ...f.c.session, dirty: true }
     if (condition === 'external')
       f.c.session = { ...f.c.session, externalChangeState: 'deleted-clean' }
@@ -178,6 +189,11 @@ for (const condition of [
     assert.equal(f.c.session, session)
     assert(!f.effects.includes('paint'))
     assert(!f.effects.includes('focus'))
+    if (condition === 'composing' || condition === 'composition-cancelled') {
+      assert.equal(f.c.importantNotice, true)
+      assert.match(f.c.notice, /^重新载入已取消/)
+      assert.deepEqual(f.effects, ['render'])
+    }
   })
 }
 test('selection-only state replacement does not cancel a valid reload', async () => {
@@ -253,6 +269,8 @@ test('already dirty/conflicting document never admits a native reload', async ()
   await f.c.reloadExternalDocument()
   assert.equal(f.reads.length, 0)
   assert.equal(f.c.state, state)
+  assert.equal(f.c.importantNotice, true)
+  assert.match(f.c.notice, /请先另存为新文件/)
 })
 
 test('normal reload retains native readonly metadata and large-document routing', async () => {
