@@ -12,6 +12,11 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { installedDebReceipt } from '../helpers/installed-deb-receipt.mjs'
+import {
+  focusOutlineEditor,
+  outlineArchiveStaged,
+  undoAndSaveOutline,
+} from '../helpers/native-outline.mjs'
 import { startProduction } from '../helpers/native-production.mjs'
 import { nativeFixture, action, x } from '../helpers/native-updates-fixture.mjs'
 
@@ -132,6 +137,9 @@ await json('plan', {
   archiveSha256: sha(archiveBytes),
   version: archive.manifest.version,
   installedPackage,
+  outlineHelperSha256: sha(
+    await readFile(new URL('../helpers/native-outline.mjs', import.meta.url)),
+  ),
   harnessSha256: sha(await readFile(fileURLToPath(import.meta.url))),
   timings:
     phase === 'smoke'
@@ -233,10 +241,10 @@ async function install() {
   await ui.list()
   await ui.click('[data-plugin-action="install"]')
   await ui.picker(archivePath)
-  await app.until(async () => {
-    const e = await entry()
-    return !e?.tombstone && (e.pending?.generation ?? e.active)?.sourcePath === archivePath
-  }, 'exact independent outline staged')
+  await app.until(
+    async () => outlineArchiveStaged(await entry(), archivePath),
+    'exact independent outline staged',
+  )
   await ui.details(id)
   const reviewed = await entry(),
     generation = reviewed.pending?.generation ?? reviewed.active
@@ -445,7 +453,7 @@ async function lifecycle() {
   // Opening a native large file chooses Live; confirm Source after opening.
   await app.key('ctrl+1')
   await app.until(async () => (await app.probe()).mode === 'source', 'lifecycle source mode')
-  await inputClick('.milkup-input-proxy')
+  await focusOutlineEditor(app)
   await app.key('ctrl+Home')
   await app.until(async () => (await app.probe()).cursor === 0, 'lifecycle document start')
   await app.key('Right')
@@ -467,15 +475,13 @@ async function lifecycle() {
   await observe('edited-during-index', { before, beforeInput })
   await waitFull('P7_LIFECYCLE_' + spec.first)
   await observe('edited-version-index-complete')
-  await app.key('ctrl+z')
-  await app.key('ctrl+s')
-  await app.until(
-    async () => !(await app.probe()).dirty && sha(await readFile(sourcePath)) === sourceSha256,
-    'undo and save exact original bytes',
-    60000,
+  const save = await undoAndSaveOutline(
+    app,
+    sourcePath,
+    async () => sha(await readFile(sourcePath)) === sourceSha256,
   )
   await waitFull()
-  await observe('undo-saved-original-index-complete')
+  await observe('undo-saved-original-index-complete', { save })
   await open(emptyPath)
   await open(sourcePath)
   await waitScanning('switch-during-index-ready')
@@ -542,7 +548,7 @@ async function smoke() {
     'smoke public heading navigation',
   )
   await observe('smoke-public-heading-click')
-  await inputClick('.milkup-input-proxy')
+  await focusOutlineEditor(app)
   await app.key('ctrl+Home')
   await app.until(async () => (await app.probe()).cursor === 0, 'smoke document start')
   await app.key('Right')
@@ -559,15 +565,13 @@ async function smoke() {
   await assertComplete('X' + spec.first)
   await observe('smoke-edited-title', { before })
   await app.shot('smoke-edited-title')
-  await app.key('ctrl+z')
-  await app.key('ctrl+s')
-  await app.until(
-    async () => !(await app.probe()).dirty && sha(await readFile(sourcePath)) === sourceSha256,
-    'smoke undo/save exact original bytes',
-    60000,
+  const save = await undoAndSaveOutline(
+    app,
+    sourcePath,
+    async () => sha(await readFile(sourcePath)) === sourceSha256,
   )
   await assertComplete()
-  await observe('smoke-undo-saved-original')
+  await observe('smoke-undo-saved-original', { save })
   await app.key('shift+F6')
   const tabPresses = await focusOutlineByTab()
   for (const [key, rank, title] of [
@@ -659,11 +663,11 @@ try {
           () => inputClick(command('expandAll')),
         )
       }
-      // A real input-proxy click precedes timing; no private selection mutation.
+      // Establish editor focus before timing without changing the selection.
       for (let i = 1; i <= samples; i++) {
         const tail = i % 2 === 1,
           line = tail ? spec.lastLine : 1
-        await inputClick('.milkup-input-proxy')
+        await focusOutlineEditor(app)
         await measure(
           'editor-cursor-follow-' + i,
           {
@@ -676,7 +680,7 @@ try {
         )
       }
       // Separate real outline navigation from editor-cursor-follow latency above.
-      await inputClick('.milkup-input-proxy')
+      await focusOutlineEditor(app)
       await app.key('ctrl+Home')
       await app.until(
         () =>
@@ -760,7 +764,7 @@ try {
     }
   } else if (phase === 'keyboard') {
     // Begin on the first tree navigation control with native input, then key-only.
-    await inputClick('.milkup-input-proxy')
+    await focusOutlineEditor(app)
     await app.key('ctrl+Home')
     await app.until(
       () =>
