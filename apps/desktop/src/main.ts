@@ -1047,31 +1047,49 @@ const recovery = isTauriRuntime()
     })
   : undefined
 
-// Only a live, focused editor for the current document owns composition.
-// Check at the point the background UI would take focus, not at request time.
-function hasFocusedEditorComposition(): boolean {
-  const editor = sourceView ?? view
-  if (!editor?.isComposing) return false
-  const input = editor.inputDOM
-  if (
-    document.activeElement !== input ||
-    input.readOnly ||
-    input.disabled ||
-    !editorRoot.contains(input)
+// The save lock makes the proxy readonly while the chooser is open. Readonly
+// alone does not mean the proxy lost its identity or its focus.
+function currentEditorInput(): HTMLTextAreaElement | undefined {
+  const input = (sourceView ?? view)?.inputDOM
+  if (!input || !editorRoot.contains(input) || !canRestoreFocus(input)) return undefined
+  if (sourceView ? sourceView.source.documentId !== session.documentId : view?.state.doc !== state.doc)
+    return undefined
+  return input
+}
+
+function backgroundFocusBlocked(): boolean {
+  return (
+    !document.hasFocus() ||
+    menuOpen ||
+    closeConfirmOpen ||
+    documentTransitions.hasPendingTransition() ||
+    isDocumentBusy() ||
+    compositionOwnsSelection() ||
+    !!appRoot.querySelector('.plugin-ui-modal')
   )
-    return false
-  return sourceView
-    ? sourceView.source.documentId === session.documentId
-    : view?.state.doc === state.doc
 }
 
 const reviewRecovery = appRoot.querySelector<HTMLButtonElement>('[data-review-recovery]')!
 const recoveryUi = createRecoveryUi(appRoot, {
-  deferStartupPrompt: (warning) => {
-    if (!hasFocusedEditorComposition()) return false
-    reviewRecovery.textContent = warning ? '恢复检查异常，重试' : '查看恢复记录'
-    reviewRecovery.hidden = false
-    return true
+  capturePromptGuard: (startup) => {
+    const trigger = document.activeElement
+    const documentId = session.documentId
+    // A slow listing must not displace a newer control or document. A manual
+    // review may start outside the editor, including from the status bar.
+    return (warning) => {
+      if (
+        !backgroundFocusBlocked() &&
+        !isDocumentSaving() &&
+        documentId === session.documentId &&
+        trigger &&
+        trigger === document.activeElement &&
+        (!startup || trigger === currentEditorInput())
+      )
+        return false
+      reviewRecovery.textContent = warning ? '恢复检查异常，重试' : '查看恢复记录'
+      reviewRecovery.hidden = false
+      return true
+    }
   },
   list: async (includeArchived) => {
     const result = await recoveryInvoke<{
@@ -1135,11 +1153,16 @@ const recoveryUi = createRecoveryUi(appRoot, {
     recoveryDialogOpen = open
     if (open) reviewRecovery.hidden = true
     appRoot.querySelector<HTMLElement>('.desktop-shell')!.inert = open
-    if (!open) focusActiveView()
+    if (!open) {
+      // Release any editing lock rendered while the dialog was up and
+      // let a queued native close resume.
+      renderSession()
+      if (document.hasFocus()) focusActiveView()
+    }
   },
 })
 reviewRecovery.addEventListener('click', () => {
-  void recoveryUi.open()
+  void recoveryUi.retry()
 })
 appRoot.querySelector('[data-open-recovery]')?.addEventListener('click', () => {
   setMenuOpen(false)
@@ -2155,7 +2178,6 @@ updateMermaidAvailability(view.viewMode)
 focusActiveView()
 void waitForNextPaint().then(() => {
   markStartupStage('shell-painted')
-  focusActiveView()
 })
 
 const initialDocumentOpenPromise = openInitialDocument(initialOpenFilePathPromise)
@@ -2334,26 +2356,31 @@ appRoot
   .querySelector('[data-sidebar-dismiss]')
   ?.addEventListener('click', () => setSidebarCollapsed(true))
 window.matchMedia('(max-width: 760px)').addEventListener('change', (event) => {
-  // A docked panel becomes an overlay at this breakpoint. Collapse it
-  // before the editor goes inert, without moving focus off its input.
-  if (event.matches && !sidebarCollapsed && hasFocusedEditorComposition()) {
+  const focused = document.activeElement
+  const known = document.hasFocus() && focused instanceof HTMLElement && appRoot.contains(focused)
+  const inEditorPanel = known && focused.closest('.editor-panel')
+  // Never make an active search field, preedit or save owner inert. Without a
+  // known owner (e.g. a native chooser), do not redirect focus to the sidebar.
+  if (
+    event.matches &&
+    !sidebarCollapsed &&
+    (!known ||
+      (inEditorPanel &&
+        (compositionOwnsSelection() || isDocumentSaving() || focused !== currentEditorInput())))
+  ) {
     setSidebarCollapsed(true, 'preserve')
     return
   }
-  const focused = document.activeElement
   updateSidebarPresentation()
-  // A responsive sidebar can hide its resize/close control or make the editor
-  // inert. Preserve all other focus, including modal fields during native zoom.
+  // Only repair an actual control invalidated by this layout change.
   if (
-    focused instanceof HTMLElement &&
-    (focused === document.body ||
-      focused === document.documentElement ||
-      focused.closest('[inert]') ||
-      focused.getClientRects().length === 0 ||
-      getComputedStyle(focused).visibility === 'hidden')
-  ) {
+    known &&
+    (inEditorPanel || focused.matches('[data-sidebar-resize], [data-sidebar-close]')) &&
+    !canRestoreFocus(focused) &&
+    !backgroundFocusBlocked() &&
+    !isDocumentSaving()
+  )
     focusActiveView()
-  }
 })
 
 app.querySelector<HTMLButtonElement>('[data-sidebar-toggle]')?.addEventListener('click', () => {
@@ -4306,20 +4333,34 @@ async function* readNativeResourceChunks(
 
 async function selectDocumentSaveTarget(defaultPath: string) {
   const documentId = session.documentId
-  const input = (sourceView ?? view)?.inputDOM
-  const owner = document.hasFocus() && document.activeElement === input ? input : undefined
+  const owner = currentEditorInput()
+  if (!owner || document.activeElement !== owner || backgroundFocusBlocked())
+    return resourceService.selectSaveTarget(defaultPath)
+
+  // Body alone is ambiguous. Require a window blur during the chooser and
+  // stop repairing on any focus return, even if that control later blurs.
+  let leftWindow = false
+  let superseded = false
+  const onBlur = () => {
+    leftWindow = true
+  }
+  const onFocus = () => {
+    superseded = true
+  }
+  window.addEventListener('blur', onBlur)
+  document.addEventListener('focusin', onFocus, true)
   try {
     return await resourceService.selectSaveTarget(defaultPath)
   } finally {
-    // Only repair focus lost to the chooser itself. A later write or watch
-    // event cannot tell whether the user has since moved to another control.
+    window.removeEventListener('blur', onBlur)
+    document.removeEventListener('focusin', onFocus, true)
     if (
-      owner &&
+      leftWindow &&
+      !superseded &&
       session.documentId === documentId &&
-      (sourceView ?? view)?.inputDOM === owner &&
-      document.hasFocus() &&
       document.activeElement === document.body &&
-      canRestoreFocus(owner)
+      !backgroundFocusBlocked() &&
+      currentEditorInput() === owner
     )
       owner.focus({ preventScroll: true })
   }
@@ -6032,7 +6073,6 @@ function showStartupWindow(): Promise<void> {
     .then(async ({ getCurrentWindow }) => {
       await getCurrentWindow().show()
       markStartupStage('window-shown')
-      focusActiveView()
     })
     .catch((error: unknown) => {
       startupWindowShowPromise = undefined

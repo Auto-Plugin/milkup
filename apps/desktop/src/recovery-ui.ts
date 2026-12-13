@@ -10,7 +10,7 @@ export function createRecoveryUi(
   root: HTMLElement,
   options: {
     list: (includeArchived: boolean) => Promise<RecoveryListing>
-    deferStartupPrompt: (warning: boolean) => boolean
+    capturePromptGuard: (startup: boolean) => (warning: boolean) => boolean
     restore: (record: RecoveryRecord) => Promise<void>
     dismiss: (record: RecoveryRecord) => Promise<void>
     exportRecord: (record: RecoveryRecord) => Promise<string | undefined>
@@ -32,6 +32,7 @@ export function createRecoveryUi(
   const error = overlay.querySelector<HTMLElement>('[data-recovery-error]')!
   const closeButton = overlay.querySelector<HTMLButtonElement>('[data-recovery-close]')!
   const hide = () => {
+    if (overlay.hidden) return
     overlay.hidden = true
     options.changed(false)
   }
@@ -164,22 +165,21 @@ export function createRecoveryUi(
     // or reopen a dialog the user has already visited.
     if (onlyIfNeeded && request !== 0) return
     const current = ++request
+    const deferPrompt = options.capturePromptGuard(onlyIfNeeded)
     includeArchived = archived
     try {
       const result = await loadListing()
       if (current !== request) return
-      if (onlyIfNeeded) {
-        if (!result.records.length && !result.warnings.length) return
-        if (options.deferStartupPrompt(result.warnings.length > 0)) return
-      }
+      if (onlyIfNeeded && !result.records.length && !result.warnings.length) return
+      if (deferPrompt(result.warnings.length > 0)) return
       render(result)
     } catch (e) {
-      if (current !== request || (onlyIfNeeded && options.deferStartupPrompt(true))) return
+      if (current !== request || deferPrompt(true)) return
       showError(e)
     }
     overlay.hidden = false
     options.changed(true)
     closeButton.focus()
   }
-  return { open, close, hide, isOpen: () => !overlay.hidden }
+  return { open, retry: () => open(includeArchived), close, hide, isOpen: () => !overlay.hidden }
 }
