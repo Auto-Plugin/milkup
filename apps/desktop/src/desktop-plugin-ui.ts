@@ -193,6 +193,7 @@ export class DesktopPluginUiController {
     const documentChanged = this.documentId !== documentId
     this.documentId = documentId
     if (documentChanged) {
+      this.cancelPendingMenuModals()
       this.retireContextMenu()
       for (const mount of this.mounts.values()) {
         if (mount.contribution.slot !== 'document-toolbar') continue
@@ -279,9 +280,23 @@ export class DesktopPluginUiController {
     }
   }
 
+  cancelPendingMenuModals(): void {
+    // A disabled contribution may disappear from the desired set before
+    // sync visits its guard. Release the opener even if it never comes back.
+    for (const [key, canMount] of this.openModals) {
+      if (!canMount) continue
+      this.openModals.delete(key)
+      this.modalReturnFocus.delete(key)
+      this.lastSyncSignature = ''
+    }
+  }
+
   async open(pluginId: string, viewId: string, canMount?: () => boolean): Promise<void> {
+    if (canMount) this.cancelPendingMenuModals()
     const key = `${pluginId}:${viewId}`
     const existing = this.mounts.get(key)
+    // An independent command may already be opening this same view.
+    if (canMount && !existing && this.openModals.has(key)) return
     const previous = this.root.ownerDocument.activeElement
     if (!existing && previous instanceof HTMLElement) this.modalReturnFocus.set(key, previous)
     this.openModals.set(key, existing ? undefined : canMount)

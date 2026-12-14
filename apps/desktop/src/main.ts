@@ -648,7 +648,6 @@ let disposeFileWatchEvents: (() => void) | undefined
 let sidebarCollapsed = true
 let sidebarWidth = initialSidebarWidth
 let menuOpen = false
-let menuModalRequest = 0
 let menuReturnFocus: HTMLElement | null = null
 let menuLastFocus: HTMLElement | null = null
 markStartupStage('titlebar-menu-create-start')
@@ -2348,20 +2347,19 @@ appRoot.querySelector<HTMLElement>('[data-plugin-manager]')?.addEventListener('c
       if (pluginId && button.dataset.pluginUiId) {
         // Other contributions may still be rendering when this menu is
         // dismissed. Do not let a stale request cover the user's next edit.
-        const request = ++menuModalRequest
+        const generation = desktopPluginManager.documentRendererGeneration(pluginId)
         const documentId = session.documentId
         const trigger = document.activeElement
         void desktopPluginUi.open(
           pluginId,
           button.dataset.pluginUiId,
           () =>
-            request === menuModalRequest &&
+            desktopPluginManager.documentRendererGeneration(pluginId) === generation &&
             menuOpen &&
             session.documentId === documentId &&
             document.hasFocus() &&
             document.activeElement === trigger &&
-            button.isConnected &&
-            !button.closest('[hidden], [inert]') &&
+            canRestoreFocus(button) &&
             !closeConfirmOpen &&
             !recoveryDialogOpen,
         )
@@ -5039,7 +5037,7 @@ function setMenuOpen(open: boolean): void {
     menuReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
   if (!open)
     menuLastFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
-  if (!open) menuModalRequest++
+  if (!open) desktopPluginUi.cancelPendingMenuModals()
   menuOpen = open
   titlebarMenu.setOpen(open)
   setTransitionBackgroundInert(closeConfirmOpen)
@@ -5071,7 +5069,7 @@ function setMenuOpen(open: boolean): void {
 }
 
 function showMenuSection(section: string): void {
-  if (section !== 'plugins') menuModalRequest++
+  if (section !== 'plugins') desktopPluginUi.cancelPendingMenuModals()
   for (const button of Array.from(
     appRoot.querySelectorAll<HTMLButtonElement>('[data-menu-section]'),
   )) {

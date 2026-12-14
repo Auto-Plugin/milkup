@@ -336,12 +336,22 @@ export class SourceDocumentView {
     const source = this.currentSource,
       version = source.version,
       revision = this.editRevision
+    const generation = this.documentGeneration
     const from = Number(picker.dataset.codeFrom)
     const line = this.renderedSourceWindow?.lines.find((line) => line.from === from)
     if (!line) return
     const edit = codeLanguageEdit(picker, from, line.text)
     if (!edit) return
     this.taskTogglePending = true
+    // Hand off before disabling the picker. Waiting for the write would
+    // redirect focus even after the user has moved to a different control.
+    if (
+      this.ownerDocument.activeElement === picker &&
+      this.ownerDocument.hasFocus() &&
+      !this.hasPendingComposition
+    )
+      this.inputDOM.focus({ preventScroll: true })
+    if (generation !== this.documentGeneration) return
     syncTaskAvailability(this.contentDOM, false)
     void this.trackVisibleEditTask(async () => {
       try {
@@ -364,13 +374,14 @@ export class SourceDocumentView {
           'isolate',
           this.currentSelection().map(changes),
         )
+        if (generation !== this.documentGeneration) return
         await this.flushPendingVisibleEdit()
-        await this.renderVisibleWindow()
+        if (generation === this.documentGeneration) await this.renderVisibleWindow()
       } finally {
-        this.taskTogglePending = false
-        syncTaskAvailability(this.contentDOM, this.editable && !!this.onEdit)
-        if (!this.destroyed && this.currentSource.documentId === source.documentId)
-          this.inputDOM.focus({ preventScroll: true })
+        if (generation === this.documentGeneration) {
+          this.taskTogglePending = false
+          syncTaskAvailability(this.contentDOM, this.editable && !!this.onEdit)
+        }
       }
     })
   }
@@ -1214,9 +1225,12 @@ export class SourceDocumentView {
   // History must share the key queue: optimistic text can be visible before its
   // transaction exists, and following keys must wait for the history operation.
   runAfterPendingEdits(action: () => Promise<void> | void): Promise<void> {
+    const generation = this.documentGeneration
     const queued = this.enqueueVisibleEdit(async () => {
+      this.assertDocumentGeneration(generation)
       this.throwPreparationError()
       await this.flushPendingVisibleEdit()
+      this.assertDocumentGeneration(generation)
       await action()
     })
     this.activeVisibleEditTasks.add(queued)
@@ -1228,15 +1242,18 @@ export class SourceDocumentView {
   }
 
   async flushPendingEdits(): Promise<void> {
+    const generation = this.documentGeneration
     // More input can arrive while waiting for a native write or a history
     // command. Include every accepted edit up to the last settled write.
     for (;;) {
       while (this.activeVisibleEditTasks.size > 0) {
         await Promise.all([...this.activeVisibleEditTasks])
+        this.assertDocumentGeneration(generation)
       }
       this.throwPreparationError()
       const commit = this.flushPendingVisibleEdit()
       await commit
+      this.assertDocumentGeneration(generation)
       if (
         !this.activeVisibleEditTasks.size &&
         !this.pendingVisibleEdit &&
@@ -1256,11 +1273,21 @@ export class SourceDocumentView {
     }
   }
 
+  private assertDocumentGeneration(generation: number): void {
+    if (this.destroyed || generation !== this.documentGeneration)
+      throw new DOMException('Document changed during an editor operation', 'AbortError')
+  }
+
   private retireDocumentEdits(): void {
     // A document switch invalidates even a round trip to the same ID. Detach
     // its unflushed batch so it cannot merge with typing in the new document.
     this.documentGeneration++
     this.editRevision++
+    // Keep native writes serialized, but do not expose a retired request or
+    // its rejection to the next document's save barrier.
+    this.activeVisibleEditTasks.clear()
+    this.editCommitQueue = this.editCommitQueue.catch(() => undefined)
+    this.taskTogglePending = false
     this.visibleEditPreparationError = undefined
     if (this.editCommitTimer !== undefined) clearTimeout(this.editCommitTimer)
     this.editCommitTimer = undefined
@@ -1746,9 +1773,11 @@ export class SourceDocumentView {
     return this.trackVisibleEditTask(async () => {
       if (this.mode !== 'source') return this.applyTableCommand(command)
       if (!this.editable || this.isComposing) return
+      const generation = this.documentGeneration
       const revision = this.selectionRevision
       const context = await this.readEditingContext()
       if (
+        generation !== this.documentGeneration ||
         !context.table ||
         !this.editable ||
         this.isComposing ||
@@ -1854,9 +1883,11 @@ export class SourceDocumentView {
         selection,
       )
     } else {
+      const generation = this.documentGeneration
       this.cursorPosition = selection.main.head
       this.selectionAnchor = selection.main.anchor
       await this.ensureCursorRendered()
+      if (generation !== this.documentGeneration) return
       this.renderSelection()
       this.renderCursor()
     }
@@ -2121,6 +2152,7 @@ export class SourceDocumentView {
           !this.isComposing &&
           generation === this.documentGeneration &&
           selectionRevision === this.selectionGeneration &&
+          this.ownerDocument.hasFocus() &&
           this.ownerDocument.activeElement === focused &&
           (focused === this.inputDOM || focused === this.dom)
         )
@@ -2164,7 +2196,9 @@ export class SourceDocumentView {
               : line.from
           if (!event.shiftKey) this.selectionAnchor = this.cursorPosition
           await this.ensureCursorRendered(line.number)
+          if (generation !== this.documentGeneration) return
           await this.renderLiveSyntaxAroundPositions(previousPosition, this.cursorPosition)
+          if (generation !== this.documentGeneration) return
           this.renderSelection()
           this.renderCursor()
         })
@@ -2210,6 +2244,7 @@ export class SourceDocumentView {
       target.from + snapGraphemeOffset(target.text, this.cursorPosition - current.from)
     if (!extend) this.selectionAnchor = this.cursorPosition
     await this.scrollToLine(clamp(first + delta, 1, this.currentSource.lineCount))
+    if (generation !== this.documentGeneration) return
     this.renderSelection()
     this.renderCursor()
   }
@@ -2248,6 +2283,7 @@ export class SourceDocumentView {
       targetLineNumber = verticalMove.lineNumber
     }
 
+    if (generation !== this.documentGeneration) return
     if (this.mode !== 'source') {
       const forward = direction === 'right' || direction === 'down'
       const visited = new Set<number>()
@@ -2257,15 +2293,18 @@ export class SourceDocumentView {
           targetLineNumber !== undefined
             ? await this.readSourceLine(targetLineNumber)
             : this.findRenderedSourceLineAtPosition(next)
+        if (generation !== this.documentGeneration) return
         if (!line) break
         if (!/^ {0,3}(?:`{3,}|~{3,})/u.test(line.text)) break
         const parsed = await this.parseLiveWindow(
           Math.max(1, line.number - this.markdownContextLines),
           Math.min(this.currentSource.lineCount, line.number + this.markdownContextLines),
         )
+        if (generation !== this.documentGeneration) return
         const block = codeBlockForLine(parsed.root.children ?? [], line.from, line.to)
         const length =
           this.currentSource.length ?? (await this.readSourceLine(this.currentSource.lineCount)).to
+        if (generation !== this.documentGeneration) return
         const target = block && codeFenceArrowTarget(block, line.from, line.to, forward, length)
         if (target === undefined) break
         const clamped = Math.min(target, length)
@@ -2302,11 +2341,12 @@ export class SourceDocumentView {
     pos: number,
     direction: 'up' | 'down',
   ): Promise<{ readonly position: number; readonly lineNumber?: number }> {
+    const generation = this.documentGeneration
     const line =
       this.findRenderedSourceLineAtPosition(pos) ??
       (await this.currentSource.lineAtPosition(pos).catch(() => undefined))
 
-    if (!line) {
+    if (generation !== this.documentGeneration || !line) {
       return { position: pos }
     }
 
@@ -2326,8 +2366,10 @@ export class SourceDocumentView {
   private async readSourceLine(number: number): Promise<SourceLine> {
     const cached = this.renderedSourceWindow?.lines.find((line) => line.number === number)
     if (cached) return cached
+    const generation = this.documentGeneration
     // The source must include optimistic edits before an offscreen IPC read.
     await this.flushPendingVisibleEdit()
+    this.assertDocumentGeneration(generation)
     const window = await this.currentSource.readLineWindow(number, number)
     const line = window.lines[0]
     if (!line) throw new RangeError(`Missing source line: ${number}`)
@@ -2338,10 +2380,11 @@ export class SourceDocumentView {
     position: number,
     direction: -1 | 1,
   ): Promise<{ readonly position: number; readonly lineNumber?: number }> {
+    const generation = this.documentGeneration
     const line =
       this.findRenderedSourceLineAtPosition(position) ??
       (await this.currentSource.lineAtPosition(position).catch(() => undefined))
-    if (!line) return { position }
+    if (generation !== this.documentGeneration || !line) return { position }
     const offset = position - line.from
     if (direction < 0 && offset > 0) {
       return {
@@ -2382,10 +2425,12 @@ export class SourceDocumentView {
   }
 
   private async ensureCursorRendered(targetLineNumber?: number): Promise<void> {
+    const generation = this.documentGeneration
     this.revealHorizontalCursor()
     const line =
       this.findRenderedLineAtPosition(this.cursorPosition) ??
       (await this.currentSource.lineAtPosition(this.cursorPosition).catch(() => undefined))
+    if (generation !== this.documentGeneration) return
     const lineNumber = line?.number ?? targetLineNumber
 
     if (lineNumber === undefined) {
@@ -2425,6 +2470,7 @@ export class SourceDocumentView {
       this.currentSource.lineCount,
     )
     await this.scrollToLine(nextFirstLine)
+    if (generation !== this.documentGeneration) return
     const target = this.contentDOM.querySelector<HTMLElement>(
       `.milkup-line[data-line="${lineNumber}"]`,
     )
@@ -2434,7 +2480,7 @@ export class SourceDocumentView {
       if (bounds.top < viewport.top || bounds.bottom > viewport.bottom)
         await this.scrollToLine(lineNumber)
     }
-    this.revealHorizontalCursor()
+    if (generation === this.documentGeneration) this.revealHorizontalCursor()
   }
 
   private findRenderedLineAtPosition(position: number): SourceLine | undefined {
@@ -2467,7 +2513,9 @@ export class SourceDocumentView {
   }
 
   private async deleteAroundCursor(direction: -1 | 1): Promise<void> {
+    const generation = this.documentGeneration
     if (await this.deleteTableText(direction)) return
+    if (generation !== this.documentGeneration) return
     const range = this.getSelectedRange()
 
     if (range.from !== range.to) {
@@ -2477,6 +2525,7 @@ export class SourceDocumentView {
 
     const position = this.cursorPosition
     const target = await this.horizontalCursorTarget(position, direction)
+    if (generation !== this.documentGeneration) return
     const from = Math.min(position, target.position)
     const to = Math.max(position, target.position)
 
@@ -2538,16 +2587,18 @@ export class SourceDocumentView {
         this.currentSelection(),
         false,
       )
+      if (generation !== this.documentGeneration) return
       await this.flushPendingVisibleEdit()
-      await this.renderVisibleWindow()
+      if (generation === this.documentGeneration) await this.renderVisibleWindow()
     }).finally(() => {
+      if (generation !== this.documentGeneration || this.destroyed) return
       this.taskTogglePending = false
-      if (this.destroyed) return
       syncTaskAvailability(this.contentDOM, this.editable && !!this.onEdit)
       const active = this.ownerDocument.activeElement
       if (
         focused &&
-        generation === this.documentGeneration &&
+        this.ownerDocument.hasFocus() &&
+        !this.hasPendingComposition &&
         (active === task || active === this.ownerDocument.body)
       )
         this.contentDOM
@@ -2673,6 +2724,7 @@ export class SourceDocumentView {
 
             this.markdownCache.clear()
             await this.renderRenderedLine(editedLine.number)
+            if (generation !== this.documentGeneration) return
             this.measureTableRows()
             this.renderSelection()
             this.renderCursor()
@@ -2964,8 +3016,11 @@ export class SourceDocumentView {
       return readWindow(rendered)
     }
 
+    const generation = this.documentGeneration
     const fromLine = await this.currentSource.lineAtPosition(from).catch(() => undefined)
+    this.assertDocumentGeneration(generation)
     const toLine = await this.currentSource.lineAtPosition(to).catch(() => undefined)
+    this.assertDocumentGeneration(generation)
 
     if (fromLine && toLine) {
       const window = await this.currentSource.readLineWindow(fromLine.number, toLine.number)
@@ -2980,6 +3035,7 @@ export class SourceDocumentView {
     }
 
     await this.flushPendingVisibleEdit()
+    this.assertDocumentGeneration(generation)
     // A keyboard boundary edit may include the separator immediately outside the
     // viewport. Native sources have no global position lookup; read one neighbour.
     const window = await this.currentSource.readLineWindow(
@@ -3214,12 +3270,15 @@ export class SourceDocumentView {
   }
 
   private async blockContext(position: number, maxTextLength?: number, flush = true) {
+    const generation = this.documentGeneration
     if (flush) await this.flushPendingVisibleEdit()
+    if (generation !== this.documentGeneration) return undefined
     const source = this.currentSource
     const version = source.version
     const current = () =>
       !this.destroyed &&
       this.currentSource.documentId === source.documentId &&
+      generation === this.documentGeneration &&
       this.currentSource.version === version
     const line =
       this.findRenderedSourceLineAtPosition(position) ?? (await source.lineAtPosition(position))
@@ -3291,7 +3350,7 @@ export class SourceDocumentView {
   private async enterBlock(): Promise<void> {
     const range = this.getSelectedRange()
     const context = await this.blockContext(range.from)
-    if (!context) return
+    if (!context?.current()) return
     const { line, code, closing, newline } = context
     const prefix = listEditingPrefix(line, this.typedListMarkers)
     if (!code && prefix && range.from >= line.from + prefix[0].length && range.to <= line.to) {
@@ -3323,7 +3382,7 @@ export class SourceDocumentView {
   private async indentBlock(outdent: boolean, navigate: () => void): Promise<void> {
     const range = this.getSelectedRange()
     const context = await this.blockContext(range.from)
-    if (!context) return
+    if (!context?.current()) return
     const first = context.line
     const lastPosition = range.to > range.from ? range.to - 1 : range.to
     const last =
@@ -3387,7 +3446,9 @@ export class SourceDocumentView {
   }
 
   private async backspaceBlock(): Promise<void> {
+    const generation = this.documentGeneration
     if (await this.deleteTableText(-1)) return
+    if (generation !== this.documentGeneration) return
     const range = this.getSelectedRange()
     const visible = this.findRenderedSourceLineAtPosition(range.from)
     const prefix = visible ? listEditingPrefix(visible, this.typedListMarkers) : null
@@ -3401,7 +3462,7 @@ export class SourceDocumentView {
     }
     if (range.from === range.to) {
       const context = await this.blockContext(range.from)
-      if (!context) return
+      if (!context?.current()) return
       const { line, code } = context
       const offset = range.from - line.from
       const prefix = listEditingPrefix(line, this.typedListMarkers)
@@ -3716,8 +3777,10 @@ export class SourceDocumentView {
       }
     }
 
+    const generation = this.documentGeneration
     for (const lineNumber of lineNumbers) {
       await this.renderRenderedLine(lineNumber)
+      if (generation !== this.documentGeneration) return
     }
   }
 

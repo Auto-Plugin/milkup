@@ -31,16 +31,15 @@ export function createSaveTargetChooser<T>(options: SaveTargetOptions<T>) {
       window.clearTimeout(deferred)
       if (cancelPending === cancel) cancelPending = undefined
     }
-    const eligible = () =>
+    const sameOwner = () =>
       !signal.aborted &&
       leftWindow &&
-      document.activeElement === document.body &&
       options.documentId() === documentId &&
       !options.blocked() &&
       options.currentEditorInput() === owner
 
     const restore = () => {
-      const allowed = document.hasFocus() && eligible()
+      const allowed = document.hasFocus() && document.activeElement === document.body && sameOwner()
       cancel()
       if (allowed) owner.focus({ preventScroll: true })
     }
@@ -63,7 +62,14 @@ export function createSaveTargetChooser<T>(options: SaveTargetOptions<T>) {
     try {
       return await options.select(defaultPath)
     } finally {
-      if (options.allowLateWindowFocus && !document.hasFocus() && eligible()) {
+      // While inactive WebKit may still report the proxy. Only decide whether
+      // focus was lost after activation, without waiting in the save itself.
+      if (
+        options.allowLateWindowFocus &&
+        !document.hasFocus() &&
+        (document.activeElement === document.body || document.activeElement === owner) &&
+        sameOwner()
+      ) {
         const deadline = performance.now() + returnWindowMs
         timeout = window.setTimeout(cancel, returnWindowMs)
         window.addEventListener(
