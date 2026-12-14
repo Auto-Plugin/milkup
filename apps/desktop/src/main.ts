@@ -648,6 +648,7 @@ let disposeFileWatchEvents: (() => void) | undefined
 let sidebarCollapsed = true
 let sidebarWidth = initialSidebarWidth
 let menuOpen = false
+let menuModalRequest = 0
 let menuReturnFocus: HTMLElement | null = null
 let menuLastFocus: HTMLElement | null = null
 markStartupStage('titlebar-menu-create-start')
@@ -2345,7 +2346,25 @@ appRoot.querySelector<HTMLElement>('[data-plugin-manager]')?.addEventListener('c
     }
     case 'open-ui':
       if (pluginId && button.dataset.pluginUiId) {
-        void desktopPluginUi.open(pluginId, button.dataset.pluginUiId)
+        // Other contributions may still be rendering when this menu is
+        // dismissed. Do not let a stale request cover the user's next edit.
+        const request = ++menuModalRequest
+        const documentId = session.documentId
+        const trigger = document.activeElement
+        void desktopPluginUi.open(
+          pluginId,
+          button.dataset.pluginUiId,
+          () =>
+            request === menuModalRequest &&
+            menuOpen &&
+            session.documentId === documentId &&
+            document.hasFocus() &&
+            document.activeElement === trigger &&
+            button.isConnected &&
+            !button.closest('[hidden], [inert]') &&
+            !closeConfirmOpen &&
+            !recoveryDialogOpen,
+        )
       }
       break
   }
@@ -5020,6 +5039,7 @@ function setMenuOpen(open: boolean): void {
     menuReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
   if (!open)
     menuLastFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  if (!open) menuModalRequest++
   menuOpen = open
   titlebarMenu.setOpen(open)
   setTransitionBackgroundInert(closeConfirmOpen)
@@ -5051,6 +5071,7 @@ function setMenuOpen(open: boolean): void {
 }
 
 function showMenuSection(section: string): void {
+  if (section !== 'plugins') menuModalRequest++
   for (const button of Array.from(
     appRoot.querySelectorAll<HTMLButtonElement>('[data-menu-section]'),
   )) {

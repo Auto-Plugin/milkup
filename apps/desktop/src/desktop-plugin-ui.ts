@@ -140,7 +140,9 @@ export class DesktopPluginUiController {
     | undefined
   private selectedMenuPage: string | undefined
   private menuPageCloseTimer: ReturnType<typeof setTimeout> | undefined
-  private readonly openModals = new Set<string>()
+  // A pending modal can carry a one-shot guard from its opener. Mounted
+  // modals no longer depend on the command that originally opened them.
+  private readonly openModals = new Map<string, (() => boolean) | undefined>()
   private readonly modalReturnFocus = new Map<string, HTMLElement>()
   private syncSequence = 0
   private readonly disposals = new Map<MountedPluginUi, Promise<unknown>>()
@@ -258,7 +260,17 @@ export class DesktopPluginUiController {
       if (sequence !== this.syncSequence) return
       if (executionGeneration !== this.runtime.generation?.(contribution.pluginId)) return
       // A modal may be closed while an earlier view is still rendering.
-      if (contribution.slot === 'modal' && !this.openModals.has(key)) continue
+      if (contribution.slot === 'modal') {
+        if (!this.openModals.has(key)) continue
+        const canMount = this.openModals.get(key)
+        if (canMount && !canMount()) {
+          this.openModals.delete(key)
+          this.modalReturnFocus.delete(key)
+          this.lastSyncSignature = ''
+          continue
+        }
+        this.openModals.set(key, undefined)
+      }
       if (contribution.slot === 'menu-page' && this.selectedMenuPage !== key) continue
       const mount = this.mounts.get(key)
 
@@ -267,12 +279,12 @@ export class DesktopPluginUiController {
     }
   }
 
-  async open(pluginId: string, viewId: string): Promise<void> {
+  async open(pluginId: string, viewId: string, canMount?: () => boolean): Promise<void> {
     const key = `${pluginId}:${viewId}`
     const existing = this.mounts.get(key)
     const previous = this.root.ownerDocument.activeElement
     if (!existing && previous instanceof HTMLElement) this.modalReturnFocus.set(key, previous)
-    this.openModals.add(key)
+    this.openModals.set(key, existing ? undefined : canMount)
     // Explicitly reopening an existing view may focus it now, never after an await.
     existing?.container.focus()
     await this.sync(this.documentId)
@@ -286,6 +298,8 @@ export class DesktopPluginUiController {
 
     if (mount) {
       await this.disposeMount(key, mount)
+    } else {
+      this.modalReturnFocus.delete(key)
     }
   }
 
