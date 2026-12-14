@@ -105,7 +105,7 @@ python3 -I -B scripts/release/private_webkit.py build-probe \
 ```
 
 3. 独立保留输出中的 `probeSHA256`、`probeBuildSHA256`、`probe-compile.log` 和 `probe-output/probe-build.json`。记录包括编译器、C 文件、生成头、私有头文件、链接参数和同次运行库身份。该记录没有签名权，也不会修改原始六项输入或给自己授信。
-4. 在后续打包交接目录将同次原始输入和 `probe-output/probe` 放在一起，探针名为 `probe`，保留执行权限。由独立交接在原六项之上另加 `probe` 字段，保存这个七项 JSON 及其独立摘要。使用前述正式 `build` 命令和新的外部输出目录。正式包入口仍要求完整探针摘要，并要求 ELF 内的目标提交、install.json 摘要和探针源码摘要与本次一致。探针单独交给取证客机，不放入用户 deb，不改变已冻结的 binding 格式。
+4. 在后续打包交接目录将同次原始输入和 `probe-output/probe` 放在一起，探针名为 `probe`，保留执行权限。只读输入目录也可用下文 `--probe-file` 直接引用该文件。由独立交接在原六项之上另加 `probe` 字段，保存这个七项 JSON 及其独立摘要。使用前述正式 `build` 命令和新的外部输出目录。正式包入口仍要求完整探针摘要，并要求 ELF 内的目标提交、install.json 摘要和探针源码摘要与本次一致。探针单独交给取证客机，不放入用户 deb，不改变已冻结的 binding 格式。
 
 ### 三个引擎对照的协同入口
 
@@ -126,3 +126,46 @@ python3 -I -B scripts/release/private-webkit-probe/capture.py \
 | PRINTED | 原生打印成功回调已写入 result.pdf 和 ui-proof。再次采样原进程与子进程，保持二者存活，调用原 seal 后才发 QUIT |
 
 每项保留控制事件、stderr、打印前后映射以及原会话文件。打印失败后即使又收到 finished 也不会生成成功记录。发生异常时保留整个现场，不复写结果，不跨会话补文件。只有三个引擎用例完成并复核同一安装后，才会生成 `engine-captures.json`。它不评定 PDF 或 P7。原 `evaluate.py` 仍然需要同会话中全部九项真实结果。
+
+## 从已经完成的阶段继续
+
+这里的入口不会恢复中断的 Ninja 任务、签名核验或单项打印。仍需取得针对最终合入提交的有效输入，在原整库准入内完成同一次联合构建。不能把旧签名移到新提交、重新写一份 live-recheck 来延长窗口，也不能用不同提交的系统包或未封存的零散文件创建断点。
+
+### 应用壳完成后交给组包机
+
+`build-probe` 完成后，使用独立保留的七项 pins 文件及其摘要。若联合产物目录是只读的，`--probe-file` 可直接指向已经交接的 `probe-output/probe`。探针仍需与七项 pins、目标源码及安装身份完全一致。下列命令在受信任的同一提交运行。
+
+```sh
+python3 -I -B scripts/release/private_webkit.py build \
+  --sha "$sha" --engine "$engine" --original-checks "$original" --inputs "$inputs" \
+  --pins "$pins" --pins-sha "$pins_sha" --probe-file "$probe" \
+  --out "$stage" --stop-after-shell
+```
+
+将终端给出的 `shellCheckpointSHA256` 独立留存。正常完整构建也会在应用壳成功后向 stderr 写出 `private-shell-checkpoint-sha256=`，供组包中断时恢复。只交接 `$stage/shell-checkpoint/` 内的 `checkpoint.json` 和 `unassembled.deb` 两个普通文件，连同另行移交的同次正式输入。原机用硬链接避免复制 Tauri 产物。接收机上的该目录记作 `$shell_checkpoint`。不要交接 cargo-target、旧 deliverable、签名文件或旧 PDF 结果。中间壳不可安装或交付用户。
+
+```sh
+python3 -I -B scripts/release/private_webkit.py build \
+  --sha "$sha" --engine "$engine" --original-checks "$original" --inputs "$inputs" \
+  --pins "$pins" --pins-sha "$pins_sha" --probe-file "$probe" --out "$new_output" \
+  --resume-shell "$shell_checkpoint" --checkpoint-sha "$shell_checkpoint_sha"
+```
+
+`$new_output` 必须是检出外的新目录。恢复只跳过 Node/Tauri 应用编译。接收原料、生成或恢复断点和输出候选时，从同一 install.json 摘要重新绑定 SDK、源码、上游签名者和截止时间。SDK 核验时间、源码时间、安装完成时间和当前时间必须依次不减，当前时间严格早于原截止。不要从收到的断点目录自行计算信任值。断点的独立摘要、七项输入或联合产物有一项不符就停止，不自动退回到其他包或系统引擎。
+
+组包前先复制并核实唯一中间壳，再按原入口重新求依赖、生成 deb、执行原九项绑定并写入新的 schema 3 清单。候选仍为未签名、未发布和未安装状态。之后必须取得针对新字节的正式签名，在合规的可丢弃桌面按同一候选安装。不得从摘要、断点或编译回执推断发布签名已经存在。
+
+### 已安装候选的引擎取证
+
+首次按前述 `capture.py` 命令运行。可加 `--stop-after engine-links` 或 `--stop-after engine-no-links` 指定在完整用例后暂停。每项在原始 seal 成功、探针正常退出和日志关闭后记录 `engine-checkpoint <模式> <SHA-256>`。把最后一项的摘要保存到独立交接记录。干净断点可以按下列命令继续。
+
+```sh
+python3 -I -B scripts/release/private-webkit-probe/capture.py \
+  --directory "$d" --sha "$sha" --manifest-sha "$manifest_sha" --identity-sha "$identity_sha" \
+  --session "$session" --probe "$probe" --out "$engine_observations" \
+  --resume-sha "$last_engine_checkpoint_sha"
+```
+
+与应用壳交接不同，取证必须在原客机、同一次启动、同一普通用户和原安装目录中继续。保留原 `session`、`engine_observations` 和探针路径，不重新执行 prepare。入口对原会话加排他锁，再执行原安装核对。仅接受连续完成的用例，每项绑定上一条的摘要、初始安装、会话目录身份、启动 ID、应用和引擎文件身份、原始用例文件及观测日志。只对剩余用例启动探针。全部完成后仍由原判定器评估同会话九项输出。
+
+如果在用例中途停止、残留临时目录、旧记录缺独立摘要、重启、重装或换包，保留现场并从新的完整会话开始。不能删掉半项、重新 seal 旧 PDF、跨机器拼接或补造断点。

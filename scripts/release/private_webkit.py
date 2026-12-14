@@ -31,6 +31,7 @@ HELPERS = {"web": "WebKitWebProcess", "network": "WebKitNetworkProcess",
            "gpu": "WebKitGPUProcess", "bundle": "libwebkit2gtkinjectedbundle.so",
            "pc": "webkit2gtk-4.1.pc", "typelib": "WebKit2-4.1.typelib"}
 UPSTREAM = "de57254e61b024d60f2a17455c7bcee50722a118f2b623afa0ad42ad1d2c0b6d"
+UPSTREAM_SIGNER = "5AA3BC334FD7E3369E7C77B291C559DBE4C9123B"
 JOINT = "891f28ada6f13fa37d9f165e7a0b2c6bb5d40dcb563a55b9cdf417c3f382c403"
 ARCHIVE = "webkitgtk-2544-ime-pdf-private-install.zip"
 PINS = {
@@ -166,17 +167,31 @@ def commit(value):
     return value
 
 
-def fresh(proof, profile):
-    live = read(proof / "live-recheck.json")
-    now = datetime.now(timezone.utc)
-    need(live["profile"] == profile and datetime.fromisoformat(live["utc"]) <= now
-         < datetime.fromisoformat(live["earliestDeadline"]), "stale or mismatched signed SDK")
+def receipt_time(value):
+    need(isinstance(value, str), "missing engine timestamp")
+    stamp = datetime.fromisoformat(value)
+    need(stamp.utcoffset() is not None, "engine timestamp lacks a timezone")
+    return stamp
+
+
+def fresh(proof, pins):
+    # Reopen the same pinned chain at each packaging boundary. A newly written
+    # live recheck must not extend the lifetime of an earlier installation.
+    install = checked_json(proof / "install.json", pins["install.json"])
+    live = checked_json(proof / "live-recheck.json", install["sdk"])
+    target = checked_json(proof / "target-inputs.json", install["target"])
+    need(live["profile"] == pins["sdkProfile"] and target["sdkRecheck"] == install["sdk"]
+         and target["source"] == install["source"] == UPSTREAM and target["signedBy"] == UPSTREAM_SIGNER
+         and target["deadline"] == live["earliestDeadline"], "mismatched engine receipts")
+    need(receipt_time(live.get("utc")) <= receipt_time(target.get("utc"))
+         <= receipt_time(install.get("completedUtc")) <= datetime.now(timezone.utc)
+         < receipt_time(live.get("earliestDeadline")), "stale or out-of-order engine receipts")
+    return install
 
 
 def unpack_engine(inputs, proof, pins, order):
-    for key in ("artifacts.json", "install_manifest.txt"):
-        check(inputs / key, pins[key])
-    artifacts = read(inputs / "artifacts.json")
+    check(inputs / "install_manifest.txt", pins["install_manifest.txt"])
+    artifacts = checked_json(inputs / "artifacts.json", pins["artifacts.json"])
     need(set(artifacts) == {"joint-runtime.tar.gz", "compile-proof.zip"}, "incomplete artifacts")
     for name, record in artifacts.items():
         path = inputs / name
@@ -189,15 +204,12 @@ def unpack_engine(inputs, proof, pins, order):
         for item in archive.infolist():
             need(0 < item.file_size <= 32 * 1024**2, "invalid proof member")
             (proof / item.filename).write_bytes(archive.read(item))
-    check(proof / "install.json", pins["install.json"])
-    fresh(proof, pins["sdkProfile"])
-    install = read(proof / "install.json")
+    install = fresh(proof, pins)
     joint = read(proof / "joint-source.json")
     need(install["variant"] == "joint" and install["prefix"] == "/" + PREFIX
          and install["source"] == UPSTREAM and joint["zip"] == JOINT and joint["order"] == order
          and install["patches"] == [h for _, h in order], "wrong joint engine")
-    for field, name in (("target", "target-inputs.json"), ("sdk", "live-recheck.json"),
-                        ("trace", "trace-receipt.json"), ("log", "engine-build.log"),
+    for field, name in (("trace", "trace-receipt.json"), ("log", "engine-build.log"),
                         ("install", "private-install.log")):
         check(proof / name, install[field])
     trace = read(proof / "trace-receipt.json")
@@ -603,12 +615,17 @@ def probe_linkage(path, identity):
     need(identity.encode("ascii") in path.read_bytes(), "foreign engine probe")
 
 
-def compile_probe(args, sdk, base, files, pins, fixtures):
-    def git(*parts):
-        return subprocess.check_output(["git", *parts], cwd=ROOT, env=tools_env())
+def git(*parts):
+    return subprocess.check_output(["git", *parts], cwd=ROOT, env=tools_env())
 
-    need(git("rev-parse", "HEAD").decode().strip() == args.sha and not git("status", "--porcelain"),
+
+def clean_checkout(sha):
+    need(git("rev-parse", "HEAD").decode().strip() == sha and not git("status", "--porcelain"),
          "clean checkout of the target application required")
+
+
+def compile_probe(args, sdk, base, files, pins, fixtures):
+    clean_checkout(args.sha)
     source = git("show", args.sha + ":" + PROBE_SOURCE)
     c_sha = hashlib.sha256(source).hexdigest()
     check(ROOT / PROBE_SOURCE, c_sha)
@@ -676,7 +693,7 @@ def build_probe(args):
             check(args.inputs / safe(name), artifact["sha256"])
         for name in ("progress.json", "install_manifest.txt"):
             check(args.inputs / name, pins[name])
-        fresh(proof, pins["sdkProfile"])
+        fresh(proof, pins)
         pending = args.out / "pending"
         (base / "probe").rename(pending / "probe")
         write(pending / "probe-build.json", record)
@@ -700,7 +717,7 @@ def joint_inputs(args, *, with_probe):
     need(set(pins) == required and pins["sourceSha"] == args.sha
          and all(re.fullmatch("[0-9a-f]{64}", v) for k, v in pins.items() if k != "sourceSha"), "pins")
     if with_probe:
-        check(args.inputs / "probe", pins["probe"])
+        check(args.probe_file, pins["probe"])
     progress = checked_json(args.inputs / "progress.json", pins["progress.json"])
     need(progress["targetApplication"] == args.sha and progress["joint"] == JOINT
          and progress["exitCode"] == 0 and progress["failure"] is None
@@ -719,32 +736,117 @@ def joint_inputs(args, *, with_probe):
     return pins, binder, proof, install
 
 
+def recheck_build_inputs(args, proof, pins):
+    # A checkpoint may skip the Tauri invocation only. Reopen the signed
+    # installation chain at each boundary, never extend its original deadline.
+    check(args.pins, args.pins_sha)
+    check(args.probe_file, pins["probe"])
+    for name in ("progress.json", "install_manifest.txt"):
+        check(args.inputs / name, pins[name])
+    artifacts = checked_json(args.inputs / "artifacts.json", pins["artifacts.json"])
+    for name in ("joint-runtime.tar.gz", "compile-proof.zip"):
+        check(args.inputs / name, artifacts[name]["sha256"])
+    fresh(proof, pins)
+
+
+def shell_binding(args, pins, proof):
+    install = fresh(proof, pins)
+    target = checked_json(proof / "target-inputs.json", install["target"])
+    return {"format": "milkup-linux-private-shell-v1", "sourceSha": args.sha,
+            "pinsSHA256": args.pins_sha, "installSHA256": pins["install.json"],
+            "probeSHA256": pins["probe"], "sdkProfile": pins["sdkProfile"],
+            "joint": JOINT, "sourceArchive": UPSTREAM, "sdkReceipt": install["sdk"],
+            "targetReceipt": install["target"], "deadline": target["deadline"],
+            "architecture": "x86_64", "signed": False, "installable": False}
+
+
+def save_shell(args, pins, proof, shell):
+    # cargo-target and the overlay stay on the build machine. Emit a separate
+    # record only after the private shell command has returned successfully.
+    recheck_build_inputs(args, proof, pins)
+    path = shell / "unassembled.deb"
+    size = path.stat().st_size
+    need(0 < size <= 512 * 1024**2, "invalid private shell size")
+    entry = {"bytes": size, "sha256": digest(path)}
+    record = {"binding": shell_binding(args, pins, proof), "shell": entry}
+    pending = args.out / "pending-shell-checkpoint"
+    pending.mkdir()
+    os.link(path, pending / "unassembled.deb", follow_symlinks=False)
+    write(pending / "checkpoint.json", record)
+    checkpoint = args.out / "shell-checkpoint"
+    pin = digest(pending / "checkpoint.json")
+    fresh(proof, pins)
+    pending.rename(checkpoint)
+    print("private-shell-checkpoint-sha256=" + pin, file=sys.stderr, flush=True)
+    return checkpoint, pin
+
+
+def restore_shell(args, pins, proof, shell, expected, base):
+    need(shell.resolve(strict=True) == shell and
+         {p.name for p in shell.iterdir()} == {"checkpoint.json", "unassembled.deb"},
+         "expected only the two private shell checkpoint files")
+    record = checked_json(shell / "checkpoint.json", expected)
+    need(set(record) == {"binding", "shell"} and record["binding"] == shell_binding(args, pins, proof)
+         and record["binding"]["signed"] is False and record["binding"]["installable"] is False,
+         "foreign or expired private shell checkpoint")
+    row = record["shell"]
+    need(set(row) == {"bytes", "sha256"} and type(row["bytes"]) is int
+         and 0 < row["bytes"] <= 512 * 1024**2, "invalid shell checkpoint size")
+    # Copy only the pinned bytes to a private scratch file. Never raw-extract
+    # a caller-supplied path, or reuse any old manifests, signatures or bindings.
+    src = shell / "unassembled.deb"
+    need(src.is_file() and not src.is_symlink(), "expected regular shell")
+    copy = base / "verified-shell.deb"
+    with src.open("rb") as reader, copy.open("xb") as writer:
+        need(os.fstat(reader.fileno()).st_size == row["bytes"], "wrong shell size")
+        remaining = row["bytes"]
+        while remaining:
+            block = reader.read(min(remaining, 1024**2))
+            need(block, "short shell")
+            remaining -= len(block)
+            writer.write(block)
+        need(not reader.read(1), "extra shell data")
+    check(copy, row["sha256"])
+    fresh(proof, pins)
+    return copy
+
+
 def build(args):
+    need((args.resume_shell is None) == (args.checkpoint_sha is None),
+         "--resume-shell and --checkpoint-sha must be supplied together")
+    args.probe_file = args.probe_file or args.inputs / "probe"
     pins, binder, proof, install = joint_inputs(args, with_probe=True)
+    clean_checkout(args.sha)
     pending = args.out / "pending"
     identity = probe_identity(args.sha, pins["install.json"], digest(ROOT / PROBE_SOURCE))
-    probe_linkage(args.inputs / "probe", identity)
+    probe_linkage(args.probe_file, identity)
     version = read(ROOT / "package.json")["version"]
-    shell = args.out / "shell"
+    shell = args.resume_shell or args.out / "shell"
     deb = pending / f"milkup-{version}-linux-deb-private-{args.sha[:12]}.deb"
     with tempfile.TemporaryDirectory(dir=args.out) as tmp:
         base = Path(tmp)
         sdk = base / "sdk"
         extract_runtime(args.inputs / "joint-runtime.tar.gz", args.inputs / "install_manifest.txt", sdk)
         roles(sdk, install)
-        env = private_build_env(sdk, base / "pkgconfig", pins["install.json"])
-        subprocess.run(["node", "scripts/release/build-candidate.mjs", "linux-private-shell", shell, args.sha],
-                       check=True, cwd=ROOT, env=env)
-        fresh(proof, pins["sdkProfile"])
-        rows, files, deps = assemble(shell / "unassembled.deb", sdk, install, pins["install.json"],
-                                     version, base, deb)
+        if args.resume_shell is None:
+            env = private_build_env(sdk, base / "pkgconfig", pins["install.json"])
+            subprocess.run(["node", "scripts/release/build-candidate.mjs", "linux-private-shell", shell,
+                            args.sha], check=True, cwd=ROOT, env=env)
+            shell, checkpoint_sha = save_shell(args, pins, proof, shell)
+            if args.stop_after_shell:
+                return {"shellCheckpointSHA256": checkpoint_sha, "signed": False,
+                        "installerCreated": False, "nativePdfTested": False}
+        else:
+            checkpoint_sha = args.checkpoint_sha
+        verified = restore_shell(args, pins, proof, shell, checkpoint_sha, base)
+        rows, files, deps = assemble(verified, sdk, install, pins["install.json"], version, base, deb)
     package_sha = digest(deb)
     # The unchanged binder validates the full build and both halves of the
     # same deb. A separate QA runtime or the historical 0ac package cannot pass.
     subprocess.run([sys.executable, "-I", "-B", binder / "bind-nine.py", "--commit", args.sha,
                     "--build", proof, "--install-sha", pins["install.json"], "--package", deb,
                     "--package-sha", package_sha, "--app-elf-sha", rows[APP]["sha256"],
-                    "--probe", args.inputs / "probe", "--probe-sha", pins["probe"],
+                    "--probe", args.probe_file, "--probe-sha", pins["probe"],
                     "--out", pending / "bound"], check=True, env=tools_env())
     write(pending / "payload.json", rows)
     binding = {p.relative_to(pending / "bound").as_posix(): digest(p)
@@ -760,12 +862,11 @@ def build(args):
     write(pending / "manifest.json", receipt)
     manifest = digest(pending / "manifest.json")
     verify(pending, args.sha, manifest)
-    check(args.inputs / "joint-runtime.tar.gz", read(args.inputs / "artifacts.json")["joint-runtime.tar.gz"]["sha256"])
-    for name in ("artifacts.json", "progress.json", "install_manifest.txt", "probe"):
-        check(args.inputs / name, pins[name])
-    fresh(proof, pins["sdkProfile"])
+    clean_checkout(args.sha)
+    recheck_build_inputs(args, proof, pins)
     pending.rename(args.out / "deliverable")
-    return {"manifestSHA256": manifest, "installer": package_sha, "nativePdfTested": False}
+    return {"manifestSHA256": manifest, "installer": package_sha, "nativePdfTested": False,
+            "shellCheckpointSHA256": checkpoint_sha, "resumedShell": args.resume_shell is not None}
 
 
 def main():
@@ -774,12 +875,21 @@ def main():
     source = commands.add_parser("check-source")
     source.add_argument("--engine", type=Path, required=True)
     source.add_argument("--original-checks", type=Path, required=True)
+    def absolute_path(value):
+        return Path(value).absolute()
+
     for command in ("build-probe", "build"):
         package = commands.add_parser(command)
         for key in ("inputs", "engine", "out", "pins", "original-checks"):
-            package.add_argument("--" + key, type=lambda p: Path(p).absolute(), required=True)
+            package.add_argument("--" + key, type=absolute_path, required=True)
         package.add_argument("--pins-sha", required=True)
         package.add_argument("--sha", required=True)
+        if command == "build":
+            package.add_argument("--probe-file", type=absolute_path)
+            stage = package.add_mutually_exclusive_group()
+            stage.add_argument("--stop-after-shell", action="store_true")
+            stage.add_argument("--resume-shell", type=absolute_path)
+            package.add_argument("--checkpoint-sha")
     check_deb = commands.add_parser("verify")
     check_deb.add_argument("--directory", type=Path, required=True)
     check_deb.add_argument("--sha", required=True)

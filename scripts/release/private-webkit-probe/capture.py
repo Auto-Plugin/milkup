@@ -5,6 +5,7 @@ ordinary-user graphical session with no network, and externally recorded pins.
 This does not install software, prepare a session, or evaluate any output.
 """
 import argparse
+import fcntl
 import importlib.util
 import os
 from pathlib import Path
@@ -131,12 +132,123 @@ def drive(args, mode, files, stamps, package, binding):
                     proc.wait()
 
 
+SESSION_FILES = {"case.json", "input.html", "begin.json", "mapped.json",
+                 "result.pdf", "ui-proof", "result.json"}
+OBSERVATIONS = {"before.json", "after.json", "control.log", "stderr.log"}
+
+
+def content(directory, names):
+    need(directory.resolve(strict=True) == directory and
+         {p.name for p in directory.iterdir()} == names, "unexpected case contents")
+    return {name: pkg.digest(directory / name) for name in sorted(names)}
+
+
+def completed_case(args, mode):
+    case, out = args.session / mode, args.out / mode
+    session_files = content(case, SESSION_FILES)
+    observations = content(out, OBSERVATIONS)
+    mapped = pkg.checked_json(case / "mapped.json", session_files["mapped.json"])
+    end = pkg.checked_json(case / "result.json", session_files["result.json"])
+    need(end["mode"] == mode and end["buildSHA256"] == args.identity_sha
+         and end["pdfSHA256"] == session_files["result.pdf"]
+         and end["uiProofSHA256"] == session_files["ui-proof"]
+         and end["fixtureSHA256"] == session_files["input.html"], "inconsistent sealed output")
+    capture = {"pid": mapped["owner"]["pid"], "web": mapped["renderer"]["pid"],
+               "beforeSHA256": observations["before.json"], "afterSHA256": observations["after.json"],
+               "resultSHA256": session_files["result.json"]}
+    return {"capture": capture, "sessionFiles": session_files, "observations": observations}
+
+
+def session_binding(args, first, stamps):
+    def location(path):
+        info = path.stat()
+        return [str(path), info.st_dev, info.st_ino]
+
+    return {"format": "milkup-engine-session-v1", "installation": first,
+            "boot": (PROC / "sys/kernel/random/boot_id").read_text().strip(),
+            "uid": os.getuid(), "session": location(args.session), "observations": location(args.out),
+            "sessionSHA256": pkg.digest(args.session / "session.json"),
+            "initialSHA256": pkg.digest(args.out / "installed-before.json"),
+            "probe": str(args.probe), "executableStamps": {k: list(v) for k, v in stamps.items()}}
+
+
+def checkpoint_name(index):
+    return f"checkpoint-{index:02d}.json"
+
+
+def resume_prefix(args, context):
+    # Each link binds the previous receipt's exact bytes. The caller supplies
+    # the head digest from the original capture log, never from this directory.
+    if args.resume_sha is None:
+        return {}, None
+    entries = {p.name for p in args.out.iterdir()}
+    count = sum(checkpoint_name(i) in entries for i in range(1, len(MODES) + 1))
+    need(count > 0 and entries == {"installed-before.json", *MODES[:count],
+                                   *(checkpoint_name(i) for i in range(1, count + 1))},
+         "incomplete, dirty or already finalized capture directory")
+    records = {}
+    previous = None
+    for i, mode in enumerate(MODES[:count], 1):
+        path = args.out / checkpoint_name(i)
+        current = args.resume_sha if i == count else pkg.digest(path)
+        record = pkg.checked_json(path, current)
+        item = completed_case(args, mode)
+        need(record == {"context": context, "previousSHA256": previous, "mode": mode,
+                        "sealed": item}, "foreign session, changed evidence or broken prefix")
+        records[mode] = item
+        previous = current
+    return records, previous
+
+
+def capture_cases(args, first, session, files, stamps, package, binding):
+    context = session_binding(args, first, stamps)
+    records, previous = resume_prefix(args, context)
+    if args.stop_after:
+        need(MODES.index(args.stop_after) >= len(records), "requested case already sealed")
+    remaining = MODES[len(records):]
+    for mode in remaining:
+        content(args.session / mode, {"case.json", "input.html"})
+
+    for mode in remaining:
+        result = drive(args, mode, files, stamps, package, binding)
+        # drive returns only after the original seal, successful process exit
+        # and closed observation logs. Never reopen a completed case for writing.
+        item = completed_case(args, mode)
+        need(result == item["capture"] and session_binding(args, first, stamps) == context,
+             "session changed during capture")
+        record = {"context": context, "previousSHA256": previous, "mode": mode, "sealed": item}
+        target = args.out / checkpoint_name(len(records) + 1)
+        temporary = args.out / ".pending-checkpoint"
+        pkg.write(temporary, record)
+        os.link(temporary, target)
+        temporary.unlink()
+        previous = pkg.digest(target)
+        records[mode] = item
+        print(f"engine-checkpoint {mode} {previous}", flush=True)
+        if args.stop_after == mode:
+            return
+
+    last = pkg.verify(args.directory, args.sha, args.manifest_sha, installed=True)
+    need(last == first and pkg.read(args.session / "session.json") == session
+         and session_binding(args, first, stamps) == context, "session changed")
+    for mode in MODES:
+        need(completed_case(args, mode) == records[mode], "changed sealed evidence")
+    pkg.write(args.out / "installed-after.json", last)
+    pkg.write(args.out / "engine-captures.json", {
+        "scope": "three engine captures only", "session": session, "sourceSha": args.sha,
+        "manifestSHA256": args.manifest_sha, "packageSHA256": first["deb"],
+        "captures": {mode: item["capture"] for mode, item in records.items()},
+        "checkpointSHA256": previous, "nineCasesEvaluated": False, "applicationCasesRunByThisTool": False})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("session", "directory", "out", "probe"):
         parser.add_argument("--" + key, type=lambda s: Path(s).absolute(), required=True)
     for key in ("sha", "manifest-sha", "identity-sha"):
         parser.add_argument("--" + key, required=True)
+    parser.add_argument("--resume-sha", help="independently recorded SHA-256 of the last complete case")
+    parser.add_argument("--stop-after", choices=MODES[:-1], help="pause after a complete sealed case")
     args = parser.parse_args()
     need(sys.flags.isolated and sys.dont_write_bytecode, "run python3 -I -B")
     need(sys.platform == "linux" and os.getuid() == os.geteuid() != 0 and platform.machine() == "x86_64",
@@ -155,9 +267,23 @@ def main():
     need(not any(args.out.resolve().is_relative_to(p.resolve()) for p in (args.session, args.directory, ROOT)),
          "store observations outside the session, package and checkout")
     os.umask(0o077)
-    args.out.mkdir()
+    fd = os.open(args.session, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        capture_session(args)
+    finally:
+        os.close(fd)
+
+
+def capture_session(args):
+    need(args.out.resolve() == args.out, "real observation path required")
     first = pkg.verify(args.directory, args.sha, args.manifest_sha, installed=True)
-    pkg.write(args.out / "installed-before.json", first)
+    if args.resume_sha is None:
+        args.out.mkdir()
+        pkg.write(args.out / "installed-before.json", first)
+    else:
+        need(args.out.is_dir() and args.out.stat().st_uid == os.getuid() and
+             pkg.read(args.out / "installed-before.json") == first, "different initial installation")
     manifest = pkg.checked_json(args.directory / "manifest.json", args.manifest_sha)
     identity = pkg.checked_json(args.directory / "bound/identity.json", args.identity_sha)
     session = pkg.read(args.session / "session.json")
@@ -165,8 +291,7 @@ def main():
          and identity["contractSHA256"] == session["contractSHA256"], "mixed package or session")
     for mode in MODES:
         case = args.session / mode
-        need(case.resolve(strict=True) == case and {p.name for p in case.iterdir()} ==
-             {"input.html", "case.json"}, "engine case already started or not prepared")
+        need(case.resolve(strict=True) == case, "invalid engine case path")
         cfg = pkg.read(case / "case.json")
         need(cfg["mode"] == mode and cfg["session"] == session["id"] and cfg["input"] == "input.html"
              and cfg["buildSHA256"] == args.identity_sha, "wrong case")
@@ -180,14 +305,7 @@ def main():
     need(info.st_uid in (0, os.getuid()) and not info.st_mode & 0o6022, "unprotected probe")
     stamps["probe"] = maps.stamp(info)
     package = args.directory / manifest["installer"]["name"]
-    records = {mode: drive(args, mode, files, stamps, package, manifest["binding"]) for mode in MODES}
-    last = pkg.verify(args.directory, args.sha, args.manifest_sha, installed=True)
-    pkg.write(args.out / "installed-after.json", last)
-    need(last == first and pkg.read(args.session / "session.json") == session, "session changed")
-    pkg.write(args.out / "engine-captures.json", {
-        "scope": "three engine captures only", "session": session, "sourceSha": args.sha,
-        "manifestSHA256": args.manifest_sha, "packageSHA256": first["deb"], "captures": records,
-        "nineCasesEvaluated": False, "applicationCasesRunByThisTool": False})
+    capture_cases(args, first, session, files, stamps, package, manifest["binding"])
 
 
 if __name__ == "__main__":

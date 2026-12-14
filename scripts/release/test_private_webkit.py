@@ -1,5 +1,7 @@
 """Small synthetic ELF/deb tests. No engine build, package installation or PDF verdict."""
+from datetime import datetime, timezone
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -9,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -23,13 +26,136 @@ class ContractTest(unittest.TestCase):
                 pkg.commit(invalid)
         self.assertEqual(pkg.commit("b"*40), "b"*40)
 
+    def engine_receipts(self, root, *, sdk=None, target=None, install=None):
+        live = {"profile": "a"*64, "utc": "2030-01-01T00:00:00+00:00",
+                "earliestDeadline": "2030-01-02T00:00:00+00:00", **(sdk or {})}
+        pkg.write(root / "live-recheck.json", live)
+        digest = pkg.digest(root / "live-recheck.json")
+        source = {"source": pkg.UPSTREAM, "signedBy": pkg.UPSTREAM_SIGNER, "sdkRecheck": digest,
+                  "utc": "2030-01-01T00:01:00+00:00", "deadline": live["earliestDeadline"], **(target or {})}
+        pkg.write(root / "target-inputs.json", source)
+        pkg.write(root / "install.json", {"source": pkg.UPSTREAM, "sdk": digest,
+                  "target": pkg.digest(root / "target-inputs.json"),
+                  "completedUtc": "2030-01-01T00:02:00+00:00", **(install or {})})
+        return {"sdkProfile": "a"*64, "install.json": pkg.digest(root / "install.json")}
+
     def test_stale_inputs(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pkg, "datetime", wraps=datetime) as clock:
             root = Path(tmp)
-            pkg.write(root / "live-recheck.json", {"profile": "p", "utc": "2000-01-01T00:00:00+00:00",
-                                                   "earliestDeadline": "2000-01-02T00:00:00+00:00"})
+            pins = self.engine_receipts(root)
+            clock.now.return_value = datetime(2030, 1, 1, 0, 2, tzinfo=timezone.utc)
+            self.assertEqual(pkg.fresh(root, pins)["source"], pkg.UPSTREAM)
+            for day in (2, 3):
+                clock.now.return_value = datetime(2030, 1, day, tzinfo=timezone.utc)
+                with self.assertRaisesRegex(ValueError, "stale"):
+                    pkg.fresh(root, pins)
+
+    def test_mismatched_worker_receipts_with_consistent_hashes(self):
+        cases = [
+            ("sdk", "profile", "b"*64),
+            ("target", "source", "c"*64),
+            ("target", "signedBy", "A"*40),
+            ("target", "sdkRecheck", "d"*64),
+            ("target", "deadline", "2030-01-03T00:00:00+00:00"),
+            ("target", "utc", "2029-12-31T23:59:59+00:00"),
+            ("install", "completedUtc", "2030-01-01T00:00:01+00:00"),
+            ("install", "completedUtc", "2030-01-01T12:00:01+00:00"),
+            ("install", "completedUtc", "2030-01-01T00:02:00"),
+            ("install", "completedUtc", None),
+        ]
+        with mock.patch.object(pkg, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2030, 1, 1, 12, tzinfo=timezone.utc)
+            for part, key, value in cases:
+                with self.subTest(part=part, key=key, value=value), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    pins = self.engine_receipts(root, **{part: {key: value}})
+                    with self.assertRaises(ValueError):
+                        pkg.fresh(root, pins)
+
+    def test_recheck_cannot_refresh_a_pinned_install(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pkg, "datetime", wraps=datetime) as clock:
+            root = Path(tmp)
+            pins = self.engine_receipts(root)
+            clock.now.return_value = datetime(2030, 1, 1, 12, tzinfo=timezone.utc)
+            pkg.fresh(root, pins)
+            path = root / "live-recheck.json"
+            live = pkg.read(path)
+            live["earliestDeadline"] = "2031-01-01T00:00:00+00:00"
+            path.write_text(json.dumps(live), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "wrong SHA-256 for live-recheck"):
+                pkg.fresh(root, pins)
+
+    def test_shell_resume_requires_exact_external_record_and_original_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pkg, "datetime", wraps=datetime) as clock:
+            root = Path(tmp).resolve()
+            clock.now.return_value = datetime(2030, 1, 1, 0, 3, tzinfo=timezone.utc)
+            pins = {**self.engine_receipts(root), "probe": "d"*64}
+            args = SimpleNamespace(sha="b"*40, pins_sha="c"*64)
+            shell = root / "checkpoint"
+            shell.mkdir()
+            stage = shell / "unassembled.deb"
+            stage.write_bytes(b"shell-bytes-only")
+            row = {"bytes": stage.stat().st_size, "sha256": pkg.digest(stage)}
+            path = shell / "checkpoint.json"
+            pkg.write(path, {"binding": pkg.shell_binding(args, pins, root), "shell": row})
+            expected = pkg.digest(path)
+
+            def restore(folder, pin=expected):
+                out = root / folder
+                out.mkdir()
+                return pkg.restore_shell(args, pins, root, shell, pin, out)
+
+            self.assertEqual(restore("original").read_bytes(), stage.read_bytes())
+            with self.assertRaises(ValueError):
+                restore("unpinned", "0"*64)
+            for field, value in (("sha", "a"*40), ("pins_sha", "e"*64)):
+                with mock.patch.object(args, field, value), self.assertRaises(ValueError):
+                    restore(field)
+            with mock.patch.dict(pins, probe="f"*64), self.assertRaises(ValueError):
+                restore("other-probe")
+            clock.now.return_value = datetime(2030, 1, 2, tzinfo=timezone.utc)
             with self.assertRaisesRegex(ValueError, "stale"):
-                pkg.fresh(root, "p")
+                restore("expired")
+            clock.now.return_value = datetime(2030, 1, 1, 0, 4, tzinfo=timezone.utc)
+            stage.write_bytes(b"shell-bytes-else")
+            with self.assertRaisesRegex(ValueError, "wrong SHA-256"):
+                restore("edited")
+            (shell / "leftover.sig").touch()
+            with self.assertRaisesRegex(ValueError, "only the two"):
+                restore("extra")
+
+    @unittest.skipUnless(sys.platform == "linux", "the capture driver uses Linux file locks")
+    def test_resume_prefix_rejects_another_boot_and_dirty_or_rewritten_history(self):
+        spec = importlib.util.spec_from_file_location(
+            "engine_driver", Path(pkg.__file__).parent / "private-webkit-probe/capture.py")
+        driver = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(driver)
+        # Exercise only the prefix state machine. No PDFs or native receipts.
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                driver, "completed_case", side_effect=lambda args, mode: {"name": mode}):
+            root = Path(tmp)
+            (root / "installed-before.json").touch()
+            ctx = {"boot": "one"}
+            tip = None
+            for index, mode in enumerate(driver.MODES[:2], 1):
+                (root / mode).mkdir()
+                path = root / driver.checkpoint_name(index)
+                pkg.write(path, {"context": ctx, "previousSHA256": tip, "mode": mode,
+                                 "sealed": {"name": mode}})
+                tip = pkg.digest(path)
+            args = SimpleNamespace(out=root, resume_sha=tip)
+            self.assertEqual(list(driver.resume_prefix(args, ctx)[0]), list(driver.MODES[:2]))
+            with self.assertRaises(ValueError):
+                driver.resume_prefix(args, {"boot": "two"})
+            with mock.patch.object(args, "resume_sha", "0"*64), self.assertRaises(ValueError):
+                driver.resume_prefix(args, ctx)
+            with (root / driver.checkpoint_name(1)).open("ab") as stream:
+                stream.write(b" ")
+            with self.assertRaises(ValueError):
+                driver.resume_prefix(args, ctx)
+            (root / driver.MODES[2]).mkdir()
+            with self.assertRaisesRegex(ValueError, "dirty"):
+                driver.resume_prefix(args, ctx)
 
     def test_reject_wrong_or_indirect_members(self):
         good = pkg.PREFIX + "/lib/a"
