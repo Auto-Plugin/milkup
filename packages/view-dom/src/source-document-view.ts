@@ -2148,12 +2148,13 @@ export class SourceDocumentView {
       case 'Home':
       case 'End':
         void this.trackVisibleEditTask(async () => {
+          const generation = this.documentGeneration
           await this.flushPendingVisibleEdit()
-          const documentId = this.currentSource.documentId
+          if (generation !== this.documentGeneration) return
           const line =
             this.findRenderedSourceLineAtPosition(this.cursorPosition) ??
             (await this.currentSource.lineAtPosition(this.cursorPosition))
-          if (this.destroyed || documentId !== this.currentSource.documentId) return
+          if (generation !== this.documentGeneration) return
           const previousPosition = this.cursorPosition
           const table = this.localTable()
           this.cursorPosition = table?.context.withinCell
@@ -2186,16 +2187,20 @@ export class SourceDocumentView {
   }
 
   private async movePage(direction: -1 | 1, extend: boolean): Promise<void> {
+    const generation = this.documentGeneration
     await this.flushPendingVisibleEdit()
+    if (generation !== this.documentGeneration) return
     const current =
       this.findRenderedSourceLineAtPosition(this.cursorPosition) ??
       (await this.currentSource.lineAtPosition(this.cursorPosition))
+    if (generation !== this.documentGeneration) return
     const height = this.getLineHeight()
     const delta =
       direction * Math.max(1, Math.floor((this.getViewportHeight() ?? height * 24) / height) - 1)
     const target = await this.readSourceLine(
       clamp(current.number + delta, 1, this.currentSource.lineCount),
     )
+    if (generation !== this.documentGeneration) return
     const geometry = this.scrollGeometry()
     const logicalTop = geometry.compressed
       ? geometry.toLogical(this.dom.scrollTop) - this.contentPadding().top
@@ -2224,6 +2229,7 @@ export class SourceDocumentView {
       )
       return
     }
+    const generation = this.documentGeneration
     const range = this.getSelectedRange()
     const current = this.cursorPosition
     const previous = current
@@ -2272,6 +2278,7 @@ export class SourceDocumentView {
       }
     }
 
+    if (generation !== this.documentGeneration) return
     if (next === current && (extend || range.from === range.to)) {
       return
     }
@@ -2283,10 +2290,12 @@ export class SourceDocumentView {
     }
 
     await this.ensureCursorRendered(targetLineNumber)
+    if (generation !== this.documentGeneration) return
     await this.renderLiveSyntaxAroundPositions(previous, next)
+    if (generation !== this.documentGeneration) return
     this.renderSelection()
     this.renderCursor()
-    this.inputDOM.focus({ preventScroll: true })
+    this.focusInputFromContainer()
   }
 
   private async moveCursorVertically(
@@ -2672,7 +2681,20 @@ export class SourceDocumentView {
       }
     }
 
-    if (focusInput) this.inputDOM.focus({ preventScroll: true })
+    if (focusInput) this.focusInputFromContainer()
+  }
+
+  // A queued keystroke may finish after focus has moved to search or another
+  // window. Only the keyboard-focusable editor container needs to hand off
+  // focus to its proxy. Finishing a write never brings focus back from outside.
+  private focusInputFromContainer(): void {
+    if (
+      !this.destroyed &&
+      !this.hasPendingComposition &&
+      this.ownerDocument.activeElement === this.dom &&
+      this.ownerDocument.hasFocus()
+    )
+      this.inputDOM.focus({ preventScroll: true })
   }
 
   private updateOptimisticSourceWindow(
