@@ -12,6 +12,7 @@ import os
 from pathlib import Path, PurePosixPath
 import platform
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -172,8 +173,8 @@ def fresh(proof, profile):
          < datetime.fromisoformat(live["earliestDeadline"]), "stale or mismatched signed SDK")
 
 
-def unpack(inputs, proof, pins, order):
-    for key in ("artifacts.json", "install_manifest.txt", "probe"):
+def unpack_engine(inputs, proof, pins, order):
+    for key in ("artifacts.json", "install_manifest.txt"):
         check(inputs / key, pins[key])
     artifacts = read(inputs / "artifacts.json")
     need(set(artifacts) == {"joint-runtime.tar.gz", "compile-proof.zip"}, "incomplete artifacts")
@@ -587,20 +588,120 @@ def check_runtime_inventory(root, rows):
     need(actual == files | (directories - {runtime}), "installed runtime inventory mismatch")
 
 
-def build(args):
+PROBE_SOURCE = "scripts/release/private-webkit-probe/probe.c"
+
+
+def probe_identity(source_sha, install_sha, c_sha):
+    return f"milkup-gtk-print-v1:{source_sha}:{install_sha}:{c_sha}"
+
+
+def probe_linkage(path, identity):
+    # The identity is a mix-up guard, not a signature. build still requires
+    # the independently pinned digest of the entire ELF.
+    need(path.stat().st_size <= 4 * 1024**2 and os.access(path, os.X_OK), "invalid probe executable")
+    dynamic(path, app=True)
+    need(identity.encode("ascii") in path.read_bytes(), "foreign engine probe")
+
+
+def compile_probe(args, sdk, base, files, pins, fixtures):
+    def git(*parts):
+        return subprocess.check_output(["git", *parts], cwd=ROOT, env=tools_env())
+
+    need(git("rev-parse", "HEAD").decode().strip() == args.sha and not git("status", "--porcelain"),
+         "clean checkout of the target application required")
+    source = git("show", args.sha + ":" + PROBE_SOURCE)
+    c_sha = hashlib.sha256(source).hexdigest()
+    check(ROOT / PROBE_SOURCE, c_sha)
+    identity = probe_identity(args.sha, pins["install.json"], c_sha)
+    (base / "probe.c").write_bytes(source)
+    defines = {"INSTALL_SHA": pins["install.json"], "PROBE_ID": identity,
+               "LINKS_SHA": fixtures["links.html"], "NO_LINKS_SHA": fixtures["no-links.html"],
+               "RADICAL_SHA": fixtures["radical.html"]}
+    header = "".join(f"#define {key} {json.dumps(value)}\n" for key, value in defines.items())
+    (base / "probe-identity.h").write_text(header, encoding="ascii")
+    pc = base / "pkgconfig"
+    private_build_env(sdk, pc, pins["install.json"])
+    env = {**tools_env(), "PKG_CONFIG_PATH": str(pc)}
+
+    def pkg(*opts):
+        return shlex.split(subprocess.check_output(["pkg-config", *opts], env=env, text=True))
+
+    # Pass both resolved DSOs explicitly; never let a system -lwebkit* satisfy
+    # the link. Only GTK and its normal platform dependencies use -l flags.
+    libraries = [sdk / PREFIX / files[key]["relative"] for key in SONAMES]
+    inc = sdk / PREFIX / "include/webkitgtk-4.1"
+    compiler = Path("/usr/bin/cc").resolve(strict=True)
+    command = [str(compiler), "-std=gnu11", "-O2", "-Wall", "-Wextra", "-fPIE", "-pie",
+               "-MD", "-MF", "probe.d", "-I" + str(inc),
+               *pkg("--cflags", "webkit2gtk-4.1", "javascriptcoregtk-4.1", "gtk+-3.0"),
+               "probe.c", "-Wl,--disable-new-dtags", "-Wl,-rpath,/" + LIB,
+               "-Wl,-rpath-link," + str(sdk / LIB), "-Wl,--no-as-needed", *map(str, libraries),
+               "-Wl,--as-needed", *pkg("--libs", "gtk+-3.0"), "-o", "probe"]
+    with (args.out / "probe-compile.log").open("xb") as log:
+        subprocess.run(command, cwd=base, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+    headers = (base / "probe.d").read_text().replace("\\\n", " ").split()
+    webkit_headers = {Path(h).resolve(strict=True) for h in headers if re.search(r"/webkitgtk-\d+\.\d+/", h)}
+    need((inc / "webkit2/webkit2.h").resolve(strict=True) in webkit_headers
+         and all(p.is_relative_to(inc) for p in webkit_headers), "non-private WebKit headers")
+    for key, library in zip(SONAMES, libraries, strict=True):
+        check(library, files[key]["sha256"])
+    binary = base / "probe"
+    probe_linkage(binary, identity)
+    binary.chmod(0o555)
+    return {"schema": 1, "sourceSha": args.sha, "sourceFile": PROBE_SOURCE, "sourceSHA256": c_sha,
+            "identity": identity, "enginePinsSHA256": args.pins_sha, "installSHA256": pins["install.json"],
+            "sdkProfile": pins["sdkProfile"], "joint": JOINT, "upstream": UPSTREAM,
+            "engineFiles": files, "probeSHA256": digest(binary), "compilerSHA256": digest(compiler),
+            "command": [arg.replace(str(base), "<scratch>") for arg in command],
+            "headerSHA256": digest(base / "probe-identity.h"),
+            "privateHeaders": {p.relative_to(inc).as_posix(): digest(p) for p in sorted(webkit_headers)},
+            "compileLogSHA256": digest(args.out / "probe-compile.log"),
+            "probeExecuted": False, "nativePdfTested": False, "signed": False}
+
+
+def build_probe(args):
+    # The engine and its six externally pinned inputs already exist. Produce
+    # only the probe for the later, separately pinned seven-field package step.
+    pins, binder, proof, install = joint_inputs(args, with_probe=False)
+    fixtures = read(binder / "nine-original/contract.json")["fixtureTemplates"]
+    need(re.fullmatch(r"/[A-Za-z0-9_/+.\-]+", str(args.out)), "simple probe scratch path required")
+    with tempfile.TemporaryDirectory(dir=args.out) as tmp:
+        base = Path(tmp)
+        sdk = base / "sdk"
+        extract_runtime(args.inputs / "joint-runtime.tar.gz", args.inputs / "install_manifest.txt", sdk)
+        files = roles(sdk, install)
+        record = compile_probe(args, sdk, base, files, pins, fixtures)
+        check(args.inputs / "artifacts.json", pins["artifacts.json"])
+        for name, artifact in read(args.inputs / "artifacts.json").items():
+            check(args.inputs / safe(name), artifact["sha256"])
+        for name in ("progress.json", "install_manifest.txt"):
+            check(args.inputs / name, pins[name])
+        fresh(proof, pins["sdkProfile"])
+        pending = args.out / "pending"
+        (base / "probe").rename(pending / "probe")
+        write(pending / "probe-build.json", record)
+    pending.rename(args.out / "probe-output")
+    return {"probeSHA256": record["probeSHA256"], "nativePdfTested": False,
+            "probeBuildSHA256": digest(args.out / "probe-output/probe-build.json")}
+
+
+def joint_inputs(args, *, with_probe):
     need(sys.platform == "linux" and platform.machine() == "x86_64" and os.getuid() != 0,
          "ordinary Linux amd64 account required")
     release = platform.freedesktop_os_release()
     need(release["ID"] == "ubuntu" and release["VERSION_ID"] == "26.04", "Ubuntu 26.04 required")
     need(not any(k.startswith("LD_") and v for k, v in os.environ.items()), "loader override")
     commit(args.sha)
-    check(args.pins, args.pins_sha)
-    pins = read(args.pins)
-    need(set(pins) == {"sourceSha", "sdkProfile", "install.json", "probe", "install_manifest.txt",
-                       "artifacts.json", "progress.json"} and pins["sourceSha"] == args.sha
+    pins = checked_json(args.pins, args.pins_sha)
+    required = {"sourceSha", "sdkProfile", "install.json", "install_manifest.txt",
+                "artifacts.json", "progress.json"}
+    if with_probe:
+        required.add("probe")
+    need(set(pins) == required and pins["sourceSha"] == args.sha
          and all(re.fullmatch("[0-9a-f]{64}", v) for k, v in pins.items() if k != "sourceSha"), "pins")
-    check(args.inputs / "progress.json", pins["progress.json"])
-    progress = read(args.inputs / "progress.json")
+    if with_probe:
+        check(args.inputs / "probe", pins["probe"])
+    progress = checked_json(args.inputs / "progress.json", pins["progress.json"])
     need(progress["targetApplication"] == args.sha and progress["joint"] == JOINT
          and progress["exitCode"] == 0 and progress["failure"] is None
          and progress["stages"]["install.json"]["sha256"] == pins["install.json"],
@@ -614,8 +715,15 @@ def build(args):
     binder = args.out / "binder"
     order = independent_source(args.engine, binder)
     frozen_checks(binder, args.original_checks, pending / "original-pdf-checks")
-    install = unpack(args.inputs, proof, pins, order)
-    need(SONAMES["webkit"] in dynamic(args.inputs / "probe"), "probe linkage")
+    install = unpack_engine(args.inputs, proof, pins, order)
+    return pins, binder, proof, install
+
+
+def build(args):
+    pins, binder, proof, install = joint_inputs(args, with_probe=True)
+    pending = args.out / "pending"
+    identity = probe_identity(args.sha, pins["install.json"], digest(ROOT / PROBE_SOURCE))
+    probe_linkage(args.inputs / "probe", identity)
     version = read(ROOT / "package.json")["version"]
     shell = args.out / "shell"
     deb = pending / f"milkup-{version}-linux-deb-private-{args.sha[:12]}.deb"
@@ -666,11 +774,12 @@ def main():
     source = commands.add_parser("check-source")
     source.add_argument("--engine", type=Path, required=True)
     source.add_argument("--original-checks", type=Path, required=True)
-    package = commands.add_parser("build")
-    for key in ("inputs", "engine", "out", "pins", "original-checks"):
-        package.add_argument("--" + key, type=lambda p: Path(p).absolute(), required=True)
-    package.add_argument("--pins-sha", required=True)
-    package.add_argument("--sha", required=True)
+    for command in ("build-probe", "build"):
+        package = commands.add_parser(command)
+        for key in ("inputs", "engine", "out", "pins", "original-checks"):
+            package.add_argument("--" + key, type=lambda p: Path(p).absolute(), required=True)
+        package.add_argument("--pins-sha", required=True)
+        package.add_argument("--sha", required=True)
     check_deb = commands.add_parser("verify")
     check_deb.add_argument("--directory", type=Path, required=True)
     check_deb.add_argument("--sha", required=True)
@@ -684,6 +793,8 @@ def main():
         result = {"upstream": UPSTREAM, "joint": JOINT, "stages": order, "binder": PINS["bind-nine.py"],
                   "normalizedAdmissionSHA256": ADMISSION_SHA256,
                   "checks": checks, "scope": "source identities only", "nativePdfTested": False}
+    elif args.command == "build-probe":
+        result = build_probe(args)
     elif args.command == "build":
         result = build(args)
     else:

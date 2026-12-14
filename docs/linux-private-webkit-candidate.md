@@ -36,7 +36,7 @@ python3 -I -B /diag/recheck-inputs.py
 timeout 210m python3 -I -B /media/candidate/run-verified.py --native --work /scratch/joint-work --out /scratch/joint-proof
 ```
 
-取回 `joint-proof` 中的 `artifacts.json`、`progress.json`、`joint-runtime.tar.gz`、`compile-proof.zip`，另取 `joint-work/execution/build/install_manifest.txt`，并放入同代构建且具有固定库路径的原生 PDF `probe`。这些文件共同组成下方的 `$inputs`。独立记录 `$pins` JSON，键为 `sourceSha`（完整应用提交）、`sdkProfile`（核验后的 SDK 配置 SHA-256），以及 `artifacts.json`、`progress.json`、`install_manifest.txt`、`probe`、`install.json` 五个文件的 SHA-256。最后一项取自真正的 `joint-work/evidence/install.json`。独立保留此 JSON 本身的 SHA-256 作为 `$pins_sha`。不接受历史对象、单独的 QA 引擎包或会话环境注入。
+取回 `joint-proof` 中的 `artifacts.json`、`progress.json`、`joint-runtime.tar.gz`、`compile-proof.zip`，另取 `joint-work/execution/build/install_manifest.txt`。先按下文“同代原生 PDF 探针”编译 `probe`，再将它与这些文件一同交接。这些文件共同组成下方的 `$inputs`。独立记录 `$pins` JSON，键为 `sourceSha`（完整应用提交）、`sdkProfile`（核验后的 SDK 配置 SHA-256），以及 `artifacts.json`、`progress.json`、`install_manifest.txt`、`probe`、`install.json` 五个文件的 SHA-256。最后一项取自真正的 `joint-work/evidence/install.json`。独立保留此 JSON 本身的 SHA-256 作为 `$pins_sha`。不接受历史对象、单独的 QA 引擎包或会话环境注入。
 
 在同代 Ubuntu 打包环境准备锁定的 pnpm 和 Cargo 依赖、GTK 及其他系统开发包、binutils、dpkg-dev 和 pkg-config。用普通用户、干净检出、新外部输出目录，未设置加载器覆盖。下方 `$engine` 指新输入中的 `stock/pdf-build-2544-ubuntu`，`$original` 指前述已固定摘要的 `original-pdf-checks`。
 
@@ -82,10 +82,47 @@ MILKUP_NATIVE_EVIDENCE_DIR="$session_root/outline-smoke" MILKUP_P7_BINARY_CONFIR
 python3 -I -B "$d/bound/admission.py" prepare "$session" --package "$deb" --build "$d/bound/identity.json" --build-sha "$identity_sha"
 ```
 
-逐项使用相同参数调用 `begin`、`observe`、`seal`，另传 `--mode` 和对应的 `--owner`，观测时加 `--web`。记录真实操作产生的 `result.pdf` 与 `ui-proof`，不预置输出。四份连字与部首正负对照、两份应用导出及打印到文件、三个原生引擎对照须来自同一会话。UI 和 WebProcess 的实际库、进程出生身份、独立挂载命名空间和沙箱状态都须匹配。用同一会话的新输出执行原判定，需要 Poppler、PyMuPDF 和 pypdf。
+逐项使用相同参数调用 `begin`、`observe`、`seal`，另传 `--mode` 和对应的 `--owner`，观测时加 `--web`。三个引擎用例由下文协同入口调用这些原命令，不要在同一会话重复执行。记录真实操作产生的 `result.pdf` 与 `ui-proof`，不预置输出。四份连字与部首正负对照、两份应用导出及打印到文件、三个原生引擎对照须来自同一会话。UI 和 WebProcess 的实际库、进程出生身份、独立挂载命名空间和沙箱状态都须匹配。用同一会话的新输出执行原判定，需要 Poppler、PyMuPDF 和 pypdf。
 
 ```sh
 python3 -B "$d/bound/evaluate.py" "$session" --build "$d/bound/identity.json" --build-sha "$identity_sha" --series "$d/original-pdf-checks" --output "$report"
 ```
 
 保留原 7 pt、链接区域和目标、无链接负例、可见墨迹与真实文本检查。纸张方向和分页、非文件打印队列及取消、正常关窗、IME、升级回退和卸载文档保护均需单独留证。确定安全维护负责人、复核公告及补丁时限、补齐源码和许可清单、验证撤回及重建之前，私有运行时不能作为已完成的公开分发方案。版本检查继续采用已有 GitHub Releases 路径，不引入额外的自动更新服务。
+
+## 同代原生 PDF 探针
+
+`build-probe` 只编译三个引擎对照共用的 GTK 探针。需先取得真实 2.54.4 联合整库产物、同次安装清单和仍在签名窗口内的编译证明。保留宿主可用内存 15 GiB、工作卷空闲 80 GiB、独占时段和既有客机要求。禁止用旧的系统库探针或不同次构建的 WebKit/JSC 填补空缺。下面两步都从受信任的同一份干净 Linux 检出运行，包含本实现和实际打包的应用源码。集成后使用新的完整提交。
+
+1. 从联合构建的独立交接取得 `engine_pins` 文件和它的 SHA-256。六个字段为 `sourceSha`、`sdkProfile`、`install.json`、`install_manifest.txt`、`artifacts.json`、`progress.json`。其中 `sourceSha` 是 40 位目标提交，其余是各自的 SHA-256。此处输入目录已有前述联合整库文件，尚无探针。不要从待检查的文件反推受信任的摘要。
+2. 在同代 Ubuntu 26.04 amd64 普通用户打包环境中，使用系统 C 编译器、GTK 3 开发文件和 pkg-config。输出目录位于检出外、尚不存在，使用仅含字母、数字、连字符、下划线、点和斜杠的绝对路径。入口在私有 SDK 的头文件和两个实际库上编译，固定两个 DT_NEEDED 和私有 DT_RPATH，不运行探针。
+
+```sh
+sha=$(git rev-parse HEAD)
+python3 -I -B scripts/release/private_webkit.py build-probe \
+  --sha "$sha" --engine "$engine" --original-checks "$original" \
+  --inputs "$inputs" --pins "$engine_pins" --pins-sha "$engine_pins_sha" --out "$probe_out"
+```
+
+3. 独立保留输出中的 `probeSHA256`、`probeBuildSHA256`、`probe-compile.log` 和 `probe-output/probe-build.json`。记录包括编译器、C 文件、生成头、私有头文件、链接参数和同次运行库身份。该记录没有签名权，也不会修改原始六项输入或给自己授信。
+4. 在后续打包交接目录将同次原始输入和 `probe-output/probe` 放在一起，探针名为 `probe`，保留执行权限。由独立交接在原六项之上另加 `probe` 字段，保存这个七项 JSON 及其独立摘要。使用前述正式 `build` 命令和新的外部输出目录。正式包入口仍要求完整探针摘要，并要求 ELF 内的目标提交、install.json 摘要和探针源码摘要与本次一致。探针单独交给取证客机，不放入用户 deb，不改变已冻结的 binding 格式。
+
+### 三个引擎对照的协同入口
+
+此步骤要等包已经真实安装且窗口实测获准后再做。在没有非回环网卡的隔离 Ubuntu 26.04 amd64 图形客机，通过正常非 root 账户、默认 Fontconfig 和 WebKit 沙箱运行。给 `prepare` 和本工具使用 `umask 077`。运行前按上文使用真正的 `bound/admission.py prepare` 一次，保留新会话。六项应用操作与三个引擎对照都使用同一份 session.json。三个引擎目录起初各自只有原 input.html 与 case.json。完整检出需要含有 tests/helpers/private_webkit_maps.py。
+
+```sh
+python3 -I -B scripts/release/private-webkit-probe/capture.py \
+  --directory "$d" --sha "$sha" --manifest-sha "$manifest_sha" --identity-sha "$identity_sha" \
+  --session "$session" --probe "$probe" --out "$engine_observations"
+```
+
+这里的 `probe` 是独立交接的 ELF 绝对路径，`engine_observations` 是检出、候选目录和会话外的新目录。三个引擎用例串行，各自独立启动一个进程。入口在前后调用原始安装检查。探针只接收冻结的 links、no-links 和 radical HTML。保持 JavaScript 关闭、临时 WebKit 上下文、原始视口、A4 和零打印机页边距。
+
+| 真实事件 | 下一步 |
+| --- | --- |
+| READY | 对该 PID 调用原 begin，成功后才发 LOAD |
+| LOADED | 要求唯一 WebProcess 后代，通过实际映射、设备、inode、出生身份及沙箱观测后，调用原 observe，再发 PRINT |
+| PRINTED | 原生打印成功回调已写入 result.pdf 和 ui-proof。再次采样原进程与子进程，保持二者存活，调用原 seal 后才发 QUIT |
+
+每项保留控制事件、stderr、打印前后映射以及原会话文件。打印失败后即使又收到 finished 也不会生成成功记录。发生异常时保留整个现场，不复写结果，不跨会话补文件。只有三个引擎用例完成并复核同一安装后，才会生成 `engine-captures.json`。它不评定 PDF 或 P7。原 `evaluate.py` 仍然需要同会话中全部九项真实结果。
