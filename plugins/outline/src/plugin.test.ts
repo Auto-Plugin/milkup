@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type {
   SdkPluginUiHost,
+  SdkPluginUiNode,
   SdkDocumentScanEvent,
   SdkDocumentScanHeading,
   SdkDocumentScanner,
@@ -224,6 +225,56 @@ function gate() {
 }
 
 describe('complete paged outline index', () => {
+  it('echoes only immutable rows of the same unfocused window while a new range is pending', async () => {
+    setup(Array.from({ length: 220 }, (_, i) => heading('Duplicate', i + 1)), 220)
+    render()
+    await complete()
+    await vi.waitFor(() => expect(rows(render())).toHaveLength(160))
+    const update = (changes: SdkPluginUiNode = {}) =>
+      plugin.renderers['outline-panel']({
+        nodeType: 'ui:sidebar-panel',
+        node: {
+          phase: 'update',
+          visible: true,
+          documentId: 'doc',
+          documentVersion: 1,
+          viewMode: 'live',
+          selectionRevision: 9,
+          viewport: { fromLine: 1, toLine: 20, activeLine: 1 },
+          ...changes,
+        },
+      })
+    const next = {
+      virtualViewport: { id: 'outline', fromIndex: 20, toIndex: 180, userInitiated: true },
+    }
+    const input = (value: unknown) => action(value, 'outline.gotoHeading')
+    const first = update()
+    const original = input(first)
+    const echo = update(next)
+    expect(echo).not.toBe(first)
+    expect(input(echo)).toBe(original)
+    expect(Object.isFrozen(original)).toBe(true)
+    expect(input(update(next))).toBe(original)
+    const changed = input(update({ ...next, selectionRevision: 10 }))
+    expect(changed).not.toBe(original)
+    expect(input(update({ ...next, viewMode: 'source', selectionRevision: 10 }))).not.toBe(changed)
+    update({ phase: 'focus' })
+    expect(input(update(next))).not.toBe(input(update(next)))
+    update({ phase: 'blur' })
+    const visible = input(update(next))
+    update({ ...next, visible: false })
+    expect(input(update(next))).not.toBe(visible)
+    await vi.waitFor(() =>
+      expect(input(update(next))).toMatchObject({ documentId: 'doc', version: 1, ordinal: 20 }),
+    )
+    const active = { ...next, viewport: { fromLine: 30, toLine: 50, activeLine: 42 } }
+    expect(input(update(active))).not.toBe(input(update(active)))
+    await vi.waitFor(() => {
+      const selected = elements(update(active), (e) => e.attributes['aria-current'] === 'location')
+      expect(selected[0]?.action?.input).toMatchObject({ ordinal: 41, line: 42 })
+    })
+  })
+
   it('reads only newly exposed title pages when scrolling in either direction', async () => {
     // Two titles fill each 64 KiB page. The initial 160 rows exceed the 24-page cache.
     const suffix = '\u0001'.repeat(4080)
