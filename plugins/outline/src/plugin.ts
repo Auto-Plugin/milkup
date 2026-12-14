@@ -475,6 +475,7 @@ function scheduleRefresh(current: Session): void {
 async function prepareRows(current: Session, request: number): Promise<void> {
   const records = current.records
   if (!records) return
+  const wanted = () => isCurrent(current) && request === current.renderRequest
   const { activeLine, followActive, rowCount, fromIndex } = current
   // Only a completed, unchanged index has stable visible ranks. A fold marks
   // rows dirty; a document or version change creates a new session.
@@ -498,7 +499,7 @@ async function prepareRows(current: Session, request: number): Promise<void> {
         }
       }
     }
-    if (!isCurrent(current) || request !== current.renderRequest) return
+    if (!wanted()) return
   }
   const count = Math.min(maximumRows, rowCount)
   let start = Math.min(fromIndex, Math.max(0, records.visibleSize - count))
@@ -509,19 +510,26 @@ async function prepareRows(current: Session, request: number): Promise<void> {
     const sharedStart = Math.max(start, current.rowStart)
     const sharedEnd = Math.min(end, current.rowEnd)
     if (!canReuse || sharedStart >= sharedEnd) {
-      rows = await records.rows(start, end)
+      const replacement = await records.rows(start, end, wanted)
+      if (!replacement) return
+      rows = replacement
     } else {
       // Reuse the committed slice even when its backing pages have been evicted.
       // Keep both edges private until the whole request is ready to publish.
-      rows = start < sharedStart ? await records.rows(start, sharedStart) : []
-      if (!isCurrent(current) || request !== current.renderRequest) return
+      const left = start < sharedStart ? await records.rows(start, sharedStart, wanted) : []
+      if (!left || !wanted()) return
+      rows = left
       rows.push(...current.rows.slice(sharedStart - current.rowStart, sharedEnd - current.rowStart))
-      if (sharedEnd < end) rows.push(...(await records.rows(sharedEnd, end)))
+      if (sharedEnd < end) {
+        const right = await records.rows(sharedEnd, end, wanted)
+        if (!right) return
+        rows.push(...right)
+      }
     }
   }
   // A user can request another range while storage is awaited. Commit only the
   // newest request; the cache work is reusable, but its viewport is obsolete.
-  if (!isCurrent(current) || request !== current.renderRequest) return
+  if (!wanted()) return
   if (current.status === 'complete') current.preparedActiveLine = activeLine
   current.activeVisible = activeVisible
   delete current.pendingWindowRequest

@@ -335,9 +335,11 @@ describe('complete paged outline index', () => {
     await vi.waitFor(() => expect(rows(render())).toHaveLength(20))
     const links = elements(render(), (e) => e.action?.command === 'outline.gotoHeading')
     expect(links.map((e) => e.text)).toEqual(fixture.slice(95, 115).map((e) => e.label))
-    // The superseded request only needed its left edge while it was current.
+    // Two escaped titles fit per page. Only the first batch of 16 old rows may
+    // finish. The new range is wholly inside the previously committed slice.
     const keys = store.get.mock.calls.map(([key]) => key)
-    expect(keys.some((key) => key.startsWith('t-') && Number(key.slice(2)) >= 80)).toBe(false)
+    expect(keys.some((key) => key.startsWith('t-') && Number(key.slice(2)) >= 8)).toBe(false)
+    expect(links[0]!.action!.input).toMatchObject({ ordinal: 95, line: 96 })
   })
 
   it('recomputes overlapping rows and the active ancestor after folding', async () => {

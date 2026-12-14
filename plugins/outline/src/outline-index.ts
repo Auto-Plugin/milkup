@@ -602,10 +602,15 @@ export class OutlineIndex {
   rank(ordinal: number): Promise<number> {
     return this.visibility.rank(ordinal)
   }
-  async rows(start: number, end: number): Promise<Heading[]> {
+  async rows(start: number, end: number): Promise<Heading[]>
+  async rows(start: number, end: number, wanted: () => boolean): Promise<Heading[] | undefined>
+  async rows(start: number, end: number, wanted?: () => boolean): Promise<Heading[] | undefined> {
     if (end - start > 500) throw new Error('大纲呈现范围超过 500 条')
     const result: Heading[] = []
     for (let begin = start; begin < end; begin += 16) {
+      // Drain the current batch, including any storage error, before abandoning
+      // obsolete work. Never return a prefix as a successfully loaded window.
+      if (wanted && !wanted()) return undefined
       const ordinals = await this.visibility.selectRange(begin, Math.min(end, begin + 16))
       const records: RecordData[] = []
       await this.pages.readRuns<RecordData>(
