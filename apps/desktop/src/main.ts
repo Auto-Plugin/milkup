@@ -1632,6 +1632,7 @@ const desktopPluginManager: DesktopPluginManager = new DesktopPluginManager({
     'milkup.outline': [
       'bundled:milkup.outline-1.3.4.milkup-plugin',
       'bundled:milkup.outline-1.3.5.milkup-plugin',
+      'bundled:milkup.outline-1.3.6.milkup-plugin',
     ],
     'milkup.diagrams': [
       'bundled:milkup.diagrams-1.1.1.milkup-plugin',

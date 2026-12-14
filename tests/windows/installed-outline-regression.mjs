@@ -77,8 +77,8 @@ export async function installedOutlineRegression(app, work, checkpoint) {
   await list()
   const initial = await entry()
   const generation = initial?.pending?.generation ?? initial?.active
-  assert.equal(generation?.sourcePath, 'bundled:milkup.outline-1.3.6.milkup-plugin')
-  assert.equal(generation.manifest.version, '1.3.6')
+  assert.equal(generation?.sourcePath, 'bundled:milkup.outline-1.3.8.milkup-plugin')
+  assert.equal(generation.manifest.version, '1.3.8')
   assert.equal(generation.manifest.host, 'worker')
   assert.deepEqual(generation.manifest.permissions, ['document:read'])
   await app.click(card + ' [data-plugin-action="details"]')
