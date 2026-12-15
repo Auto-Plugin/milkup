@@ -12,13 +12,12 @@
 
 ## 复核输入
 
-见 [SDK 刷新工具](../scripts/release/linux-webkit-inputs/README.md)。后续合并或修正产生新提交时，用实际构建提交重新生成目标。不得把此前目标的证据改名复用。Windows 准备机可复核基线的交接与原九项判定文件。
+见 [SDK 刷新工具](../scripts/release/linux-webkit-inputs/README.md)。后续合并或修正产生新提交时，用实际构建提交重新生成目标。不得把此前目标的证据改名复用。使用新生成的联合输入核对源码与原九项判定文件，其中 `$receipt_sha` 来自独立保留的准备回执。下列第二条校验在 Linux 离线复验完成后执行。
 
 ```powershell
-$base = 'D:\me\milkup-linux-pdf-b5a94548-20261213-evidence-sdk\stage-02'
 $old = 'D:\me\milkup-linux-native-7081fd08\installed-output-trace-0ac185ab\stock-rebuild\pdf-build-2544-ubuntu'
-python -I -B scripts/release/linux-webkit-inputs/compare_replay.py $base --commit b5a945483b58f3dfb44949e174d28edc460363bf --receipt-sha eb7badc614bdcefa800c75c8446593e94c0f20e9c548b33eae0a5ed28f5fc1d4
-python -I -B scripts/release/private_webkit.py check-source --engine "$base\candidate\inputs\stock\pdf-build-2544-ubuntu" --original-checks "$old\original-pdf-checks"
+python -I -B scripts/release/private_webkit.py check-source --engine "$out\candidate\inputs\stock\pdf-build-2544-ubuntu" --original-checks "$old\original-pdf-checks"
+python -I -B scripts/release/linux-webkit-inputs/compare_replay.py $out --commit (git rev-parse HEAD) --receipt-sha $receipt_sha
 ```
 
 `compare_replay.py` 只复核保留的记录，过期后会显示 `currentlyFresh=false`。真正构建入口继续实时验签和检查截止时间。重新做 Linux 签名核对时，沿用前一交接的只读 Ubuntu 26.04 SDK 工具环境，以 UID 1000 断网运行。将新候选的 `inputs` 只读映射到 `/inputs`，其 `stock`、`packet` 和 `stock-source` 分别只读映射到 `/diag`、`/diag/profile`、`/diag/stock-input`，新的 `linux-replay` 目录及下属空目录 `scratch` 分别用于 `/evidence` 和 `/work/tmp`。保留两条命令的完整合并输出到 `linux-replay/actual-auth.log` 并要求各自退出 0。

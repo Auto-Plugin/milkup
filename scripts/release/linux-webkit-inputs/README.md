@@ -4,13 +4,14 @@
 
 ## 复现
 
-使用 Python 3.11+ 和 GnuPG。在现有 Windows 准备机上沿用交接程序里的 Git for Windows GPG 路径。Linux 准备机使用 `/usr/bin/gpg`。从仓库根目录运行，`$out` 每次取一个尚不存在、由当前账号独占的目录。
+使用 Python 3.11+、Git 和 GnuPG。在现有 Windows 准备机上沿用交接程序里的 Git for Windows GPG 路径。Linux 准备机使用 `/usr/bin/gpg`。从仓库根目录运行，`$out` 每次取一个尚不存在、由当前账号独占的目录。
 
 ```powershell
 $sdk = 'D:\me\milkup-linux-native-7081fd08\sdk2544-refresh-20261211'
 $out = 'D:\me\milkup-2544-inputs-' + [guid]::NewGuid().ToString('N')
 $commit = git rev-parse HEAD
 python -I -B scripts/release/linux-webkit-inputs/test_renew.py -v
+python -I -B scripts/release/linux-webkit-inputs/test_compose.py -v
 python -I -B scripts/release/linux-webkit-inputs/renew.py --sdk $sdk --out $out --commit $commit --stage
 python -I -B "$out/candidate/run-verified.py" --check-only
 ```
@@ -19,8 +20,14 @@ python -I -B "$out/candidate/run-verified.py" --check-only
 
 - 默认只读取 Ubuntu archive/security 和 Debian security 的官方 InRelease 及其按哈希定位的索引。可加 `--envelopes PATH` 读取预先保存的四份 `SUITE.InRelease`。两种模式均拒绝重定向，缓存缺少 deb 时停止。
 - 在原签名时效内，用 `--replay PATH` 读上次输出目录，重新验签及核对包体，全程离线。此参数和 `--envelopes` 互斥。滚动索引取签发后 48 小时与 Valid-Until 中较早者，到点即失效。过期后需重新读取官方元数据。
-- 省略 `--stage` 只做认证。启用时需额外约 1 GB 空间。保留原 29 项输入锁、九补丁和原九项验收绑定器。暂存工具会先打印旧应用目标对应的中间摘要。交接采用最终 `receipt.json` 中的 `candidate.manifest` 和 `candidate.launcher`，另存其独立 SHA-256。
+- 省略 `--stage` 只做认证。启用时需额外约 1 GB 空间。保留原 29 项输入锁、前九个补丁的原始字节和原九项 PDF 验收绑定器。暂存工具会先打印中间摘要。交接采用最终 `receipt.json` 中的 `candidate.manifest` 和 `candidate.launcher`，另存其独立 SHA-256。
 - `official-differences.json` 记录签名索引中已找不到的构建包身份。`support.json` 分开报告默认桌面和可选 Noto 对照。仅当包名、版本、架构、池路径、长度、SHA-256 全部相同时才允许更新来源索引。缺项时不生成成功回执。
+
+## 引擎源码与包的对应关系
+
+`baseSeries` 标识经核对的基础补丁集。`--stage` 从维护版上游源码提取受影响的文件，叠加[组字与焦点补丁](patches/README.md)。准备工具依次以 PDF 在前、输入法在前两种顺序应用全部变更，并逆向还原。每步都校验文件前后摘要，两种顺序的最终源码必须相同。额外补丁不能修改 PDF 补丁触及的文件。
+
+`joint` 标识实际交给编译器的联合 ZIP。十个补丁的顺序和摘要见 `candidate/changes.json` 的 `composition`，逐文件摘要在 ZIP 内的 `series/manifest.json` 和 `source-replay.json`。联合源码、客机校验器、构建脚本和输出清单逐层绑定。签名覆盖上游源码及软件包索引，联合补丁与编译结果另以摘要固定。它们均不代表最终安装包已签名。应用进程与 WebProcess 必须来自同一代构建。
 
 ## 2026-12-13 交接
 

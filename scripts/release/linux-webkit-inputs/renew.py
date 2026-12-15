@@ -11,6 +11,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
+import compose
+import private_webkit
 
 # Only these reviewed Python sources (and no cached bytecode) may enter sys.path.
 SCRIPTS = {
@@ -238,6 +245,34 @@ def bind_worker(root, manifest, changes, commit, cutoff):
     manifest["targetApplication"] = commit
 
 
+def bind_composition(root, manifest):
+    inputs = root / "inputs"
+    engine = inputs / compose.PREFIX
+    require(manifest["joint"] == compose.BASE and manifest["source"] == compose.SOURCE,
+            "unexpected engine input")
+    patch = compose.read_file(HERE / "patches" / compose.PATCH)
+    archive = compose.compose(engine, patch)
+    require(compose.sha(archive) == private_webkit.JOINT, "unreviewed joint series")
+    updates = {
+        compose.PREFIX + compose.ARCHIVE: archive,
+        compose.PREFIX + "joint.py": compose.read_file(HERE / "joint.py"),
+        "joint_worker.py": substitute(compose.read_file(inputs / "joint_worker.py"),
+                                      compose.BASE, private_webkit.JOINT),
+    }
+    for name, data in updates.items():
+        row = manifest["files"][name]
+        path = checked(inputs / name, row["sha256"])
+        if name.endswith(".py"):
+            compile(data, name, "exec")
+        path.write_bytes(data)
+        row.update(bytes=len(data), sha256=sha(path))
+    with tempfile.TemporaryDirectory() as tmp:
+        order = private_webkit.independent_source(engine, Path(tmp))
+    require(order[-1] == [compose.PATCH, compose.sha(patch)], "incorrect GTK source binding")
+    manifest["joint"] = private_webkit.JOINT
+    return {"base": compose.BASE, "archive": manifest["joint"], "patches": order}
+
+
 def stage(ix, out, commit, cutoff):
     materialize = importlib.import_module("materialize")
     materialize.main()
@@ -248,6 +283,7 @@ def stage(ix, out, commit, cutoff):
     require(m["targetApplication"] == PREVIOUS and m["deadline"] == cutoff
             and changes["manifest"] == sha(manifest), "unexpected predecessor or expiry")
     bind_worker(root, m, changes, commit, cutoff)
+    changes["composition"] = bind_composition(root, m)
     ix.save(manifest, m)
     changes.update(manifest=sha(manifest), targetApplication=commit, previousTarget=PREVIOUS)
     ix.save(root / "changes.json", changes)
@@ -261,7 +297,7 @@ def stage(ix, out, commit, cutoff):
     require(check["app"] == commit and check["manifest"] == sha(manifest) and check["deadline"] == cutoff
             and check["nativeBuild"] is False and check["files"] == 1249, "incorrect staged generation")
     ix.save(out / "candidate-check.json", check)
-    return dict(launcher=sha(launcher), manifest=sha(manifest), profile=m["profile"],
+    return dict(launcher=sha(launcher), manifest=sha(manifest), profile=m["profile"], joint=m["joint"],
                 files=check["files"], binder=changes["unchangedBinder"],
                 originalInputLock=changes["unchanged29InputLock"],
                 originChanges=len(changes["packageOriginChanges"]))
@@ -271,10 +307,12 @@ def finish(ix, ref, out, packages, sources, args):
     seat = support(ix, ref, out)
     now = lambda: datetime.now(timezone.utc)
     cutoff = valid_until(packages, sources, seat, now())
+    require(sources["joint"] == compose.BASE, "signed source check used a different patch base")
     staged = stage(ix, out, args.commit, cutoff) if args.stage else None
     valid_until(packages, sources, seat, now())
     summary = dict(targetApplication=args.commit, checked=now().isoformat(), validBefore=cutoff,
-                   upstream=sources["upstream"], joint=sources["joint"], cache=packages["cacheCount"],
+                   upstream=sources["upstream"], baseSeries=sources["joint"],
+                   joint=staged["joint"] if staged else None, cache=packages["cacheCount"],
                    support=seat, candidate=staged, method="offline" if args.replay else "official",
                    checks={name: sha(out / name) for name in (
                        "official/receipt.json", "official-packages-receipt.json",
