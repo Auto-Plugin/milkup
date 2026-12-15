@@ -338,11 +338,20 @@ fn serve_with_check(
     }
 }
 
-fn test_app() -> tauri::App<tauri::test::MockRuntime> {
+fn test_app(endpoint: &tauri::Url) -> tauri::App<tauri::test::MockRuntime> {
+    // The fixture speaks HTTP on an ephemeral loopback port. In release
+    // builds the updater validates transport before checking signatures.
+    assert_eq!(endpoint.scheme(), "http");
+    assert_eq!(endpoint.host_str(), Some("127.0.0.1"));
+    assert!(endpoint.port().is_some());
     let mut context = tauri::test::mock_context(tauri::test::noop_assets());
     context.config_mut().plugins.0.insert(
         "updater".into(),
-        serde_json::json!({"pubkey":"", "endpoints":[]}),
+        serde_json::json!({
+            "pubkey": "",
+            "endpoints": [],
+            "dangerousInsecureTransportProtocol": true
+        }),
     );
     let app = tauri::test::mock_builder()
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -355,7 +364,7 @@ async fn candidate(
     server: &FixtureServer,
     public_key: &str,
 ) -> (tauri::App<tauri::test::MockRuntime>, Update) {
-    let app = test_app();
+    let app = test_app(&server.url);
     let updater = app
         .handle()
         .updater_builder()
@@ -377,6 +386,7 @@ fn absent_channel_is_unavailable_and_partial_or_insecure_configuration_is_reject
     for endpoints in [
         vec![],
         vec!["http://example.test/update".into()],
+        vec!["http://127.0.0.1:1234/check".into()],
         vec!["https://user:pass@example.test/update".into()],
     ] {
         let config = ReleaseChannel {
@@ -488,7 +498,7 @@ async fn real_manifest_check_handles_no_update_bad_metadata_http_errors_and_time
             None,
             Some((status, body.into(), delay)),
         );
-        let app = test_app();
+        let app = test_app(&server.url);
         let updater = app
             .updater_builder()
             .endpoints(vec![server.url.clone()])
@@ -511,7 +521,7 @@ async fn real_manifest_check_handles_no_update_bad_metadata_http_errors_and_time
     let server = serve(b"test", SIGNATURE, 200, None);
     let url = server.url.clone();
     drop(server);
-    let app = test_app();
+    let app = test_app(&url);
     let updater = app
         .updater_builder()
         .endpoints(vec![url])
@@ -541,7 +551,7 @@ async fn checkpoint_manifest_body_is_bounded_before_json_parse() {
         None,
         Some((200, body, Duration::ZERO)),
     );
-    let app = test_app();
+    let app = test_app(&server.url);
     let updater = app
         .updater_builder()
         .endpoints(vec![server.url.clone()])
@@ -607,7 +617,7 @@ fn gate_candidate(
     let address = format!("127.0.0.1:{}", server.url.port().unwrap())
         .parse()
         .unwrap();
-    let app = test_app();
+    let app = test_app(&server.url);
     let updater = app
         .updater_builder()
         .endpoints(vec![server.url.clone()])
@@ -668,7 +678,7 @@ fn signed_candidate(
     let address = format!("127.0.0.1:{}", server.url.port().unwrap())
         .parse()
         .unwrap();
-    let app = test_app();
+    let app = test_app(&server.url);
     let updater = app
         .updater_builder()
         .endpoints(vec![server.url.clone()])
@@ -829,14 +839,14 @@ async fn checkpoint_tampered_manifest_signature_key_and_missing_envelope_fail_be
             text.len()
         );
         let (server, _) = wire_server(response.into_bytes());
-        let app = test_app();
+        let app = test_app(&server.url);
         assert!(signed_wire_updater(&app, &server).check().await.is_err());
     }
     let (_server, _app, updater) = signed_candidate("valid", Some(b"corrupt"));
     let update = updater.check().await.unwrap().unwrap();
     assert!(update.download(|_, _| {}, || {}).await.is_err());
     let (server, _app, _) = signed_candidate("valid", None);
-    let app = test_app();
+    let app = test_app(&server.url);
     let updater = app
         .updater_builder()
         .endpoints(vec![server.url.clone()])
@@ -864,7 +874,7 @@ async fn checkpoint_manifest_limit_handles_declared_chunked_exact_limit_and_trun
     ];
     for (response, accepted) in cases {
         let (server, _) = wire_server(response.into_bytes());
-        let app = test_app();
+        let app = test_app(&server.url);
         let result = signed_wire_updater(&app, &server).check().await;
         if accepted {
             assert!(result.unwrap().unwrap().has_verified_manifest());
@@ -880,7 +890,7 @@ async fn checkpoint_manifest_and_package_redirects_do_not_contact_the_destinatio
         wire_server(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec());
     for status in [301, 302, 307, 308] {
         let (server, _) = wire_server(format!("HTTP/1.1 {status} Redirect\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", target.url).into_bytes());
-        let app = test_app();
+        let app = test_app(&server.url);
         assert!(signed_wire_updater(&app, &server).check().await.is_err());
         // Legacy vector tests the actual download transport, which also rejects redirects.
         let source = serve(b"test", SIGNATURE, 200, None);
@@ -929,7 +939,7 @@ async fn checkpoint_cancel_and_deadline_drop_inflight_manifest_and_reject_late_s
         None,
         Some((200, body, Duration::from_millis(250))),
     );
-    let app = test_app();
+    let app = test_app(&server.url);
     for cancel in [true, false] {
         let updater = signed_wire_updater(&app, &server);
         let (sender, receiver) = watch::channel(false);
