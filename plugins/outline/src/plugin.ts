@@ -14,6 +14,7 @@ const scanProgressInterval = 100
 const maximumRows = 500
 const defaultRows = 160
 const rowHeight = 28
+const maximumRootTitleUnits = 32 * 1024
 
 type Status = 'starting' | 'scanning' | 'complete' | 'cancelled' | 'invalidated' | 'failed'
 interface RowSnapshot {
@@ -55,6 +56,8 @@ interface Session {
   fromIndex: number
   rowCount: number
   rows: Heading[]
+  collapsedRoots?: readonly Heading[]
+  allCollapsed: boolean
   rowsDirty: boolean
   rowStart: number
   rowEnd: number
@@ -128,14 +131,14 @@ const plugin = definePlugin({
       const current = session
       if (!current?.records) return
       await enqueue(current, () =>
-        changeFold(current, async () => current.records!.resetCollapsed(true), false),
+        changeFold(current, async () => current.records!.resetCollapsed(true), 'collapse'),
       )
     },
     'outline.expandAll': async () => {
       const current = session
       if (!current?.records) return
       await enqueue(current, () =>
-        changeFold(current, async () => current.records!.resetCollapsed(false), false),
+        changeFold(current, async () => current.records!.resetCollapsed(false), 'expand'),
       )
     },
     'outline.cancel': async () => {
@@ -256,6 +259,7 @@ function beginSession(
     fromIndex: 0,
     rowCount: defaultRows,
     rows: [],
+    allCollapsed: false,
     rowsDirty: true,
     rowStart: 0,
     rowEnd: 0,
@@ -282,6 +286,7 @@ function stopSession(): Promise<void> {
   if (!current) return cleanupQueue
   current.alive = false
   delete current.rowSnapshot
+  delete current.collapsedRoots
   current.navigation.abort()
   if (current.startTimer !== undefined) clearTimeout(current.startTimer)
   if (current.refreshTimer !== undefined) clearTimeout(current.refreshTimer)
@@ -404,15 +409,17 @@ async function buildIndex(current: Session): Promise<void> {
 async function changeFold(
   current: Session,
   action: () => Promise<void>,
-  persist = true,
+  mode: 'collapse' | 'expand' | 'individual' = 'individual',
 ): Promise<void> {
   assertCurrent(current)
   delete current.rowSnapshot
   current.rebuilding = true
   current.rowsDirty = true
+  current.allCollapsed = false
   try {
     await action()
-    if (persist) await current.records!.flush()
+    if (mode === 'individual') await current.records!.flush()
+    current.allCollapsed = mode === 'collapse' && current.status === 'complete'
     current.revision++
     current.followActive = true
   } catch (error) {
@@ -481,15 +488,22 @@ async function prepareRows(current: Session, request: number): Promise<void> {
   // rows dirty; a document or version change creates a new session.
   const canReuse =
     current.status === 'complete' && current.preparedActiveLine !== undefined && !current.rowsDirty
+  const roots =
+    current.allCollapsed && current.status === 'complete' ? current.collapsedRoots : undefined
   let activeVisible = current.activeVisible
-  if (!canReuse || current.preparedActiveLine !== activeLine) {
+  if (roots) {
+    // The last root at or before the caret is the visible ancestor of every
+    // heading beneath it. A document can also start with unheaded text.
+    activeVisible = roots.length - 1
+    while (activeVisible >= 0 && roots[activeVisible]!.line > activeLine) activeVisible--
+  } else if (!canReuse || current.preparedActiveLine !== activeLine) {
     const activeOrdinal =
       current.status !== 'complete' && activeLine > current.scannedLines
         ? -1
         : await records.atLine(activeLine)
-    const active = await records.get(activeOrdinal)
-    activeVisible = active ? await records.rank(active.ordinal) : -1
-    if (active && activeVisible < 0) {
+    activeVisible = await records.rank(activeOrdinal)
+    if (activeOrdinal >= 0 && activeVisible < 0) {
+      const active = (await records.get(activeOrdinal))!
       for (const ordinal of active.ancestors) {
         const ancestor = (await records.get(ordinal))!
         const rank = await records.rank(ordinal)
@@ -506,7 +520,9 @@ async function prepareRows(current: Session, request: number): Promise<void> {
   if (followActive && activeVisible >= 0) start = Math.max(0, activeVisible - Math.floor(count / 2))
   const end = Math.min(records.visibleSize, start + count)
   let rows = current.rows
-  if (current.rowsDirty || start !== current.rowStart || end !== current.rowEnd) {
+  if (roots) {
+    rows = roots.slice(start, end)
+  } else if (current.rowsDirty || start !== current.rowStart || end !== current.rowEnd) {
     const sharedStart = Math.max(start, current.rowStart)
     const sharedEnd = Math.min(end, current.rowEnd)
     if (!canReuse || sharedStart >= sharedEnd) {
@@ -530,6 +546,16 @@ async function prepareRows(current: Session, request: number): Promise<void> {
   // A user can request another range while storage is awaited. Commit only the
   // newest request; the cache work is reusable, but its viewport is obsolete.
   if (!wanted()) return
+  // A global reset on a completed index always yields the same roots. Retain
+  // only a whole, bounded root list, never a partial scan or an individual fold.
+  if (
+    current.allCollapsed &&
+    !roots &&
+    start === 0 &&
+    end === records.visibleSize &&
+    rows.reduce((sum, row) => sum + row.title.length, 0) <= maximumRootTitleUnits
+  )
+    current.collapsedRoots = rows
   if (current.status === 'complete') current.preparedActiveLine = activeLine
   current.activeVisible = activeVisible
   delete current.pendingWindowRequest
@@ -667,7 +693,9 @@ function panel(current: Session, rows: readonly SdkRendererOutput[]): SdkRendere
   children.push(
     span(
       rows,
-      state === 'complete' ? 'plugin-virtual-list plugin-tree-retain-rows-v1' : 'plugin-virtual-list',
+      state === 'complete'
+        ? 'plugin-virtual-list plugin-tree-retain-rows-v1'
+        : 'plugin-virtual-list',
       {
         role: 'tree',
         'aria-label': '文档大纲',

@@ -225,8 +225,83 @@ function gate() {
 }
 
 describe('complete paged outline index', () => {
+  it('reuses a complete collapsed root list without losing duplicate targets or local folds', async () => {
+    const source = Array.from({ length: 18000 }, (_, i) =>
+      heading(
+        i % 15 === 0 ? 'Duplicate' : `Dense ${i}`,
+        i * 2 + 1,
+        i % 900 === 0 ? 1 : i % 30 === 0 ? 2 : 3 + (i % 4),
+      ),
+    )
+    const env = setup(source, 36001)
+    render('doc', 1, 18004)
+    await complete()
+    const store = env.stores[0]!
+    const links = () => elements(render(), (e) => e.action?.command === 'outline.gotoHeading')
+    const collapse = async () => {
+      await plugin.commands['outline.collapseAll']()
+      await vi.waitFor(() => expect(links()).toHaveLength(20))
+      expect(links().map((e) => e.action?.input)).toMatchObject(
+        Array.from({ length: 20 }, (_, i) => ({ ordinal: i * 900, line: i * 1800 + 1 })),
+      )
+    }
+    await collapse()
+    expect(links()[10]?.attributes['aria-current']).toBe('location')
+    const toggle = elements(render(), (e) => e.action?.command === 'outline.toggleHeading')[10]!
+    await plugin.commands['outline.toggleHeading']({}, toggle.action!.input)
+    await vi.waitFor(() => expect(links().length).toBeGreaterThan(20))
+    await plugin.commands['outline.expandAll']()
+    await vi.waitFor(() => expect(links()).toHaveLength(160))
+    render('doc', 1, 1)
+    await vi.waitFor(() => expect(links()[0]?.attributes['aria-current']).toBe('location'))
+    store.get.mockClear()
+    await collapse()
+    expect(store.get).not.toHaveBeenCalled()
+    expect(links()[0]?.attributes['aria-current']).toBe('location')
+    await plugin.commands['outline.gotoHeading']({}, links()[10]!.action!.input)
+    expect(env.revealLocation).toHaveBeenCalledWith(
+      { documentId: 'doc', version: 1, from: source[9000]!.from },
+      { signal: expect.any(AbortSignal) },
+    )
+    await vi.waitFor(() => expect(links()[10]?.attributes['aria-current']).toBe('location'))
+  }, 15000)
+
+  it('keeps preamble text unselected and respects a smaller viewport when revisiting roots', async () => {
+    setup(
+      [
+        heading('A', 12),
+        heading('Child', 16, 2),
+        heading('B', 21),
+        heading('C', 25),
+        heading('Child', 27, 2),
+      ],
+      30,
+    )
+    render('doc', 1, 1)
+    await complete()
+    await plugin.commands['outline.collapseAll']()
+    await vi.waitFor(() => expect(rows(render())).toHaveLength(3))
+    await plugin.commands['outline.expandAll']()
+    await vi.waitFor(() => expect(rows(render())).toHaveLength(5))
+    await plugin.commands['outline.collapseAll']()
+    await vi.waitFor(() => expect(rows(render())).toHaveLength(3))
+    expect(activeTitle(render())).toBeUndefined()
+    render('doc', 1, 1, { from: 1, to: 3 })
+    await vi.waitFor(() => expect(rows(render())).toHaveLength(2))
+    expect(
+      elements(render(), (e) => e.action?.command === 'outline.gotoHeading').map((e) => e.text),
+    ).toEqual(['B', 'C'])
+    render('doc', 1, 30)
+    await vi.waitFor(() => expect(activeTitle(render())).toBe('C'))
+    render('doc', 1, 16)
+    await vi.waitFor(() => expect(activeTitle(render())).toBe('A'))
+  })
+
   it('echoes only immutable rows of the same unfocused window while a new range is pending', async () => {
-    setup(Array.from({ length: 220 }, (_, i) => heading('Duplicate', i + 1)), 220)
+    setup(
+      Array.from({ length: 220 }, (_, i) => heading('Duplicate', i + 1)),
+      220,
+    )
     render()
     await complete()
     await vi.waitFor(() => expect(rows(render())).toHaveLength(160))
@@ -1109,6 +1184,25 @@ describe('bounded scan progress refreshes', () => {
     expect(rows(render())).toHaveLength(1)
     await vi.advanceTimersByTimeAsync(200)
     expect(env.requestUpdate).toHaveBeenCalledTimes(published)
+  })
+
+  it('never reuses an incomplete root list after the scan appends another subtree', async () => {
+    const { controlled } = await startProgressScan()
+    await plugin.commands['outline.collapseAll']()
+    await vi.advanceTimersByTimeAsync(2)
+    expect(rows(render())).toHaveLength(1)
+    controlled.emit([heading('Other', 50), heading('Other child', 57, 2)])
+    controlled.emit(undefined, 'complete')
+    await vi.advanceTimersByTimeAsync(2)
+    expect(rows(render())).toHaveLength(2)
+    await plugin.commands['outline.expandAll']()
+    await vi.advanceTimersByTimeAsync(2)
+    expect(rows(render())).toHaveLength(4)
+    await plugin.commands['outline.collapseAll']()
+    await vi.advanceTimersByTimeAsync(2)
+    expect(
+      elements(render(), (e) => e.action?.command === 'outline.gotoHeading').map((e) => e.text),
+    ).toEqual(['Root', 'Other'])
   })
 
   it('lets an explicit scroll request preempt pending progress without discarding the requested slice', async () => {

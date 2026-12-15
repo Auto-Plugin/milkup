@@ -343,8 +343,7 @@ class Visibility {
   }
   async selectRange(start: number, end: number): Promise<number[]> {
     const count = this.visibleCount
-    if (start < 0 || end > count || end - start > 16)
-      throw new Error('大纲可见记录缺失')
+    if (start < 0 || end > count || end - start > 16) throw new Error('大纲可见记录缺失')
     const ranks = Array.from({ length: end - start }, (_, offset) => start + offset)
     // visibleCount applies the current epoch. Only a tree with no hidden rows
     // has a one-to-one mapping from every visible rank to the same ordinal.
@@ -400,6 +399,7 @@ class Visibility {
   }
   async rank(ordinal: number): Promise<number> {
     if (ordinal < 0 || ordinal >= this.count) return -1
+    if (this.visibleCount === this.count && Number.isSafeInteger(ordinal)) return ordinal
     let node = this.current(this.root),
       level = this.level,
       index = 0,
@@ -421,6 +421,7 @@ class Visibility {
   }
   async atLine(line: number): Promise<number> {
     if (!this.count) return -1
+    if (line >= this.root.lastLine) return this.count - 1
     let node = this.current(this.root),
       level = this.level,
       index = 0
