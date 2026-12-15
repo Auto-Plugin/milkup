@@ -12,6 +12,7 @@ $out = 'D:\me\milkup-2544-inputs-' + [guid]::NewGuid().ToString('N')
 $commit = git rev-parse HEAD
 python -I -B scripts/release/linux-webkit-inputs/test_renew.py -v
 python -I -B scripts/release/linux-webkit-inputs/test_compose.py -v
+python -I -B scripts/release/linux-webkit-inputs/test_build_resources.py -v
 python -I -B scripts/release/linux-webkit-inputs/renew.py --sdk $sdk --out $out --commit $commit --stage
 python -I -B "$out/candidate/run-verified.py" --check-only
 ```
@@ -28,6 +29,14 @@ python -I -B "$out/candidate/run-verified.py" --check-only
 `baseSeries` 标识经核对的基础补丁集。`--stage` 从维护版上游源码提取受影响的文件，叠加[组字与焦点补丁](patches/README.md)。准备工具依次以 PDF 在前、输入法在前两种顺序应用全部变更，并逆向还原。每步都校验文件前后摘要，两种顺序的最终源码必须相同。额外补丁不能修改 PDF 补丁触及的文件。
 
 `joint` 标识实际交给编译器的联合 ZIP。十个补丁的顺序和摘要见 `candidate/changes.json` 的 `composition`，逐文件摘要在 ZIP 内的 `series/manifest.json` 和 `source-replay.json`。联合源码、客机校验器、构建脚本和输出清单逐层绑定。签名覆盖上游源码及软件包索引，联合补丁与编译结果另以摘要固定。它们均不代表最终安装包已签名。应用进程与 WebProcess 必须来自同一代构建。
+
+## 本地构建资源
+
+准备清单共 1,250 个文件，包含 `build_resources.py`。其 SHA-256 与配置跟踪脚本的 SHA-256 同时写入原生工作器及 `candidate.resources`。调度器不替换编译器或更改优化、链接和安装参数。初次构建必须使用新的工作目录。
+
+一个独占的 Ubuntu 26.04 客机只执行一份联合构建。启动时宿主至少有 15 GiB 可用物理内存和 80 GiB 可用工作磁盘。编译上限为两项。编译器与链接器必须在 CMake 缓存和 Ninja 规则中均有可验证的调度入口，不能确认时整库只用单任务。链接时不再接纳并行编译。
+
+宿主只通过专用单向通道告知是否允许第二项任务。内存低于 3 GiB 时停止许可，连续三次达到 5 GiB 后才重新许可。客机由 root 维护 `/run/milkup-capacity/parallel`，内容为单调时钟纳秒数及一位许可，用空格分隔并以换行结尾。工作器将该目录只读挂载到隔离环境。无许可、信号超过 15 秒、时间倒退或客机可用内存低于 4 GiB 时切回单任务。已开始的编译会正常结束，客机至少有 6 GiB 可用内存且宿主许可后才能启动第二项。资源决定与退出码见 `joint-work/evidence/build-resources.jsonl`。
 
 ## 2026-12-13 交接
 

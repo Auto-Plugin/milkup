@@ -33,7 +33,7 @@ def compare(stage, receipt_sha, target):
     live = read(replay / "live-recheck.json")
     checked = read(stage / "candidate-check.json")
     need(prep["targetApplication"] == checked["app"] == target
-         and checked["files"] == 1249 and checked["nativeBuild"] is False
+         and checked["files"] == 1250 and checked["nativeBuild"] is False
          and checked["manifest"] == sha(candidate / "input-manifest.json") == prep["candidate"]["manifest"]
          and sha(candidate / "run-verified.py") == prep["candidate"]["launcher"], "different candidate")
     for name, pin in prep["checks"].items():

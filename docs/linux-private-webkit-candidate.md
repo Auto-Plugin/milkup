@@ -29,10 +29,12 @@ python3 -I -B /diag/recheck-inputs.py
 
 ## 真正构建和验证
 
-整库仍需协调独占时段，主机实测可用物理内存至少 15 GiB 并满足磁盘、并发、虚拟化准入。使用专用无网卡、非容器的 Ubuntu 26.04 amd64 客机，UID 1000，可信 bwrap，客机可用内存至少 8 GiB，scratch 起始 24 GiB、运行保留 12 GiB。保留原单并发、时效和日志上限。历史 3 GiB 客机不能承担整库。将新候选目录只读挂在 `/media/candidate`。
+整库需要独占时段。主机实测至少有 15 GiB 可用物理内存和 80 GiB 工作盘空闲空间。使用专用无网卡、非容器的 Ubuntu 26.04 amd64 客机，UID 1000，可信 bwrap，客机可用内存至少 8 GiB。工作盘初始至少 24 GiB，运行时保留 12 GiB，导出前保留 13 GiB。按[资源控制规则](../scripts/release/linux-webkit-inputs/README.md#本地构建资源)最多同时编译两项，内存不足降至一项。签名时效和日志上限始终生效。
+
+将新候选目录只读挂在 `/media/candidate`。启动前独立固定本地作业结束时间，其上限早于联合签名材料的最早截止，另留证据导出、组包和安装验证时间。`remaining` 是启动时按该绝对结束时间计算的正整数秒数。运行途中不能延长窗口或更换签名材料。
 
 ```sh
-timeout 210m python3 -I -B /media/candidate/run-verified.py --native --work /scratch/joint-work --out /scratch/joint-proof
+timeout "${remaining}s" python3 -I -B /media/candidate/run-verified.py --native --work /scratch/joint-work --out /scratch/joint-proof
 ```
 
 取回 `joint-proof` 中的 `artifacts.json`、`progress.json`、`joint-runtime.tar.gz`、`compile-proof.zip`，另取 `joint-work/execution/build/install_manifest.txt`。先按下文“同代原生 PDF 探针”编译 `probe`，再将它与这些文件一同交接。这些文件共同组成下方的 `$inputs`。独立记录 `$pins` JSON，键为 `sourceSha`（完整应用提交）、`sdkProfile`（核验后的 SDK 配置 SHA-256），以及 `artifacts.json`、`progress.json`、`install_manifest.txt`、`probe`、`install.json` 五个文件的 SHA-256。最后一项取自真正的 `joint-work/evidence/install.json`。独立保留此 JSON 本身的 SHA-256 作为 `$pins_sha`。不接受历史对象、单独的 QA 引擎包或会话环境注入。

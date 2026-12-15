@@ -273,6 +273,64 @@ def bind_composition(root, manifest):
     return {"base": compose.BASE, "archive": manifest["joint"], "patches": order}
 
 
+def resource_commands(data, commit, gate_sha, trace_sha):
+    require(re.fullmatch("[0-9a-f]{40}", commit) and
+            all(re.fullmatch("[0-9a-f]{64}", value) for value in (gate_sha, trace_sha)),
+            "invalid native build binding")
+    start = "    run(ns+['--',*py,loc+'trace.py'],out/'trace-driver.log',work,live=out)"
+    prepare = f"""    check(sha(HERE/'build_resources.py')=='{gate_sha}', 'wrong resource controller')
+    check(sha(HERE/'trace.py')=='{trace_sha}', 'wrong trace entry')
+    capacity=Path('/run/milkup-capacity')
+    if capacity.exists():
+        check(capacity.is_dir() and capacity.resolve(strict=True)==capacity and
+              capacity.stat().st_uid==0 and not capacity.stat().st_mode & 0o022, 'unsafe host monitor')
+        (exe/'host-capacity').mkdir()
+        ns+=['--ro-bind',str(capacity),'/work/host-capacity']
+"""
+    data = substitute(data, start, prepare + start)
+    return substitute(data, "['--','/usr/bin/cmake','--build','/work/build','--parallel','1']",
+                       f"['--',*py,loc+'build_resources.py','build','{commit}']")
+
+
+def resource_trace(data):
+    # CMake records compiler and linker launchers in the existing traced graph.
+    # The command arguments and the release flags of every target are unchanged.
+    options = [f"-DCMAKE_{language}_{kind}_LAUNCHER:STRING=/usr/bin/python3;-I;-B;"
+               f"/diag/pdf-build-2544-ubuntu/build_resources.py;{role}"
+               for language in ("C", "CXX") for kind, role in (("COMPILER", "compile"), ("LINKER", "link"))]
+    start = "summary=run_traced(args,"
+    return substitute(data, start, "args.extend(" + repr(options) + ")\n" + start)
+
+
+def bind_resources(root, manifest, changes, commit):
+    files = manifest["files"]
+    name = compose.PREFIX + "build_resources.py"
+    require(name not in files and len(files) == 1249, "unexpected resource inputs")
+    gate = root / "inputs" / name
+    copy(HERE / "build_resources.py", gate)
+    compile(gate.read_bytes(), name, "exec")
+    gate_sha = sha(gate)
+    files[name] = dict(bytes=gate.stat().st_size, sha256=gate_sha)
+
+    def rewrite(name, transform):
+        row = files[name]
+        path = checked(root / "inputs" / name, row["sha256"])
+        data = transform(path.read_bytes())
+        compile(data, name, "exec")
+        path.write_bytes(data)
+        row.update(bytes=len(data), sha256=sha(path))
+        return row["sha256"]
+
+    trace = rewrite(compose.PREFIX + "trace.py", resource_trace)
+    previous = changes["native"]
+    require(previous == files[compose.PREFIX + "native-full.py"]["sha256"], "different native worker")
+    native = rewrite(compose.PREFIX + "native-full.py",
+                     lambda b: resource_commands(b, commit, gate_sha, trace))
+    rewrite("joint_worker.py", lambda b: substitute(b, previous, native))
+    changes["native"] = native
+    return dict(controller=gate_sha, trace=trace, maxCompilerJobs=2)
+
+
 def stage(ix, out, commit, cutoff):
     materialize = importlib.import_module("materialize")
     materialize.main()
@@ -284,6 +342,7 @@ def stage(ix, out, commit, cutoff):
             and changes["manifest"] == sha(manifest), "unexpected predecessor or expiry")
     bind_worker(root, m, changes, commit, cutoff)
     changes["composition"] = bind_composition(root, m)
+    changes["resources"] = bind_resources(root, m, changes, commit)
     ix.save(manifest, m)
     changes.update(manifest=sha(manifest), targetApplication=commit, previousTarget=PREVIOUS)
     ix.save(root / "changes.json", changes)
@@ -295,10 +354,10 @@ def stage(ix, out, commit, cutoff):
                          check=True, text=True, capture_output=True)
     check = json.loads(run.stdout)
     require(check["app"] == commit and check["manifest"] == sha(manifest) and check["deadline"] == cutoff
-            and check["nativeBuild"] is False and check["files"] == 1249, "incorrect staged generation")
+            and check["nativeBuild"] is False and check["files"] == 1250, "incorrect staged generation")
     ix.save(out / "candidate-check.json", check)
     return dict(launcher=sha(launcher), manifest=sha(manifest), profile=m["profile"], joint=m["joint"],
-                files=check["files"], binder=changes["unchangedBinder"],
+                files=check["files"], resources=changes["resources"], binder=changes["unchangedBinder"],
                 originalInputLock=changes["unchanged29InputLock"],
                 originChanges=len(changes["packageOriginChanges"]))
 
