@@ -645,6 +645,7 @@ const developerStatusNoticeStorageKey = 'milkup.desktop.developer.showStatusNoti
 let showDeveloperStatusNotice = readOptionalPreference(developerStatusNoticeStorageKey) === 'true'
 let recentFiles: readonly RecentFileEntry[] = []
 let disposeFileWatchEvents: (() => void) | undefined
+let disposeWorkspaceFocus: (() => void) | undefined
 let sidebarCollapsed = true
 let sidebarWidth = initialSidebarWidth
 let menuOpen = false
@@ -2629,6 +2630,8 @@ globalThis.addEventListener(
       }
     }
     if (event.key === 'F6' && !event.altKey && !isPrimaryShortcut(event)) {
+      // The GTK window owns this shortcut. A key it declined belongs to the IME.
+      if (platform === 'linux' && isTauriRuntime()) return
       event.preventDefault()
       if (!menuOpen) cycleWorkspaceFocus(event.shiftKey)
       return
@@ -5740,6 +5743,27 @@ function configureWindowChrome(currentPlatform: DesktopPlatform): void {
       await window.onResized(() => {
         void syncWindowMaximizedState()
       })
+      if (currentPlatform === 'linux') {
+        disposeWorkspaceFocus = await window.listen<boolean>(
+          'milkup-workspace-focus',
+          ({ payload }) => {
+            const active = document.activeElement
+            if (
+              typeof payload !== 'boolean' ||
+              document.hidden ||
+              recoveryDialogOpen ||
+              backgroundFocusBlocked() ||
+              isDocumentSaving() ||
+              !active ||
+              !appRoot.contains(active) ||
+              active.closest('[inert]') ||
+              appRoot.querySelector('[data-editor-context-menu]:not([hidden])')
+            )
+              return
+            cycleWorkspaceFocus(payload)
+          },
+        )
+      }
     })
     .catch(() => {
       appRoot.dataset.customChrome = 'false'
@@ -6753,6 +6777,7 @@ globalThis.addEventListener('unload', () => {
   hostContextActions.dispose()
   hostContextEditing.dispose()
   void desktopPluginUi.dispose()
+  disposeWorkspaceFocus?.()
   disposeFileWatchEvents?.()
   scheduleLargeDocumentPreviewClose()
 })

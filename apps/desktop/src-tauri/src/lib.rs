@@ -30,6 +30,8 @@ mod appearance_theme_store;
 mod frontend_mermaid_guard;
 mod frontend_mermaid_document;
 mod frontend_mermaid_audit;
+#[cfg(target_os = "linux")]
+mod gtk_workspace_focus;
 mod native_search;
 mod official_releases;
 pub mod output;
@@ -1091,6 +1093,10 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             startup_timing::mark("setup-enter");
+            #[cfg(target_os = "linux")]
+            gtk_workspace_focus::install(
+                app.get_webview_window("main").ok_or("Main WebView missing")?,
+            )?;
             #[cfg(windows)]
             {
                 let registry = app
