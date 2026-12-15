@@ -957,7 +957,15 @@
  
 --- a/Source/WebKit/WebProcess/WebPage/glib/WebPageGLib.cpp
 +++ b/Source/WebKit/WebProcess/WebPage/glib/WebPageGLib.cpp
-@@ -149,11 +149,27 @@
+@@ -37,6 +37,7 @@
+ #include "WebPageProxyMessages.h"
+ #include "WebProcess.h"
+ #include "WebProcessExtensionManager.h"
++#include <WebCore/DocumentPage.h>
+ #include <WebCore/DocumentView.h>
+ #include <WebCore/Editor.h>
+ #include <WebCore/FocusController.h>
+@@ -149,11 +150,27 @@
      return targetFrame;
  }
  
@@ -985,7 +993,7 @@
  
  enum class SurrogatePairDirection : bool { Backward, Forward };
  
-@@ -389,6 +405,14 @@
+@@ -389,6 +406,14 @@
  void WebPage::sendInputMethodState(Element* element, InhibitOnScreenKeyboard inhibitOnScreenKeyboard)
  {
      auto state = inputMethodStateForElement(element);
