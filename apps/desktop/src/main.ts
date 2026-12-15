@@ -3172,11 +3172,8 @@ function applyEditorViewState(): void {
     return
   }
 
-  if (sourceView) {
+  if (!view || sourceView) {
     recreateEditorView()
-  }
-
-  if (!view) {
     return
   }
 
@@ -3319,7 +3316,7 @@ function createNewDocument(): void {
 
   clearSearchResults()
   unwatchCurrentFile()
-  clearPluginDocumentPresentation()
+  resetDocumentView()
   scheduleLargeDocumentPreviewClose()
   state = new EditorState({
     doc: new MemoryTextDocument(messages.newDocumentSource),
@@ -3606,7 +3603,7 @@ async function openDocumentResult(
   }
 
   unwatchCurrentFile()
-  clearPluginDocumentPresentation()
+  resetDocumentView()
   scheduleLargeDocumentPreviewClose()
   clearSearchResults()
   recovery?.endDocument()
@@ -3643,6 +3640,7 @@ function openPluginDocumentResult(
 ): void {
   void recovery?.endDocument()
   unwatchCurrentFile()
+  resetDocumentView()
   scheduleLargeDocumentPreviewClose()
   clearSearchResults()
   documentSourcePath = result.sourcePath
@@ -3685,7 +3683,14 @@ function openPluginDocumentResult(
   focusActiveView()
 }
 
-function clearPluginDocumentPresentation(): void {
+function resetDocumentView(): void {
+  // Native composition targets the focused element. Retire it with the document
+  // so a delayed commit cannot reach the next document through the same control.
+  view?.destroy()
+  view = undefined
+  sourceView?.destroy()
+  sourceView = undefined
+  editorRoot.replaceChildren()
   mermaidFenceModes.reset()
   presentationDocumentIdentity = {}
   documentPresentation = 'markdown'
@@ -3730,7 +3735,7 @@ async function commitLargeDocumentPreview(
 ): Promise<void> {
   const documentId = preview.documentId
   unwatchCurrentFile()
-  clearPluginDocumentPresentation()
+  resetDocumentView()
   clearSearchResults()
   currentOpenPolicy = openPolicy
   recovery?.endDocument()
@@ -4593,7 +4598,7 @@ async function revealCurrentFile(): Promise<void> {
 function closeCurrentDocument(): void {
   void recovery?.endDocument()
   unwatchCurrentFile()
-  clearPluginDocumentPresentation()
+  resetDocumentView()
   scheduleLargeDocumentPreviewClose()
   clearSearchResults()
   state = new EditorState({
