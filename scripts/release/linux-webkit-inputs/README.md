@@ -26,9 +26,9 @@ python -I -B "$out/candidate/run-verified.py" --check-only
 
 ## 引擎源码与包的对应关系
 
-`baseSeries` 标识经核对的基础补丁集。`--stage` 从维护版上游源码提取受影响的文件，叠加[组字与焦点补丁](patches/README.md)。准备工具依次以 PDF 在前、输入法在前两种顺序应用全部变更，并逆向还原。每步都校验文件前后摘要，两种顺序的最终源码必须相同。额外补丁不能修改 PDF 补丁触及的文件。
+`baseSeries` 标识经核对的基础补丁集。`--stage` 从维护版上游源码提取受影响的文件，叠加[组字与打印补丁](patches/README.md)。准备工具分别按 PDF 在前、输入法在前和实际安装顺序应用所有变更并逆向还原。每一步都核对文件前后摘要，三个顺序的最终源码必须相同。输入法和打印变更的目标文件互斥。打印补丁只允许修改指定的绘制文件，后续修改同一文件时必须与前一步摘要连续。
 
-`joint` 标识实际交给编译器的联合 ZIP。十个补丁的顺序和摘要见 `candidate/changes.json` 的 `composition`，逐文件摘要在 ZIP 内的 `series/manifest.json` 和 `source-replay.json`。联合源码、客机校验器、构建脚本和输出清单逐层绑定。签名覆盖上游源码及软件包索引，联合补丁与编译结果另以摘要固定。它们均不代表最终安装包已签名。应用进程与 WebProcess 必须来自同一代构建。
+`joint` 标识实际交给编译器的联合 ZIP。十三个补丁的顺序和摘要见 `candidate/changes.json` 的 `composition`，逐文件摘要在 ZIP 内的 `series/manifest.json` 和 `source-replay.json`。联合源码、客机校验器、构建脚本和输出清单逐层绑定。签名覆盖上游源码及软件包索引，联合补丁与编译结果另以摘要固定。它们均不代表最终安装包已签名。应用进程与 WebProcess 必须来自同一代构建。
 
 ## 本地构建资源
 

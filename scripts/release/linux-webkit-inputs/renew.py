@@ -250,8 +250,8 @@ def bind_composition(root, manifest):
     engine = inputs / compose.PREFIX
     require(manifest["joint"] == compose.BASE and manifest["source"] == compose.SOURCE,
             "unexpected engine input")
-    patch = compose.read_file(HERE / "patches" / compose.PATCH)
-    archive = compose.compose(engine, patch)
+    additions = {name: compose.read_file(HERE / "patches" / name) for name in compose.LOCAL_PATCHES}
+    archive = compose.compose(engine, additions)
     require(compose.sha(archive) == private_webkit.JOINT, "unreviewed joint series")
     updates = {
         compose.PREFIX + compose.ARCHIVE: archive,
@@ -268,7 +268,8 @@ def bind_composition(root, manifest):
         row.update(bytes=len(data), sha256=sha(path))
     with tempfile.TemporaryDirectory() as tmp:
         order = private_webkit.independent_source(engine, Path(tmp))
-    require(order[-1] == [compose.PATCH, compose.sha(patch)], "incorrect GTK source binding")
+    require(order[9:] == [[name, compose.sha(data)] for name, data in additions.items()],
+            "incorrect local source binding")
     manifest["joint"] = private_webkit.JOINT
     return {"base": compose.BASE, "archive": manifest["joint"], "patches": order}
 

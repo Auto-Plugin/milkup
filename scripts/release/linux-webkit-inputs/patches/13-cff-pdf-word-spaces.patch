@@ -1,0 +1,86 @@
+--- a/Source/ThirdParty/skia/src/pdf/SkPDFDevice.cpp
++++ b/Source/ThirdParty/skia/src/pdf/SkPDFDevice.cpp
+@@ -1015,7 +1015,74 @@
+     SkBulkGlyphMetricsAndPaths paths{pdfStrike->fPath.fStrikeSpec};
+     auto glyphs = paths.glyphs(glyphRun.glyphsIDs());
+ 
+-    while (SkClusterator::Cluster c = clusterator.next()) {
++    // Some readers discard an isolated space and reconstruct word gaps from
++    // estimated Type 3 font metrics. Preserve that space with one adjacent
++    // letter as a single ActualText span. Only the PDF iterator is grouped.
++    const auto positions = glyphRun.positions();
++    const auto starts = glyphRun.clusters();
++    const auto& ctm = this->localToDevice();
++    const bool horizontalCff = initialFontType == SkAdvancedTypefaceMetrics::kOther_Font &&
++            metrics->fType == SkAdvancedTypefaceMetrics::kCFF_Font && !pdfStrike->fHasMaskFilter &&
++            glyphRunFont.getSkewX() == 0 && glyphRunFont.getScaleX() > 0 &&
++            ctm.isScaleTranslate() && ctm.getScaleX() > 0 && ctm.getScaleY() > 0 &&
++            !clusterator.reversedChars() && starts.size() == glyphCount && starts[0] == 0 &&
++            positions.size() == glyphCount && std::is_sorted(starts.begin(), starts.end());
++    auto canPairSpace = [&](const SkClusterator::Cluster& left,
++                            const SkClusterator::Cluster& right) {
++        if (!horizontalCff || left.fGlyphCount != 1 || right.fGlyphCount != 1 ||
++            left.fTextByteLength != 1 || right.fTextByteLength != 1 || !left.fUtf8Text ||
++            left.fUtf8Text + 1 != right.fUtf8Text || left.fGlyphIndex + 1 != right.fGlyphIndex ||
++            right.fGlyphIndex >= glyphCount) {
++            return false;
++        }
++        auto letter = [](char v) { return ('A' <= v && v <= 'Z') || ('a' <= v && v <= 'z'); };
++        const char a = *left.fUtf8Text;
++        const char b = *right.fUtf8Text;
++        if (!((a == ' ' && letter(b)) || (letter(a) && b == ' '))) {
++            return false;
++        }
++        const uint32_t i = left.fGlyphIndex;
++        if (positions[i].y() != positions[i + 1].y() || !(positions[i].x() < positions[i + 1].x())) {
++            return false;
++        }
++        SkRect ink = SkRect::MakeEmpty();
++        for (uint32_t j = i; j <= i + 1; ++j) {
++            const SkGlyphID id = glyphIDs[j];
++            const SkUnichar code = j == i ? a : b;
++            if (!id || id >= numGlyphs || id >= glyphToUnicode.size() ||
++                glyphToUnicode[id] != code || typeface.unicharToGlyph(code) != id ||
++                glyphToUnicodeEx.find(id) || !(glyphs[j]->advanceX() > 0)) {
++                return false;
++            }
++            SkRect bounds = get_glyph_bounds_device_space(glyphs[j], textScaleX, textScaleY,
++                                                           positions[j] + offset, ctm);
++            if (code == ' ') {
++                if (!bounds.isEmpty() || !contains(clipStackBounds, {bounds.x(), bounds.y()})) {
++                    return false;
++                }
++            } else {
++                if (bounds.isEmpty()) {
++                    return false;
++                }
++                ink = bounds;
++            }
++        }
++        // Require the letter and both advances to be inside the actual clip.
++        const SkPoint start = positions[i] + offset;
++        const SkPoint end = positions[i + 1] + offset;
++        const SkScalar finish = end.x() + advanceScale * glyphs[i + 1]->advanceX();
++        ink.join(ctm.mapRect(SkRect::MakeLTRB(start.x(), start.y() - textSize,
++                                               finish, end.y() + textSize * 0.25f)));
++        return clipStackBounds.contains(ink) && this->cs().quickContains(ink);
++    };
++
++    for (auto c = clusterator.next(); c; ) {
++        auto next = clusterator.next();
++        if (canPairSpace(c, next)) {
++            c.fGlyphCount = 2;
++            c.fTextByteLength = 2;
++            next = clusterator.next();
++        }
+         int glyphIndex = c.fGlyphIndex;
+         int glyphLimit = glyphIndex + c.fGlyphCount;
+ 
+@@ -1110,6 +1177,7 @@
+             }
+             glyphPositioner.writeGlyph(encodedGlyph, advance, xy);
+         }
++        c = next;
+     }
+ }
+ 

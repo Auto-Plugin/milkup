@@ -38,13 +38,13 @@ HELPERS = {"web": "WebKitWebProcess", "network": "WebKitNetworkProcess",
            "pc": "webkit2gtk-4.1.pc", "typelib": "WebKit2-4.1.typelib"}
 UPSTREAM = "de57254e61b024d60f2a17455c7bcee50722a118f2b623afa0ad42ad1d2c0b6d"
 UPSTREAM_SIGNER = "5AA3BC334FD7E3369E7C77B291C559DBE4C9123B"
-JOINT = "95d8b3ae7228babe2442b9020b7c0dbd7a5d04b2be69f8eb0b45ffe2d3662cce"
+JOINT = "f92ae0b9fc70f076e0e98224b283dfe7eafe9e130b75a4e6b561374c8eb1470d"
 ARCHIVE = "webkitgtk-2544-ime-pdf-private-install.zip"
 PINS = {
     ARCHIVE: JOINT,
     "series/manifest.json": "c01bfd0921e1cfa0fd5e6cf3a61abb5e3b1cc9207b508576575ffa6219e2eb9c",
     "bind-nine.py": "8868cb9b1e9926a2e260c659cbd05b9179d068a151260b3401c24aacec180182",
-    "joint.py": "45239dec3aa60110cacdd4c0609d4ca624e995f6cf0859f6d6463c1e8a0381a2",
+    "joint.py": "d092f528050806d2ec7c6e64c9b34a5f185149e354a7d25b35f97096304e3a94",
     "nine-original/contract.json": "ddbc141de6af2a517c8979f4305fe02fe8cc91d3a921c188aec69fd27696e48d",
     "nine-original/admission.py": "8cc0c1ce02a9d8429c7480bc6d6dc48267015c5ac113bb4692e0894ebfc295fa",
     "nine-original/evaluate.py": "20f340e84b2f64ce27264327e98274ebe6ace7b4dc63a2657f9e73b408c14959",
@@ -56,7 +56,7 @@ GIB = 1024**3
 # Canonical JSON of the two frozen tables in PINS["nine-original/contract.json"]
 # and the ordered (name, SHA-256) pairs in JOINT's series/manifest.json. Verify
 # this pin both against the original inputs and in the standalone deliverable.
-GATES_SHA256 = "b94fe009ca77110ec111190db81d8c594d7028acb1d515c1ec5aad4a1df5bee9"
+GATES_SHA256 = "8ba2435589c6223658fcd9fa1b06589c35a8bc596e51fe88bba5dc79a7602cd9"
 # Output of admission_template(), before inserting a candidate-specific contract digest.
 ADMISSION_SHA256 = "3029156cf43c7c5fab5efb332ea8e3a89d84bee76da225c547bb51710781eae8"
 
@@ -155,7 +155,7 @@ def independent_source(engine, dest):
     with zipfile.ZipFile(dest / ARCHIVE) as archive:
         joint = json.loads(archive.read("series/manifest.json"))
         rows = joint["stages"]
-        need(joint["archiveSHA256"] == UPSTREAM and len(rows) == 10
+        need(joint["archiveSHA256"] == UPSTREAM and len(rows) == 13
              and rows[:6] == read(dest / "series/manifest.json")["stages"], "joint source")
         for i, row in enumerate(rows):
             name = "series/" + safe(row["name"])

@@ -5,9 +5,17 @@ from pathlib import Path, PurePosixPath
 import zipfile
 
 HERE = Path(__file__).resolve().parent
-PIN = "95d8b3ae7228babe2442b9020b7c0dbd7a5d04b2be69f8eb0b45ffe2d3662cce"
+PIN = "f92ae0b9fc70f076e0e98224b283dfe7eafe9e130b75a4e6b561374c8eb1470d"
 GTK = ["07-ime-caret.patch", "08-ime-sync-reset.patch", "09-ime-api-test.patch",
        "10-ime-composition-ownership.patch"]
+PRINT_FIXES = {
+    "11-print-underline-origin.patch": {"Source/WebCore/rendering/TextDecorationPainter.cpp"},
+    "12-complete-harfbuzz-source.patch": {
+        "Source/WebCore/platform/graphics/ComplexTextController.cpp",
+        "Source/WebCore/platform/graphics/FontCascade.cpp",
+    },
+    "13-cff-pdf-word-spaces.patch": {"Source/ThirdParty/skia/src/pdf/SkPDFDevice.cpp"},
+}
 
 
 def require(condition, message):
@@ -27,22 +35,27 @@ def admit(archive):
                     and len(pdf["stages"]) == 6, "different PDF series")
             names = [row["name"] for row in rows]
             require(names == package.read("series/series").decode().splitlines()
-                    and names[6:] == GTK, "different patch order")
+                    and names[6:] == [*GTK, *PRINT_FIXES], "different patch order")
             members = ["series/" + name for name in names]
             members.extend(["series/series", "series/manifest.json", "source-replay.json"])
             require(sorted(package.namelist()) == sorted(members), "unexpected archive members")
-            final, protected = {}, set()
+            final, protected, gtk_files = {}, set(), set()
             for i, row in enumerate(rows):
                 data = package.read("series/" + row["name"])
                 require(hashlib.sha256(data).hexdigest() == row["sha256"], "patch digest")
                 if i < 6:
                     require(data == (HERE / "series" / row["name"]).read_bytes(), "PDF patch bytes")
                     protected.update(row["files"])
+                elif row["name"] in PRINT_FIXES:
+                    require(set(row["files"]) == PRINT_FIXES[row["name"]]
+                            and gtk_files.isdisjoint(row["files"]), "print patch scope")
+                else:
+                    gtk_files.update(row["files"])
                 for name, (before, after) in row["files"].items():
                     path = PurePosixPath(name)
                     require(not path.is_absolute() and ".." not in path.parts and path.as_posix() == name
                             and "\\" not in name, "unsafe source path")
-                    if i >= 6:
+                    if row["name"] in GTK:
                         require(name not in protected and name.startswith(
                             ("Source/WebKit/", "Source/WebCore/", "Tools/TestWebKitAPI/")), "GTK patch scope")
                     require(name not in final or before == final[name], "discontinuous source history")
@@ -50,5 +63,5 @@ def admit(archive):
             proof = json.loads(package.read("source-replay.json"))
             require(proof["tree"] == final and proof["archive"] == source["archiveSHA256"]
                     and proof["appliedPerOrder"] == proof["reversedPerOrder"] == len(rows)
-                    and proof["orders"] == ["PDF then IME", "IME then PDF"], "different source replay")
+                    and proof["orders"] == ["PDF then IME", "IME then PDF", "installation"], "different source replay")
             return rows, final

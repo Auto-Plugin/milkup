@@ -1,0 +1,17 @@
+--- a/Source/WebCore/rendering/TextDecorationPainter.cpp
++++ b/Source/WebCore/rendering/TextDecorationPainter.cpp
+@@ -201,7 +201,13 @@
+         m_context.setStrokeColor(color);
+ 
+         auto strokeStyle = textDecorationStyleToStrokeStyle(underlineStyle);
+-        auto paintRect = FloatRect { roundPointToDevicePixels(LayoutPoint { rect.location() }, deviceScaleFactor, textRun.ltr()), rect.size() };
++        auto layoutOrigin = LayoutPoint { rect.location() };
++        auto paintRect = FloatRect { roundPointToDevicePixels(layoutOrigin, deviceScaleFactor, textRun.ltr()), rect.size() };
++#if USE(SKIA)
++        // Match the inline link fragment's layout origin at fractional print scales.
++        if (m_isPrinting && m_writingMode.isHorizontal() && decoration == Style::TextDecorationLine::Flag::Underline)
++            paintRect.setX(layoutOrigin.x().toFloat());
++#endif
+ 
+         if (underlineStyle == TextDecorationStyle::Wavy)
+             strokeWavyTextDecoration(m_context, paintRect, m_isPrinting, decorationGeometry.wavyStrokeParameters, strokeStyle);

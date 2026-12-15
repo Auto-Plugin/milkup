@@ -34,8 +34,8 @@ class Series(unittest.TestCase):
             source = root / self.target
             source.parent.mkdir(parents=True)
             source.write_bytes(b"before\n")
-            rows = [dict(name=compose.PATCH, files={self.target: None})]
-            diffs = {compose.PATCH: self.edit(self.target)}
+            rows = [dict(name=compose.LOCAL_PATCHES[0], files={self.target: None})]
+            diffs = {compose.LOCAL_PATCHES[0]: self.edit(self.target)}
             after = compose.replay(root, rows, diffs, [0])
             self.assertEqual(after[self.target], compose.sha(b"after\n"))
             self.assertEqual(source.read_bytes(), b"before\n")
@@ -55,7 +55,19 @@ class Series(unittest.TestCase):
         self.assertEqual(joint.PIN, renew.private_webkit.JOINT)
         self.assertEqual(renew.sha(Path(joint.__file__)), renew.private_webkit.PINS["joint.py"])
         self.assertEqual(compose.SOURCE, renew.private_webkit.UPSTREAM)
-        self.assertEqual(joint.GTK[-1], compose.PATCH)
+        self.assertEqual(compose.LOCAL_PATCHES, (joint.GTK[-1], *joint.PRINT_FIXES))
+        self.assertEqual({p.name for p in (compose.HERE / "patches").glob("*.patch")},
+                         set(compose.LOCAL_PATCHES))
+        for name, paths in joint.PRINT_FIXES.items():
+            patch_data = (compose.HERE / "patches" / name).read_bytes()
+            self.assertEqual(set(compose.targets(patch_data, stage=name)), paths)
+            with self.assertRaises(ValueError):
+                compose.targets(self.edit(self.target), stage=name)
+        skia = "Source/ThirdParty/skia/src/pdf/SkPDFDevice.cpp"
+        with self.assertRaises(ValueError):
+            compose.targets(self.edit(skia), stage=joint.GTK[-1])
+        with self.assertRaises(ValueError):
+            compose.targets(self.edit(skia + ".extra"), stage=compose.LOCAL_PATCHES[-1])
         self.assertEqual(compose.ARCHIVE, renew.private_webkit.ARCHIVE)
         self.assertNotEqual(joint.PIN, compose.BASE)
 
@@ -69,10 +81,11 @@ class Series(unittest.TestCase):
             rows = []
             entries = {}
             (directory / "series").mkdir()
-            for i, name in enumerate([f"{i}.patch" for i in range(6)] + joint.GTK):
+            for i, name in enumerate([f"{i}.patch" for i in range(6)] + joint.GTK + list(joint.PRINT_FIXES)):
                 data = name.encode()
-                rows.append(dict(name=name, sha256=compose.sha(data), files={
-                    f"Source/WebKit/{i}.cpp": [compose.sha(b"old"), compose.sha(data)]}))
+                paths = joint.PRINT_FIXES.get(name, {f"Source/WebKit/{i}.cpp"})
+                rows.append(dict(name=name, sha256=compose.sha(data),
+                                 files={p: [compose.sha(b"old"), compose.sha(data)] for p in paths}))
                 entries["series/" + name] = data
                 if i < 6:
                     (directory / "series" / name).write_bytes(data)
@@ -85,6 +98,29 @@ class Series(unittest.TestCase):
             with patch.object(joint, "HERE", directory), patch.object(joint, "PIN", renew.sha(path)):
                 with self.assertRaisesRegex(ValueError, "source replay"):
                     joint.admit(path)
+
+            tree = {name: pair[1] for row in rows for name, pair in row["files"].items()}
+            entries["source-replay.json"] = compose.encode(
+                dict(archive=compose.SOURCE, base=compose.BASE, tree=tree, paths=len(tree),
+                     orders=["PDF then IME", "IME then PDF", "installation"],
+                     appliedPerOrder=len(rows), reversedPerOrder=len(rows)))
+            path.write_bytes(compose.pack(entries))
+            with patch.object(joint, "HERE", directory), patch.object(joint, "PIN", renew.sha(path)):
+                self.assertEqual(joint.admit(path), (rows, tree))
+
+            def reject(stage, replacement, error):
+                changed = rows.copy()
+                changed[stage] = {**rows[stage], "files": replacement}
+                entries["series/manifest.json"] = compose.encode(dict(archiveSHA256=compose.SOURCE, stages=changed))
+                path.write_bytes(compose.pack(entries))
+                with patch.object(joint, "HERE", directory), patch.object(joint, "PIN", renew.sha(path)):
+                    with self.assertRaisesRegex(ValueError, error):
+                        joint.admit(path)
+
+            reject(-1, rows[6]["files"], "print patch scope")
+            reject(6, rows[0]["files"], "GTK patch scope")
+            reject(6, rows[6 + len(joint.GTK)]["files"], "print patch scope")
+            reject(6, rows[-1]["files"], "GTK patch scope")
 
 
 if __name__ == "__main__":

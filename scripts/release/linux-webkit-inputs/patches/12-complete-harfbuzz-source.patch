@@ -1,0 +1,45 @@
+--- a/Source/WebCore/platform/graphics/ComplexTextController.cpp
++++ b/Source/WebCore/platform/graphics/ComplexTextController.cpp
+@@ -627,7 +627,10 @@
+             covered = origin + end;
+         }
+     }
+-    return hasComplexCluster && covered == to && glyph == painted.size();
++    // A one-to-one HarfBuzz substitution can also differ from the nominal cmap.
++    // Require the entire text run for this case, including every painted glyph.
++    bool completeRun = !from && to == m_run->length();
++    return (hasComplexCluster || completeRun) && covered == to && glyph == painted.size();
+ }
+ #endif
+ 
+--- a/Source/WebCore/platform/graphics/FontCascade.cpp
++++ b/Source/WebCore/platform/graphics/FontCascade.cpp
+@@ -1605,7 +1605,7 @@
+     std::optional<ScalarGlyphText> sourceText;
+ #if USE(SKIA)
+     // Prove complete scalar coverage before font splitting.
+-    // No cmap reversal, text normalization, changed glyphs or changed advances.
++    // Preserve original glyphs and advances. Never infer text by reversing a cmap.
+     if (sourceRun && sourceRun->ltr() && sourceFrom < sourceTo && sourceTo <= sourceRun->length()
+         && sourceTo - sourceFrom <= ScalarGlyphText::maxBytes / 4 && glyphBuffer.size() <= ScalarGlyphText::maxBytes / 4) {
+         std::u16string source;
+@@ -1627,6 +1627,19 @@
+                     break;
+                 }
+                 scalar = 0x10000 + ((scalar - 0xD800) << 10) + (*sourceRun)[*offset + 1] - 0xDC00;
++            }
++            // HarfBuzz paints collapsed line feeds with the font's space glyph.
++            // A literal LF in ActualText would insert a break absent from the line.
++            if (hasShapedClusters && !sourceFrom && sourceTo == sourceRun->length() && scalar == u'\n') {
++                auto next = i + 1 < glyphBuffer.size() ? glyphBuffer.uncheckedStringOffsetAt(i + 1) : sourceTo;
++                auto spaceGlyph = font.platformData().skFont().unicharToGlyph(u' ');
++                if ((!offsets.empty() && offsets.back() == *offset) || next != *offset + 1
++                    || !spaceGlyph || spaceGlyph == 0xFFFF || glyphBuffer.glyphAt(i) != spaceGlyph) {
++                    complete = false;
++                    break;
++                }
++                source[*offset] = u' ';
++                scalar = u' ';
+             }
+             offsets.push_back(*offset - sourceFrom);
+             glyphs.push_back(glyphBuffer.glyphAt(i));
