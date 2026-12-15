@@ -292,6 +292,41 @@ def resource_commands(data, commit, gate_sha, trace_sha):
                        f"['--',*py,loc+'build_resources.py','build','{commit}']")
 
 
+def gir_launcher(build):
+    # g-ir-scanner creates both preprocessor files and a linked helper in
+    # getcwd(), even when TMPDIR is set. Keep the authenticated source read-only.
+    scanner = build.parent / "milkup-g-ir-scanner"
+    body = (b"#!/bin/sh\nset -eu\ncd /work/build\n"
+            b"exec /usr/bin/python3 -I -B /diag/pdf-build-2544-ubuntu/build_resources.py "
+            b'link /usr/bin/x86_64-linux-gnu-g-ir-scanner "$@"\n')
+    with scanner.open("xb") as stream:
+        stream.write(body)
+    scanner.chmod(0o555)
+    return scanner, body
+
+
+def verify_gir_rules(build, scanner, body):
+    if scanner.is_symlink() or scanner.read_bytes() != body:
+        raise ValueError("changed GObject introspection launcher")
+    expected = {"JavaScriptCore", "WebKit2", "WebKit2WebExtension"}
+    with (build / "build.ninja").open(encoding="utf-8") as graph:
+        for line in graph:
+            if not line.startswith("  COMMAND = ") or " --namespace=" not in line:
+                continue
+            fields = line.split()
+            namespaces = [arg.split("=", 1)[1] for arg in fields if arg.startswith("--namespace=")]
+            if len(namespaces) != 1 or namespaces[0] not in expected:
+                raise ValueError("unexpected GObject introspection target")
+            name = namespaces[0]
+            required = {str(scanner), "--warn-all", "--warn-error", "--sources-top-dirs=/source",
+                        f"--library-path={build}/lib", f"--output={build}/{name}-4.1.gir"}
+            if not required.issubset(fields):
+                raise ValueError(f"unbound GObject introspection rule for {name}")
+            expected.remove(name)
+    if expected:
+        raise ValueError("missing GObject introspection rules: " + ", ".join(sorted(expected)))
+
+
 def resource_trace(data):
     # CMake records compiler and linker launchers in the existing traced graph.
     # The command arguments and the release flags of every target are unchanged.
@@ -299,7 +334,13 @@ def resource_trace(data):
                f"/diag/pdf-build-2544-ubuntu/build_resources.py;{role}"
                for language in ("C", "CXX") for kind, role in (("COMPILER", "compile"), ("LINKER", "link"))]
     start = "summary=run_traced(args,"
-    return substitute(data, start, "args.extend(" + repr(options) + ")\n" + start)
+    setup = (inspect.getsource(gir_launcher) + "\n" + inspect.getsource(verify_gir_rules) +
+             "\nscanner, scanner_body = gir_launcher(build)\n"
+             "args.append('-DGI_SCANNER_EXE:FILEPATH=' + str(scanner))\n"
+             "args.extend(" + repr(options) + ")\n")
+    data = substitute(data, start, setup + start)
+    finish = "require_complete(summary)"
+    return substitute(data, finish, finish + "\nverify_gir_rules(build, scanner, scanner_body)")
 
 
 def bind_resources(root, manifest, changes, commit):

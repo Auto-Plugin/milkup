@@ -36,6 +36,8 @@ python -I -B "$out/candidate/run-verified.py" --check-only
 
 一个独占的 Ubuntu 26.04 客机只执行一份联合构建。启动时宿主至少有 15 GiB 可用物理内存和 80 GiB 可用工作磁盘。编译上限为两项。编译器与链接器必须在 CMake 缓存和 Ninja 规则中均有可验证的调度入口，不能确认时整库只用单任务。链接时不再接纳并行编译。
 
+GObject Introspection 的扫描器会在当前目录创建预处理文件和临时链接程序。配置阶段通过 `GI_SCANNER_EXE` 指定独立入口，在可写的 `/work/build` 内用 SDK 的原始扫描器执行，扫描期间独占链接槽位。源码仍以只读方式挂载在 `/source`。配置跟踪结束后核对 JavaScriptCore、WebKit2、WebKit2WebExtension 三条扫描规则的入口、源码根、库目录、严格告警和输出路径。缺少任意一条时停止构建。
+
 宿主只通过专用单向通道告知是否允许第二项任务。内存低于 3 GiB 时停止许可，连续三次达到 5 GiB 后才重新许可。客机由 root 维护 `/run/milkup-capacity/parallel`，内容为单调时钟纳秒数及一位许可，用空格分隔并以换行结尾。工作器将该目录只读挂载到隔离环境。无许可、信号超过 15 秒、时间倒退或客机可用内存低于 4 GiB 时切回单任务。已开始的编译会正常结束，客机至少有 6 GiB 可用内存且宿主许可后才能启动第二项。资源决定与退出码见 `joint-work/evidence/build-resources.jsonl`。
 
 ## 2026-12-13 交接

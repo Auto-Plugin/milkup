@@ -91,9 +91,52 @@ class Scheduling(unittest.TestCase):
         self.assertEqual(data.count("out/'engine-build.log',work,live=out"), 1)
         with self.assertRaises(ValueError):
             renew.resource_commands((source+source).encode(), "b"*40, "a"*64, "d"*64)
-        trace = renew.resource_trace(b"args=[]\nsummary=run_traced(args, live=True)\n")
+        trace = renew.resource_trace(b"args=[]\nsummary=run_traced(args, live=True)\nrequire_complete(summary)\n")
         self.assertEqual(trace.count(b"build_resources.py;"),4)
+        self.assertIn(b"-DGI_SCANNER_EXE:FILEPATH=", trace)
+        self.assertLess(trace.index(b"gir_launcher(build)"), trace.index(b"summary=run_traced"))
+        self.assertIn(b"require_complete(summary)\nverify_gir_rules(build, scanner, scanner_body)", trace)
         compile(trace, "trace.py", "exec")
+
+    def test_gir_uses_a_fresh_launcher_and_the_link_slot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp) / "build"
+            build.mkdir()
+            scanner, body = renew.gir_launcher(build)
+            self.assertEqual(scanner.read_bytes(), body)
+            self.assertEqual(scanner.parent, build.parent)
+            self.assertIn(b'cd /work/build\nexec /usr/bin/python3 -I -B ', body)
+            self.assertIn(b'build_resources.py link /usr/bin/x86_64-linux-gnu-g-ir-scanner "$@"', body)
+            self.assertEqual(list(build.iterdir()), [])
+            with self.assertRaises(FileExistsError):
+                renew.gir_launcher(build)
+            scanner.chmod(0o700)
+            scanner.write_bytes(body + b"\n")
+            with self.assertRaisesRegex(ValueError, "changed GObject"):
+                renew.verify_gir_rules(build, scanner, body)
+
+    def test_gir_rejects_partial_or_redirected_scans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp) / "build"
+            build.mkdir()
+            scanner, body = renew.gir_launcher(build)
+            scanner.chmod(0o700)
+            graph = build / "build.ninja"
+            commands = [
+                f"  COMMAND = cd /source && /usr/bin/cmake -E env GI_SCANNER_DISABLE_CACHE=1 "
+                f"{scanner} --warn-all --warn-error --namespace={name} --library-path={build}/lib "
+                f"--sources-top-dirs=/source --output={build}/{name}-4.1.gir\n"
+                for name in ("JavaScriptCore", "WebKit2", "WebKit2WebExtension")
+            ]
+            data = "".join(commands)
+            graph.write_text(data, encoding="utf-8")
+            renew.verify_gir_rules(build, scanner, body)
+            for bad in (data + commands[0], "".join(commands[:2]),
+                        data.replace(str(scanner), "/usr/bin/g-ir-scanner", 1),
+                        data.replace("--warn-error", "", 1), data.replace("=/source", "=/work", 1)):
+                graph.write_text(bad, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    renew.verify_gir_rules(build, scanner, body)
 
     @unittest.skipUnless(sys.platform == "linux", "POSIX file locks")
     def test_actual_launch_return_and_failure_receipts(self):
