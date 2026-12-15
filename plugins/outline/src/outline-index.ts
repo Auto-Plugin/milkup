@@ -59,6 +59,23 @@ class Pages {
       }
     }
   }
+  // Prefetch may evict an earlier hit, so still resolve each page via get.
+  // Consecutive slots on that page need only one LRU touch and one await.
+  async readRuns<T>(
+    keys: readonly string[],
+    visit: (page: readonly T[], index: number) => void,
+  ): Promise<void> {
+    await this.prefetch(keys)
+    let i = 0
+    while (i < keys.length) {
+      const key = keys[i]!
+      const page = await this.get<T[]>(key)
+      do {
+        visit(page, i)
+        i++
+      } while (i < keys.length && keys[i] === key)
+    }
+  }
   async flush(): Promise<void> {
     let batch: { key: string; value: string }[] = []
     let entries: { value: unknown; dirty: boolean }[] = []
@@ -111,8 +128,8 @@ class Labels {
     await this.pages.put(`t-${this.page}`, this.values)
     return [this.page, slot]
   }
-  async get(page: number, slot: number): Promise<string> {
-    const value = (await this.pages.get<string[]>(`t-${page}`))[slot]
+  at(page: readonly string[], slot: number): string {
+    const value = page[slot]
     if (value === undefined) throw new Error('大纲标题记录缺失')
     return value
   }
@@ -325,15 +342,15 @@ class Visibility {
     await this.pages.put(key(level, index), node)
   }
   async selectRange(start: number, end: number): Promise<number[]> {
-    if (start < 0 || end > this.visibleCount || end - start > 16)
+    const count = this.visibleCount
+    if (start < 0 || end > count || end - start > 16)
       throw new Error('大纲可见记录缺失')
-    return this.selectFrom(
-      this.root,
-      this.level,
-      0,
-      0,
-      Array.from({ length: end - start }, (_, offset) => start + offset),
-    )
+    const ranks = Array.from({ length: end - start }, (_, offset) => start + offset)
+    // visibleCount applies the current epoch. Only a tree with no hidden rows
+    // has a one-to-one mapping from every visible rank to the same ordinal.
+    if (count === this.count && Number.isSafeInteger(start) && Number.isSafeInteger(end))
+      return ranks
+    return this.selectFrom(this.root, this.level, 0, 0, ranks)
   }
   private async selectFrom(
     node: Node,
@@ -483,9 +500,11 @@ export class OutlineIndex {
     return record[9] === this.visibility.epoch ? record[10] === 1 : this.visibility.collapsed
   }
   private async raw(ordinal: number): Promise<RecordData> {
-    const value = (await this.pages.get<RecordData[]>(`m-${Math.floor(ordinal / recordsPerPage)}`))[
-      ordinal % recordsPerPage
-    ]
+    const page = await this.pages.get<RecordData[]>(`m-${Math.floor(ordinal / recordsPerPage)}`)
+    return this.recordAt(page, ordinal)
+  }
+  private recordAt(page: readonly RecordData[], ordinal: number): RecordData {
+    const value = page[ordinal % recordsPerPage]
     if (!value) throw new Error('大纲结构记录缺失')
     return value
   }
@@ -583,23 +602,32 @@ export class OutlineIndex {
   rank(ordinal: number): Promise<number> {
     return this.visibility.rank(ordinal)
   }
-  async rows(start: number, end: number): Promise<Heading[]> {
+  async rows(start: number, end: number): Promise<Heading[]>
+  async rows(start: number, end: number, wanted: () => boolean): Promise<Heading[] | undefined>
+  async rows(start: number, end: number, wanted?: () => boolean): Promise<Heading[] | undefined> {
     if (end - start > 500) throw new Error('大纲呈现范围超过 500 条')
     const result: Heading[] = []
     for (let begin = start; begin < end; begin += 16) {
+      // Drain the current batch, including any storage error, before abandoning
+      // obsolete work. Never return a prefix as a successfully loaded window.
+      if (wanted && !wanted()) return undefined
       const ordinals = await this.visibility.selectRange(begin, Math.min(end, begin + 16))
-      await this.pages.prefetch(
-        ordinals.map((ordinal) => `m-${Math.floor(ordinal / recordsPerPage)}`),
-      )
       const records: RecordData[] = []
-      for (const ordinal of ordinals) records.push(await this.raw(ordinal))
-      await this.pages.prefetch(records.map((record) => `t-${record[7]}`))
-      for (let i = 0; i < ordinals.length; i++)
-        result.push({
-          ...this.decode(ordinals[i]!, records[i]!),
-          title: await this.labels.get(records[i]![7], records[i]![8]),
-          visibleIndex: begin + i,
-        })
+      await this.pages.readRuns<RecordData>(
+        ordinals.map((ordinal) => `m-${Math.floor(ordinal / recordsPerPage)}`),
+        (page, i) => records.push(this.recordAt(page, ordinals[i]!)),
+      )
+      await this.pages.readRuns<string>(
+        records.map((record) => `t-${record[7]}`),
+        (page, i) => {
+          const record = records[i]!
+          result.push({
+            ...this.decode(ordinals[i]!, record),
+            title: this.labels.at(page, record[8]),
+            visibleIndex: begin + i,
+          })
+        },
+      )
     }
     return result
   }

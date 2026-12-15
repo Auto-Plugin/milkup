@@ -32,15 +32,17 @@ function fixture(count: number) {
 }
 function storage() {
   const data = new Map<string, string>()
-  const counters = { writes: 0, reads: 0, maxPage: 0, maxBatch: 0 }
+  const counters = { writes: 0, reads: 0, visibilityReads: 0, maxPage: 0, maxBatch: 0 }
   const size = (s: string) => new TextEncoder().encode(s).length
   const store: SdkTemporaryStore = {
     async get(k) {
       counters.reads++
+      if (k.startsWith('v-')) counters.visibilityReads++
       return data.get(k) ?? null
     },
     async getMany(keys) {
       counters.reads++
+      if (keys.some((k) => k.startsWith('v-'))) counters.visibilityReads++
       const values = keys.map((k) => data.get(k) ?? null)
       expect(values.reduce((n, v) => n + size(v ?? ''), 0)).toBeLessThanOrEqual(256 * 1024)
       return values
@@ -99,15 +101,24 @@ it.each([8775, 18000])(
     await index.finish()
     expect(index.size).toBe(count)
     expect(data.size).toBeLessThan(500)
-    // Full traversal proves every heading remains available, including duplicate titles.
+    // Full traversal crosses both metadata and title page boundaries. With
+    // every heading visible there should be no visibility page reads at all.
+    const visibilityReads = counters.visibilityReads
     for (let start = 0; start < count; start += 500) {
       const rows = await index.rows(start, Math.min(count, start + 500))
-      expect(rows.map((r) => [r.ordinal, r.title, r.from, r.ancestors])).toEqual(
+      expect(rows.map((r) => [r.visibleIndex, r.ordinal, r.title, r.from, r.ancestors])).toEqual(
         source
           .slice(start, start + 500)
-          .map(({ item, ancestors }, offset) => [start + offset, item.label, item.from, ancestors]),
+          .map(({ item, ancestors }, offset) => [
+            start + offset,
+            start + offset,
+            item.label,
+            item.from,
+            ancestors,
+          ]),
       )
     }
+    expect(counters.visibilityReads).toBe(visibilityReads)
     let seed = 38271
     const random = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0)
     for (let round = 0; round < 90; round++) {

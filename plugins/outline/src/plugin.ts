@@ -16,10 +16,26 @@ const defaultRows = 160
 const rowHeight = 28
 
 type Status = 'starting' | 'scanning' | 'complete' | 'cancelled' | 'invalidated' | 'failed'
+interface RowSnapshot {
+  source: readonly Heading[]
+  output: readonly SdkRendererOutput[]
+  revision: number
+  activeVisible: number
+  activeLine: number
+  selectionRevision: number
+  viewMode: 'source' | 'live'
+  fromLine: number
+  toLine: number
+  editable: boolean | undefined
+}
+
 interface Session {
-  documentId: string
-  version: number
-  generation: number
+  readonly documentId: string
+  readonly version: number
+  readonly generation: number
+  panelFocused: boolean
+  rowSnapshot?: RowSnapshot
+  pendingWindowRequest?: number
   alive: boolean
   navigation: AbortController
   status: Status
@@ -165,11 +181,14 @@ function renderPanel(context: SdkPluginRendererContext): SdkRendererOutput {
     beginSession(documentId, version, activeLine, positiveInteger(node?.documentLineCount) ?? 1)
   }
   const current = session!
+  if (node?.phase === 'focus') current.panelFocused = true
+  if (node?.phase === 'blur' || node?.phase === 'mount') current.panelFocused = false
   if (activeLine !== current.activeLine) {
     current.activeLine = activeLine
     current.followActive = true
     scheduleRefresh(current)
   }
+  let waitingForWindow = false
   const viewport = node?.virtualViewport
   if (
     viewport?.id === 'outline' &&
@@ -191,9 +210,19 @@ function renderPanel(context: SdkPluginRendererContext): SdkRendererOutput {
         current.preparedFollow = false
       }
       scheduleRefresh(current)
+      current.pendingWindowRequest = current.renderRequest
     }
+    // A clamped request may echo a different range even after it has committed.
+    // Admit only the pending request for the previously published window.
+    waitingForWindow =
+      current.pendingWindowRequest === current.renderRequest &&
+      viewport.edge === undefined &&
+      from === viewport.fromIndex &&
+      from + count === viewport.toIndex &&
+      current.rowStart === current.returnedStart &&
+      current.rowEnd === current.returnedEnd
   }
-  const output = panel(current)
+  const output = panel(current, panelRows(current, context, waitingForWindow))
   // Async preparation can already have advanced rowStart/rowEnd while the host
   // still echoes our previous response. Compare against what was actually returned.
   current.returnedStart = current.rowStart
@@ -207,11 +236,13 @@ function beginSession(
   activeLine: number,
   totalLines: number,
 ): void {
+  const panelFocused = session?.panelFocused ?? false
   const cleaned = stopSession()
   const current: Session = {
     documentId,
     version,
     generation: ++generation,
+    panelFocused,
     alive: true,
     navigation: new AbortController(),
     status: 'starting',
@@ -250,6 +281,7 @@ function stopSession(): Promise<void> {
   session = undefined
   if (!current) return cleanupQueue
   current.alive = false
+  delete current.rowSnapshot
   current.navigation.abort()
   if (current.startTimer !== undefined) clearTimeout(current.startTimer)
   if (current.refreshTimer !== undefined) clearTimeout(current.refreshTimer)
@@ -375,6 +407,7 @@ async function changeFold(
   persist = true,
 ): Promise<void> {
   assertCurrent(current)
+  delete current.rowSnapshot
   current.rebuilding = true
   current.rowsDirty = true
   try {
@@ -442,6 +475,7 @@ function scheduleRefresh(current: Session): void {
 async function prepareRows(current: Session, request: number): Promise<void> {
   const records = current.records
   if (!records) return
+  const wanted = () => isCurrent(current) && request === current.renderRequest
   const { activeLine, followActive, rowCount, fromIndex } = current
   // Only a completed, unchanged index has stable visible ranks. A fold marks
   // rows dirty; a document or version change creates a new session.
@@ -465,7 +499,7 @@ async function prepareRows(current: Session, request: number): Promise<void> {
         }
       }
     }
-    if (!isCurrent(current) || request !== current.renderRequest) return
+    if (!wanted()) return
   }
   const count = Math.min(maximumRows, rowCount)
   let start = Math.min(fromIndex, Math.max(0, records.visibleSize - count))
@@ -476,21 +510,30 @@ async function prepareRows(current: Session, request: number): Promise<void> {
     const sharedStart = Math.max(start, current.rowStart)
     const sharedEnd = Math.min(end, current.rowEnd)
     if (!canReuse || sharedStart >= sharedEnd) {
-      rows = await records.rows(start, end)
+      const replacement = await records.rows(start, end, wanted)
+      if (!replacement) return
+      rows = replacement
     } else {
       // Reuse the committed slice even when its backing pages have been evicted.
       // Keep both edges private until the whole request is ready to publish.
-      rows = start < sharedStart ? await records.rows(start, sharedStart) : []
-      if (!isCurrent(current) || request !== current.renderRequest) return
+      const left = start < sharedStart ? await records.rows(start, sharedStart, wanted) : []
+      if (!left || !wanted()) return
+      rows = left
       rows.push(...current.rows.slice(sharedStart - current.rowStart, sharedEnd - current.rowStart))
-      if (sharedEnd < end) rows.push(...(await records.rows(sharedEnd, end)))
+      if (sharedEnd < end) {
+        const right = await records.rows(sharedEnd, end, wanted)
+        if (!right) return
+        rows.push(...right)
+      }
     }
   }
   // A user can request another range while storage is awaited. Commit only the
   // newest request; the cache work is reusable, but its viewport is obsolete.
-  if (!isCurrent(current) || request !== current.renderRequest) return
+  if (!wanted()) return
   if (current.status === 'complete') current.preparedActiveLine = activeLine
   current.activeVisible = activeVisible
+  delete current.pendingWindowRequest
+  delete current.rowSnapshot
   current.rows = rows
   current.rowsDirty = false
   current.preparedFollow = followActive
@@ -501,7 +544,90 @@ async function prepareRows(current: Session, request: number): Promise<void> {
   current.revision++
 }
 
-function panel(current: Session): SdkRendererOutput {
+// Keep the cached description immutable even for a direct SDK consumer. Row
+// action inputs contain only primitive fields. No index records escape here.
+function freezeRow(value: SdkRendererOutput): void {
+  if (typeof value !== 'object' || value.type !== 'element') return
+  if (value.attributes) Object.freeze(value.attributes)
+  if (value.action) {
+    Object.freeze(value.action.input)
+    Object.freeze(value.action)
+  }
+  if (value.children) {
+    for (const child of value.children) freezeRow(child)
+    Object.freeze(value.children)
+  }
+  Object.freeze(value)
+}
+
+// Only cache the row descriptions in this Worker session. The RPC transports
+// a structured clone, and the host retains ownership of focus and command routing.
+function panelRows(
+  current: Session,
+  context: SdkPluginRendererContext,
+  waitingForWindow: boolean,
+): readonly SdkRendererOutput[] {
+  const node = context.node
+  const previous = current.rowSnapshot
+  if (
+    context.nodeType !== 'ui:sidebar-panel' ||
+    node?.phase !== 'update' ||
+    node.visible !== true ||
+    node.documentId !== current.documentId ||
+    node.documentVersion !== current.version ||
+    (node.virtualViewport && node.virtualViewport.id !== 'outline') ||
+    node.selectionRevision === undefined ||
+    !Number.isSafeInteger(node.selectionRevision) ||
+    node.selectionRevision < 0 ||
+    !node.viewMode ||
+    !node.viewport ||
+    node.viewport.activeLine !== current.activeLine ||
+    current.preparedActiveLine !== current.activeLine ||
+    current.panelFocused ||
+    current.status !== 'complete' ||
+    current.rebuilding ||
+    current.rowsDirty ||
+    !current.rows.length
+  ) {
+    delete current.rowSnapshot
+    return current.rows.map((item) => treeRow(current, item))
+  }
+
+  // prepareRows replaces the private row array on every range or fold change.
+  // A selection change can precede that commit, even with the same visible rank.
+  if (
+    waitingForWindow &&
+    previous?.source === current.rows &&
+    previous.revision === current.revision &&
+    previous.activeVisible === current.activeVisible &&
+    previous.activeLine === current.activeLine &&
+    previous.selectionRevision === node.selectionRevision &&
+    previous.viewMode === node.viewMode &&
+    previous.fromLine === node.viewport.fromLine &&
+    previous.toLine === node.viewport.toLine &&
+    previous.editable === node.documentEditable
+  )
+    return previous.output
+
+  const output = current.rows.map((item) => treeRow(current, item))
+  for (const row of output) freezeRow(row)
+  Object.freeze(output)
+  current.rowSnapshot = {
+    source: current.rows,
+    output,
+    revision: current.revision,
+    activeVisible: current.activeVisible,
+    activeLine: current.activeLine,
+    selectionRevision: node.selectionRevision,
+    viewMode: node.viewMode,
+    fromLine: node.viewport.fromLine,
+    toLine: node.viewport.toLine,
+    editable: node.documentEditable,
+  }
+  return output
+}
+
+function panel(current: Session, rows: readonly SdkRendererOutput[]): SdkRendererOutput {
   const count = current.records?.size ?? 0
   const state = current.status
   const progress =
@@ -540,7 +666,7 @@ function panel(current: Session): SdkRendererOutput {
     )
   children.push(
     span(
-      current.rows.map((item) => treeRow(current, item)),
+      rows,
       state === 'complete' ? 'plugin-virtual-list plugin-tree-retain-rows-v1' : 'plugin-virtual-list',
       {
         role: 'tree',
