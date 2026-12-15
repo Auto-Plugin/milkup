@@ -452,23 +452,20 @@
  #endif
      if (!handled)
          return { };
-@@ -219,7 +252,15 @@
+@@ -219,8 +252,12 @@
      if (!isEnabled() || !m_context)
          return;
  
 +#if PLATFORM(GTK)
-+    GRefPtr context = m_context;
-+    auto owner = session();
-+#endif
++    finishInputMethodSession(NotifyFocusOut::Yes);
++#else
      resetForFocusOut();
-+#if PLATFORM(GTK)
-+    if (context.get() != m_context.get() || owner != session())
-+        return;
-+#endif
      webkit_input_method_context_notify_focus_out(m_context.get());
++#endif
  }
  
-@@ -228,25 +269,7 @@
+ void InputMethodFilter::resetForFocusOut()
+@@ -228,25 +265,7 @@
      if (!m_context)
          return;
  
@@ -494,7 +491,7 @@
      m_cursorRect = { };
      m_surrounding = { };
  }
-@@ -288,9 +311,18 @@
+@@ -288,9 +307,18 @@
      webkit_input_method_context_notify_surrounding(m_context.get(), textUTF8.data(), textUTF8.length(), cursorPositionUTF8, selectionPositionUTF8);
  }
  
@@ -514,7 +511,7 @@
          return;
  
      if (m_filteringContext.isActive)
-@@ -301,7 +333,7 @@
+@@ -301,7 +329,7 @@
  
  void InputMethodFilter::preeditChanged()
  {
@@ -523,7 +520,7 @@
          return;
  
      if (m_filteringContext.isActive)
-@@ -312,6 +344,12 @@
+@@ -312,6 +340,12 @@
      unsigned cursorOffset;
      webkit_input_method_context_get_preedit(m_context.get(), &newPreedit.outPtr(), &underlines, &cursorOffset);
  
@@ -536,7 +533,7 @@
      if (m_preedit.text.utf8() == newPreedit.get()) {
          g_list_free_full(underlines, reinterpret_cast<GDestroyNotify>(webkit_input_method_underline_free));
          return;
-@@ -336,7 +374,7 @@
+@@ -336,7 +370,7 @@
  
  void InputMethodFilter::preeditFinished()
  {
@@ -545,7 +542,7 @@
          return;
  
      if (m_filteringContext.isActive)
-@@ -355,7 +393,7 @@
+@@ -355,7 +389,7 @@
  
  void InputMethodFilter::committed(const char* compositionString)
  {
@@ -554,7 +551,7 @@
          return;
  
      m_compositionResult = String::fromUTF8(compositionString);
-@@ -369,8 +407,8 @@
+@@ -369,8 +403,8 @@
              return;
      }
  #if PLATFORM(GTK)
@@ -565,7 +562,7 @@
  #endif
      webkitWebViewConfirmComposition(webView, m_compositionResult);
      m_compositionResult = { };
-@@ -378,7 +416,7 @@
+@@ -378,7 +412,7 @@
  
  void InputMethodFilter::deleteSurrounding(int offset, unsigned characterCount)
  {
@@ -574,23 +571,53 @@
          return;
  
      auto* webView = webkitInputMethodContextGetWebView(m_context.get());
-@@ -391,10 +429,25 @@
-     if (m_preedit.text.isNull())
-         return;
+@@ -386,15 +420,55 @@
+     webkitWebViewDeleteSurrounding(webView, offset, characterCount);
+ }
  
 +#if PLATFORM(GTK)
-+    Reset reset { m_context, session() };
++void InputMethodFilter::finishInputMethodSession(NotifyFocusOut notifyFocusOut)
++{
++    if (!m_context || !acceptsInput())
++        return;
++
++    if (m_reset) {
++        if (notifyFocusOut == NotifyFocusOut::Yes)
++            m_reset->notifyFocusOut = NotifyFocusOut::Yes;
++        return;
++    }
++
++    // GTK modules can commit from either reset or focus_out. Both callbacks
++    // belong to this activation and must finish before we settle a marked range.
++    bool hadPreedit = !m_preedit.text.isNull();
++    Reset reset { m_context, session(), notifyFocusOut };
 +    {
 +        SetForScope capture(m_reset, &reset);
 +        // A reset may run inside filter_keypress. Its commit belongs to the
 +        // marked range even if the module returns just one UTF-16 code unit.
 +        SetForScope suspendKeyFiltering(m_filteringContext.isActive, false);
-+        resetComposition();
++        if (hadPreedit)
++            resetComposition();
++        if (reset.notifyFocusOut == NotifyFocusOut::Yes && acceptsInput()) {
++            m_cursorRect = { };
++            m_surrounding = { };
++            webkit_input_method_context_notify_focus_out(reset.context.get());
++        }
 +    }
-+    if (!reset.didConfirm && reset.owner && reset.owner == session() && reset.context.get() == m_context.get()) {
++    if (hadPreedit && !reset.didConfirm && reset.owner && reset.owner == session() && reset.context.get() == m_context.get()) {
 +        if (auto* currentView = webkitInputMethodContextGetWebView(reset.context.get()))
 +            webkitWebViewGetPage(currentView).finishComposition(*reset.owner);
 +    }
++}
++#endif
++
+ void InputMethodFilter::cancelComposition()
+ {
+     if (m_preedit.text.isNull())
+         return;
+ 
++#if PLATFORM(GTK)
++    finishInputMethodSession(NotifyFocusOut::No);
 +#else
      auto* webView = webkitInputMethodContextGetWebView(m_context.get());
      ASSERT(webView);
@@ -618,14 +645,17 @@
      bool isViewFocused() const;
  
      void notifyContentType();
-@@ -121,7 +123,13 @@
+@@ -121,7 +123,16 @@
  
      String m_compositionResult;
  #if PLATFORM(GTK)
 -    bool* m_didConfirmDuringFocusOutReset { nullptr };
++    enum class NotifyFocusOut : bool { No, Yes };
++    void finishInputMethodSession(NotifyFocusOut);
 +    struct Reset {
 +        GRefPtr<WebKitInputMethodContext> context;
 +        std::optional<WTF::UUID> owner;
++        NotifyFocusOut notifyFocusOut;
 +        bool didConfirm { false };
 +    };
 +    Reset* m_reset { nullptr };
