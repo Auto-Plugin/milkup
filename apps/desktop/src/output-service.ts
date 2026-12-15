@@ -26,6 +26,7 @@ export interface DesktopOutputCurrent {
   readonly saveLocationGeneration: number
 }
 export interface DesktopOutputServiceOptions {
+  readonly webKitGtkPrint?: boolean
   readonly current: () => DesktopOutputCurrent | undefined
   readonly invoke: (command: string, args: Record<string, unknown>) => Promise<unknown>
   readonly renderers: DesktopDocumentPresentationOptions['renderers']
@@ -309,6 +310,7 @@ export function createDesktopOutputService(options: DesktopOutputServiceOptions)
                 imageMode: request.resources,
                 pageSize: request.pageSize ?? 'a4',
                 landscape: request.landscape ?? false,
+                webKitGtkPrint: options.webKitGtkPrint === true && request.format !== 'html',
                 resolveUrl: (url, kind) => (kind === 'image' ? (images.get(url) ?? '') : url),
               })
               assertCurrent()

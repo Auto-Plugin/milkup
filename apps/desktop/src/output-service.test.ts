@@ -3,7 +3,7 @@ import { MemoryDocumentSource } from '@milkup/core'
 import * as converter from '@milkup/export'
 import { createDesktopOutputService } from './output-service'
 
-function setup(text = '# 中文\n\n正文 **保留**') {
+function setup(text = '# 中文\n\n正文 **保留**', webKitGtkPrint = false) {
   let current = {
     source: new MemoryDocumentSource({ documentId: 'doc', text, version: 4 }),
     identity: {},
@@ -22,6 +22,7 @@ function setup(text = '# 中文\n\n正文 **保留**') {
     throw new Error(command)
   })
   const service = createDesktopOutputService({
+    webKitGtkPrint,
     current: () => current,
     invoke,
     renderers: () => [],
@@ -52,6 +53,20 @@ function setup(text = '# 中文\n\n正文 **保留**') {
 const request = { format: 'html', scope: 'document', resources: 'omit' } as const
 
 describe('controlled desktop output', () => {
+  it('uses GTK print styles only for native PDF and printing on Linux', async () => {
+    const render = vi.spyOn(converter, 'renderStaticMarkdownDocument')
+    try {
+      for (const gtk of [false, true]) {
+        for (const format of ['html', 'pdf', 'print'] as const) {
+          const f = setup('[final link](https://example.org/reading)', gtk)
+          await f.service.adapterForPlugin('test').adapter.capture({ ...request, format })
+          expect(render.mock.lastCall?.[1].webKitGtkPrint).toBe(gtk && format !== 'html')
+        }
+      }
+    } finally {
+      render.mockRestore()
+    }
+  })
   it('writes a complete immutable captured version after subsequent edits', async () => {
     const f = setup()
     const { adapter } = f.service.adapterForPlugin('test')

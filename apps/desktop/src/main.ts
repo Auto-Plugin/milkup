@@ -1597,6 +1597,7 @@ const desktopKeymap = createKeymapService({
   },
 })
 const desktopOutput = createDesktopOutputService({
+  webKitGtkPrint: platform === 'linux' && isTauriRuntime(),
   current: () => {
     const current = getDesktopEditingCurrent()
     if (!current || current.busy) return undefined

@@ -139,6 +139,20 @@ describe('controlled static HTML document', () => {
     expect(html).toContain('<a href="' + url + '" rel="noreferrer">' + label + '</a>')
     expect(warnings).toEqual([])
   })
+  it('preserves literal ligatures, radicals and source spaces in the GTK print layout', () => {
+    const label = 'office ﬁ 一⼀页⻚ Ć final link'
+    const source = '[' + label + '](https://example.org/reading)'
+    const portable = render(source, options).html
+    const gtk = render(source, { ...options, webKitGtkPrint: true }).html
+    const [screen, print] = gtk.split('@media print')
+    expect(screen).toBe(portable.split('@media print')[0])
+    expect(gtk.split('</style>')[1]).toBe(portable.split('</style>')[1])
+    expect(gtk).toContain('>' + label + '</a>')
+    expect(print).toContain('font-variant-ligatures:no-common-ligatures')
+    expect(print).toContain('text-underline-offset:0.12em')
+    expect(print).not.toContain('word-spacing')
+    expect(portable).not.toContain('font-variant-ligatures')
+  })
   it('splices validated inline MathML inside emphasis without losing surrounding text', () => {
     const source = '前 **公式 $x^2$ 后** 文',
       from = source.indexOf('$'),
