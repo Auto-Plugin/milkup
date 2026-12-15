@@ -58,6 +58,11 @@ impl WebContextImpl {
   }
 
   pub fn create_context(context: WebContext) -> Self {
+    // WebKitGTK 4.1 requires an explicit opt-in before the first subprocess.
+    // A context can be shared by multiple views, so enable it only at creation.
+    #[cfg(target_os = "linux")]
+    context.set_sandbox_enabled(true);
+
     let automation = false;
     context.set_automation_allowed(automation);
 

@@ -2,6 +2,10 @@
 
 This is the pinned wry 0.55.1 crate, retaining upstream licenses. `MILKUP-UPSTREAM.json` records the original file hashes and the upstream files changed in this tree.
 
+## Linux WebKitGTK process isolation
+
+Persistent and ephemeral Linux contexts enable the WebKitGTK process sandbox at creation, before launching a subprocess. Wry checks the effective context before constructing each view, including the opener's context when creating a related view. View creation fails if that context does not have sandboxing enabled. The installed application tests also check the WebProcess mount namespace, seccomp and no-new-privileges state.
+
 ## WebKitGTK input
 
 The GTK backend keeps the input method's default preedit policy. The editor can render a composition range and distinguish confirmation from cancellation. Milkup's private WebKitGTK runtime manages the candidate window position and associates pending composition updates with the original editable element.

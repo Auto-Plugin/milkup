@@ -283,6 +283,19 @@ impl InnerWebView {
       web_context.os.set_web_extensions_directory(extension_path);
     }
 
+    #[cfg(target_os = "linux")]
+    {
+      // Related views inherit their opener's context instead of the supplied one.
+      let sandboxed = match &pl_attrs.related_view {
+        Some(view) => view
+          .context()
+          .is_some_and(|context| context.is_sandbox_enabled()),
+        None => web_context.context().is_sandbox_enabled(),
+      };
+      if !sandboxed {
+        return Err(gtk::glib::bool_error!("WebKitGTK process sandbox unavailable").into());
+      }
+    }
     let webview = Self::create_webview(web_context, &attributes, &pl_attrs);
 
     // Transparent
