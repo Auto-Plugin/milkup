@@ -119,6 +119,10 @@ it.each([8775, 18000])(
       )
     }
     expect(counters.visibilityReads).toBe(visibilityReads)
+    for (const ordinal of [0, Math.floor(count / 2), count - 1])
+      expect(await index.rank(ordinal)).toBe(ordinal)
+    expect(await index.atLine(source.at(-1)!.item.line + 1)).toBe(count - 1)
+    expect(counters.visibilityReads).toBe(visibilityReads)
     let seed = 38271
     const random = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0)
     for (let round = 0; round < 90; round++) {
