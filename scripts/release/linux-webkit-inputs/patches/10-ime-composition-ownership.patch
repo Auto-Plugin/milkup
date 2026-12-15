@@ -1,0 +1,955 @@
+--- a/Source/WebCore/dom/Document.cpp
++++ b/Source/WebCore/dom/Document.cpp
+@@ -6624,6 +6624,34 @@
+ #endif
+ }
+ 
++#if PLATFORM(GTK)
++WTF::UUID Document::ensureInputMethodSession()
++{
++    ASSERT(m_focusedElement);
++    if (!m_inputMethodSession)
++        m_inputMethodSession = WTF::UUID::createVersion4();
++    return *m_inputMethodSession;
++}
++
++bool Document::ownsInputMethodSession(WTF::UUID session) const
++{
++    if (m_inputMethodSession != session)
++        return false;
++    RefPtr element = m_focusedElement;
++    RefPtr currentPage = page();
++    if (!element || !element->isConnected() || !currentPage || !frame() || frame()->document() != this || currentPage->focusController().focusedOrMainFrame() != frame())
++        return false;
++    if (element->isDisabledFormControl() || element->hasAttributeWithoutSynchronization(readonlyAttr))
++        return false;
++    RefPtr root = selection().selection().rootEditableElement();
++    if (!root || (root != element && root->shadowHost() != element && !root->isInclusiveDescendantOf(*element)))
++        return false;
++    if (RefPtr composition = editor().compositionNode(); composition && composition->rootEditableElement() != root)
++        return false;
++    return true;
++}
++#endif
++
+ bool Document::setFocusedElement(Element* element, BroadcastFocusedElement broadcast)
+ {
+     return setFocusedElement(element, { }, broadcast);
+@@ -6641,6 +6669,11 @@
+     if (backForwardCacheState() != NotInBackForwardCache)
+         return false;
+ 
++#if PLATFORM(GTK)
++    // A native window blur keeps the DOM owner. A real element transition,
++    // including blur followed by focus in the same task, ends its activation.
++    clearInputMethodSession();
++#endif
+     RefPtr oldFocusedElement = std::exchange(m_focusedElement, nullptr);
+ 
+     // Remove focus from the existing focus node (if any)
+--- a/Source/WebCore/dom/Document.h
++++ b/Source/WebCore/dom/Document.h
+@@ -67,6 +67,10 @@
+ #include <wtf/Observer.h>
+ #include <wtf/OrderedHashSet.h>
+ #include <wtf/RobinHoodHashMap.h>
++#if PLATFORM(GTK)
++#include <wtf/SetForScope.h>
++#include <wtf/UUID.h>
++#endif
+ #include <wtf/TZoneMalloc.h>
+ #include <wtf/UniqueRef.h>
+ #include <wtf/WeakHashCountedSet.h>
+@@ -1001,6 +1005,13 @@
+     WEBCORE_EXPORT bool setFocusedElement(Element*, BroadcastFocusedElement = BroadcastFocusedElement::Yes);
+     WEBCORE_EXPORT bool setFocusedElement(Element*, const FocusOptions&, BroadcastFocusedElement = BroadcastFocusedElement::Yes);
+     Element* focusedElement() const { return m_focusedElement.get(); }
++#if PLATFORM(GTK)
++    WEBCORE_EXPORT WTF::UUID ensureInputMethodSession();
++    void clearInputMethodSession() { m_inputMethodSession = std::nullopt; }
++    WEBCORE_EXPORT bool ownsInputMethodSession(WTF::UUID) const;
++    auto bindInputMethodSession(WTF::UUID session) { return SetForScope { m_editingInputMethodSession, session }; }
++    bool inputMethodTargetIsCurrent() const { return !m_editingInputMethodSession || ownsInputMethodSession(*m_editingInputMethodSession); }
++#endif
+     inline bool wasLastFocusByClick() const;
+     void setLatestFocusTrigger(FocusTrigger trigger) { m_latestFocusTrigger = trigger; }
+     UserActionElementSet& userActionElements() LIFETIME_BOUND  { return m_userActionElements; }
+@@ -2346,6 +2357,10 @@
+     RefPtr<Node> m_focusNavigationStartingNode;
+     Deque<WeakPtr<Element, WeakPtrImplWithEventTargetData>> m_autofocusCandidates;
+     RefPtr<Element> m_focusedElement;
++#if PLATFORM(GTK)
++    std::optional<WTF::UUID> m_inputMethodSession;
++    std::optional<WTF::UUID> m_editingInputMethodSession;
++#endif
+     RefPtr<Element> m_hoveredElement;
+     RefPtr<Element> m_activeElement;
+     RefPtr<Element> m_documentElement;
+--- a/Source/WebCore/dom/Element.cpp
++++ b/Source/WebCore/dom/Element.cpp
+@@ -54,6 +54,9 @@
+ #include "DocumentSharedObjectPool.h"
+ #include "DocumentView.h"
+ #include "EditingInlines.h"
++#if PLATFORM(GTK)
++#include "EditorClient.h"
++#endif
+ #include "ElementAncestorIteratorInlines.h"
+ #include "ElementAnimationRareData.h"
+ #include "ElementChildIteratorInlines.h"
+@@ -2349,7 +2352,19 @@
+ 
+ void Element::notifyAttributeChanged(const QualifiedName& name, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason reason)
+ {
++#if PLATFORM(GTK)
++    bool inputPurposeChanged = oldValue != newValue && (name == typeAttr || name == autocompleteAttr || name == readonlyAttr || name == disabledAttr)
++        && document().focusedElement() == this && isAnyOf<HTMLInputElement, HTMLTextAreaElement>(*this);
++    if (inputPurposeChanged)
++        document().clearInputMethodSession();
++#endif
+     notifyAttributeChangedCommon(name, oldValue, newValue, reason);
++#if PLATFORM(GTK)
++    if (inputPurposeChanged && document().focusedElement() == this) {
++        if (RefPtr page = document().page(); page && page->focusController().focusedOrMainFrame() == document().frame())
++            page->editorClient().setInputMethodState(this);
++    }
++#endif
+ 
+     document().incDOMTreeVersion();
+ 
+--- a/Source/WebCore/editing/Editor.cpp
++++ b/Source/WebCore/editing/Editor.cpp
+@@ -397,6 +397,10 @@
+ 
+ bool Editor::handleTextEvent(TextEvent& event)
+ {
++#if PLATFORM(GTK)
++    if (!document().inputMethodTargetIsCurrent())
++        return true;
++#endif
+     LOG(Editing, "Editor %p handleTextEvent (data %s)", this, event.data().utf8().data());
+ 
+     // Default event handling for Drag and Drop will be handled by DragController
+@@ -1227,6 +1231,10 @@
+ 
+ bool Editor::willApplyEditing(CompositeEditCommand& command, Vector<Ref<StaticRange>>&& targetRanges)
+ {
++#if PLATFORM(GTK)
++    if (!document().inputMethodTargetIsCurrent())
++        return false;
++#endif
+ #if ENABLE(WRITING_TOOLS)
+     if (suppressEditingForWritingTools()) {
+         RELEASE_LOG(Editing, "Editor %p suppressed editing for Writing Tools", this);
+@@ -1247,8 +1255,13 @@
+         m_prohibitScrollingDueToContentSizeChangesWhileTyping = protect(document().view())->prohibitScrollingWhenChangingContentSizeForScope();
+ 
+     auto isInputMethodComposing = command.isInputMethodComposing() ? IsInputMethodComposing::Yes : IsInputMethodComposing::No;
+-    return dispatchBeforeInputEvents(composition->startingRootEditableElement(), composition->endingRootEditableElement(), command.inputEventTypeName(), isInputMethodComposing,
++    auto accepted = dispatchBeforeInputEvents(composition->startingRootEditableElement(), composition->endingRootEditableElement(), command.inputEventTypeName(), isInputMethodComposing,
+         command.inputEventData(), command.inputEventDataTransfer(), targetRanges, command.isBeforeInputEventCancelable() ? Event::IsCancelable::Yes : Event::IsCancelable::No);
++#if PLATFORM(GTK)
++    if (!document().inputMethodTargetIsCurrent())
++        return false;
++#endif
++    return accepted;
+ }
+ 
+ void Editor::appliedEditing(CompositeEditCommand& command)
+@@ -2472,13 +2485,26 @@
+     if (document->selection().isNone())
+         return;
+ 
++#if PLATFORM(GTK)
++    if (!document->inputMethodTargetIsCurrent())
++        return;
++#endif
++
+     // Always delete the current composition before inserting the finalized composition text if we're confirming our composition.
+     // Our default behavior (if the beforeinput event is not prevented) is to insert the finalized composition text back in.
+     // We pass TypingCommand::TextCompositionType::Pending here to indicate that we are deleting the pending composition.
+     if (mode != CancelComposition)
+         TypingCommand::deleteSelection(document.copyRef(), { }, TypingCommand::TextCompositionType::Pending);
+ 
++#if PLATFORM(GTK)
++    if (!document->inputMethodTargetIsCurrent())
++        return;
++#endif
+     insertTextForConfirmedComposition(text);
++#if PLATFORM(GTK)
++    if (!document->inputMethodTargetIsCurrent())
++        return;
++#endif
+ 
+     if (RefPtr target = document->focusedElement())
+         target->dispatchEvent(CompositionEvent::create(eventNames().compositionendEvent, document->windowProxy(), text));
+@@ -2631,6 +2657,11 @@
+             target->dispatchEvent(*event);
+     }
+ 
++#if PLATFORM(GTK)
++    if (!document->inputMethodTargetIsCurrent())
++        return;
++#endif
++
+     // If text is empty, then delete the old composition here.  If text is non-empty, InsertTextCommand::input
+     // will delete the old composition with an optimized replace operation.
+     if (text.isEmpty()) {
+@@ -2651,6 +2682,10 @@
+     if (!text.isEmpty()) {
+         document->updateLayoutIgnorePendingStylesheets();
+         TypingCommand::insertText(document.copyRef(), text, event.get(), OptionSet { TypingCommand::Option::SelectInsertedText, TypingCommand::Option::PreventSpellChecking }, TypingCommand::TextCompositionType::Pending);
++#if PLATFORM(GTK)
++        if (!document->inputMethodTargetIsCurrent())
++            return;
++#endif
+ 
+         // Find out what node has the composition now.
+         Position base = document->selection().selection().base().downstream();
+--- a/Source/WebCore/editing/TypingCommand.cpp
++++ b/Source/WebCore/editing/TypingCommand.cpp
+@@ -243,6 +243,10 @@
+     VisibleSelection currentSelection = document->selection().selection();
+ 
+     String newText = dispatchBeforeTextInsertedEvent(text, selectionForInsertion, compositionType == TextCompositionType::Pending);
++#if PLATFORM(GTK)
++    if (!document->inputMethodTargetIsCurrent())
++        return;
++#endif
+ 
+     bool triggeringEventIsUntrusted = triggeringEvent && !triggeringEvent->isTrusted();
+ 
+--- a/Source/WebCore/page/EventHandler.cpp
++++ b/Source/WebCore/page/EventHandler.cpp
+@@ -4367,7 +4367,14 @@
+     DeferDOMTimersForScope deferralScope { protect(frame->document())->quirks().needsDeferKeyDownAndKeyPressTimersUntilNextEditingCommand() };
+ #endif
+ 
++#if PLATFORM(GTK)
++    Ref inputDocument = element->document();
++#endif
+     element->dispatchEvent(keydown);
++#if PLATFORM(GTK)
++    if (frame->document() != inputDocument.ptr() || &element->document() != inputDocument.ptr() || !inputDocument->inputMethodTargetIsCurrent())
++        return true;
++#endif
+     if (handledByInputMethod) {
+         protect(frame->editor())->didDispatchInputMethodKeydown(keydown.get());
+         return true;
+--- a/Source/WebKit/Shared/NativeWebKeyboardEvent.h
++++ b/Source/WebKit/Shared/NativeWebKeyboardEvent.h
+@@ -38,6 +38,8 @@
+ #if PLATFORM(GTK)
+ #include "GRefPtrGtk.h"
+ #include "GUniquePtrGtk.h"
++#include <WebCore/FrameIdentifier.h>
++#include <WebCore/ProcessIdentifier.h>
+ #if USE(GTK4)
+ typedef struct _GdkEvent GdkEvent;
+ #else
+@@ -98,6 +100,17 @@
+     NSEvent *nativeEvent() const { return m_nativeEvent.get(); }
+ #elif PLATFORM(GTK)
+     GdkEvent* nativeEvent() const { return m_nativeEvent.get(); }
++    void bindInputMethodTarget(WebCore::FrameIdentifier frame, WebCore::ProcessIdentifier process)
++    {
++        m_inputMethodFrame = frame;
++        m_inputMethodProcess = process;
++    }
++    bool matchesInputMethodTarget(WebCore::FrameIdentifier frame, WebCore::ProcessIdentifier process) const
++    {
++        return !inputMethodSession() || (m_inputMethodFrame == frame && m_inputMethodProcess == process);
++    }
++    void finishCompositionAfter(WTF::UUID session) { m_finishCompositionAfter = session; }
++    std::optional<WTF::UUID> compositionToFinish() const { return m_finishCompositionAfter; }
+ #elif PLATFORM(IOS_FAMILY)
+     ::WebEvent* nativeEvent() const { return m_nativeEvent.get(); }
+ #elif PLATFORM(WIN)
+@@ -108,6 +121,11 @@
+ #endif
+ 
+ private:
++#if PLATFORM(GTK)
++    std::optional<WebCore::FrameIdentifier> m_inputMethodFrame;
++    std::optional<WebCore::ProcessIdentifier> m_inputMethodProcess;
++    std::optional<WTF::UUID> m_finishCompositionAfter;
++#endif
+ #if USE(APPKIT)
+     RetainPtr<NSEvent> m_nativeEvent;
+ #elif PLATFORM(GTK) && USE(GTK4)
+--- a/Source/WebKit/Shared/WebEvent.serialization.in
++++ b/Source/WebKit/Shared/WebEvent.serialization.in
+@@ -95,6 +95,9 @@
+ #if !PLATFORM(GTK) && !USE(LIBWPE) && !ENABLE(WPE_PLATFORM)
+     bool isSystemKey();
+ #endif
++#if PLATFORM(GTK)
++    std::optional<WTF::UUID> inputMethodSession();
++#endif
+ };
+ 
+ #if PLATFORM(IOS_FAMILY) && ENABLE(IOS_TOUCH_EVENTS)
+--- a/Source/WebKit/Shared/WebKeyboardEvent.cpp
++++ b/Source/WebKit/Shared/WebKeyboardEvent.cpp
+@@ -53,7 +53,7 @@
+ 
+ #elif PLATFORM(GTK)
+ 
+-WebKeyboardEvent::WebKeyboardEvent(WebEvent&& event, const String& text, const String& key, const String& code, const String& keyIdentifier, int windowsVirtualKeyCode, int nativeVirtualKeyCode, bool handledByInputMethod, std::optional<Vector<WebCore::CompositionUnderline>>&& preeditUnderlines, std::optional<EditingRange>&& preeditSelectionRange, Vector<String>&& commands, bool isAutoRepeat, bool isKeypad)
++WebKeyboardEvent::WebKeyboardEvent(WebEvent&& event, const String& text, const String& key, const String& code, const String& keyIdentifier, int windowsVirtualKeyCode, int nativeVirtualKeyCode, bool handledByInputMethod, std::optional<Vector<WebCore::CompositionUnderline>>&& preeditUnderlines, std::optional<EditingRange>&& preeditSelectionRange, Vector<String>&& commands, bool isAutoRepeat, bool isKeypad, std::optional<WTF::UUID> inputMethodSession)
+     : WebEvent(WTF::move(event))
+     , m_text(text)
+     , m_unmodifiedText(text)
+@@ -70,6 +70,7 @@
+     , m_isAutoRepeat(isAutoRepeat)
+     , m_isKeypad(isKeypad)
+     , m_isSystemKey(false)
++    , m_inputMethodSession(inputMethodSession)
+ {
+     ASSERT(isKeyboardEventType(type()));
+ }
+--- a/Source/WebKit/Shared/WebKeyboardEvent.h
++++ b/Source/WebKit/Shared/WebKeyboardEvent.h
+@@ -43,7 +43,7 @@
+ #if USE(APPKIT)
+     WebKeyboardEvent(WebEvent&&, const String& text, const String& unmodifiedText, const String& key, const String& code, const String& keyIdentifier, int windowsVirtualKeyCode, int nativeVirtualKeyCode, int macCharCode, bool handledByInputMethod, const Vector<WebCore::KeypressCommand>&, bool isAutoRepeat, bool isKeypad, bool isSystemKey);
+ #elif PLATFORM(GTK)
+-    WebKeyboardEvent(WebEvent&&, const String& text, const String& key, const String& code, const String& keyIdentifier, int windowsVirtualKeyCode, int nativeVirtualKeyCode, bool handledByInputMethod, std::optional<Vector<WebCore::CompositionUnderline>>&&, std::optional<EditingRange>&&, Vector<String>&& commands, bool isAutoRepeat, bool isKeypad);
++    WebKeyboardEvent(WebEvent&&, const String& text, const String& key, const String& code, const String& keyIdentifier, int windowsVirtualKeyCode, int nativeVirtualKeyCode, bool handledByInputMethod, std::optional<Vector<WebCore::CompositionUnderline>>&&, std::optional<EditingRange>&&, Vector<String>&& commands, bool isAutoRepeat, bool isKeypad, std::optional<WTF::UUID> inputMethodSession = std::nullopt);
+ #elif PLATFORM(IOS_FAMILY)
+     WebKeyboardEvent(WebEvent&&, const String& text, const String& unmodifiedText, const String& key, const String& code, const String& keyIdentifier, int windowsVirtualKeyCode, int nativeVirtualKeyCode, int macCharCode, bool handledByInputMethod, bool isAutoRepeat, bool isKeypad, bool isSystemKey);
+ #elif USE(LIBWPE) || ENABLE(WPE_PLATFORM)
+@@ -74,6 +74,8 @@
+     const Vector<WebCore::KeypressCommand>& commands() const LIFETIME_BOUND { return m_commands; }
+ #elif PLATFORM(GTK)
+     const Vector<String>& commands() const LIFETIME_BOUND { return m_commands; }
++    std::optional<WTF::UUID> inputMethodSession() const { return m_inputMethodSession; }
++    void setInputMethodSession(std::optional<WTF::UUID> session) { m_inputMethodSession = session; }
+ #endif
+     bool isAutoRepeat() const { return m_isAutoRepeat; }
+     bool isKeypad() const { return m_isKeypad; }
+@@ -120,6 +122,9 @@
+     bool m_isAutoRepeat { false };
+     bool m_isKeypad { false };
+     bool m_isSystemKey { false };
++#if PLATFORM(GTK)
++    std::optional<WTF::UUID> m_inputMethodSession;
++#endif
+ };
+ 
+ } // namespace WebKit
+--- a/Source/WebKit/Shared/glib/InputMethodState.h
++++ b/Source/WebKit/Shared/glib/InputMethodState.h
+@@ -28,6 +28,9 @@
+ #include <WebCore/AutocapitalizeTypes.h>
+ #include <WebCore/InputMode.h>
+ #include <wtf/OptionSet.h>
++#if PLATFORM(GTK)
++#include <wtf/UUID.h>
++#endif
+ 
+ namespace IPC {
+ class Decoder;
+@@ -70,6 +73,9 @@
+ 
+     Purpose purpose { Purpose::FreeForm };
+     OptionSet<Hint> hints;
++#if PLATFORM(GTK)
++    std::optional<WTF::UUID> session;
++#endif
+ };
+ 
+ } // namespace WebKit
+--- a/Source/WebKit/Shared/glib/InputMethodState.serialization.in
++++ b/Source/WebKit/Shared/glib/InputMethodState.serialization.in
+@@ -47,4 +47,7 @@
+ struct WebKit::InputMethodState {
+     WebKit::InputMethodState::Purpose purpose;
+     OptionSet<WebKit::InputMethodState::Hint> hints;
++#if PLATFORM(GTK)
++    std::optional<WTF::UUID> session;
++#endif
+ };
+--- a/Source/WebKit/Shared/gtk/NativeWebKeyboardEventGtk.cpp
++++ b/Source/WebKit/Shared/gtk/NativeWebKeyboardEventGtk.cpp
+@@ -57,6 +57,9 @@
+ 
+ NativeWebKeyboardEvent::NativeWebKeyboardEvent(const NativeWebKeyboardEvent& event)
+     : WebKeyboardEvent(event)
++    , m_inputMethodFrame(event.m_inputMethodFrame)
++    , m_inputMethodProcess(event.m_inputMethodProcess)
++    , m_finishCompositionAfter(event.m_finishCompositionAfter)
+     , m_nativeEvent(event.nativeEvent() ? constructNativeEvent(event.nativeEvent()) : nullptr)
+ {
+ }
+--- a/Source/WebKit/UIProcess/API/glib/InputMethodFilter.cpp
++++ b/Source/WebKit/UIProcess/API/glib/InputMethodFilter.cpp
+@@ -27,6 +27,7 @@
+ 
+ #if PLATFORM(GTK)
+ #include "Display.h"
++#include "WebKitInputMethodContextImplGtk.h"
+ #endif
+ 
+ namespace WebKit {
+@@ -70,6 +71,11 @@
+     }
+ 
+     m_context = context;
++#if PLATFORM(GTK)
++    m_lastSession = session();
++    m_preedit = { };
++    m_compositionResult = { };
++#endif
+     m_cursorRect = { };
+     m_surrounding = { };
+     if (!m_context)
+@@ -100,6 +106,26 @@
+             resetForFocusOut();
+     }
+ 
++#if PLATFORM(GTK)
++    // A GTK callback does not identify its originating editor. A new DOM
++    // activation gets a fresh inner context. Keep the public object and the
++    // same native context across a top-level blur of the original editor.
++    bool renewed = false;
++    if (state && state->session) {
++        if (m_lastSession && m_lastSession != state->session) {
++            m_preedit = { };
++            m_compositionResult = { };
++            m_cursorRect = { };
++            m_surrounding = { };
++            if (m_context && WEBKIT_IS_INPUT_METHOD_CONTEXT_IMPL_GTK(m_context.get())) {
++                webkitInputMethodContextImplGtkRenew(WEBKIT_INPUT_METHOD_CONTEXT_IMPL_GTK(m_context.get()), GTK_WIDGET(webkitInputMethodContextGetWebView(m_context.get())));
++                renewed = true;
++            }
++        }
++        m_lastSession = state->session;
++    }
++    focusChanged |= renewed;
++#endif
+     m_state = WTF::move(state);
+     notifyContentType();
+ 
+@@ -112,6 +138,9 @@
+     if (!isEnabled() || !m_context)
+         return { };
+ 
++#if PLATFORM(GTK)
++    auto originalSession = session();
++#endif
+     SetForScope filteringContextIsAcive(m_filteringContext.isActive, true);
+     m_filteringContext.preeditChanged = false;
+     m_compositionResult = { };
+@@ -120,6 +149,10 @@
+     bool handled = webkit_input_method_context_filter_key_event(m_context.get(), keyEvent);
+ #else
+     bool handled = webkit_input_method_context_filter_key_event(m_context.get(), reinterpret_cast<GdkEventKey*>(keyEvent));
++#endif
++#if PLATFORM(GTK)
++    if (originalSession != session())
++        return { true, { } };
+ #endif
+     if (!handled)
+         return { };
+@@ -228,25 +261,7 @@
+     if (!m_context)
+         return;
+ 
+-#if PLATFORM(GTK)
+-    if (!m_preedit.text.isNull()) {
+-        // Some GTK input methods synchronously commit during reset. Let the real
+-        // commit finish the marked text; use the old preedit only as a fallback.
+-        GRefPtr context = m_context;
+-        auto fallback = m_preedit.text;
+-        bool didConfirm = false;
+-        {
+-            SetForScope capture(m_didConfirmDuringFocusOutReset, &didConfirm);
+-            resetComposition();
+-        }
+-        if (!didConfirm && context.get() == m_context.get()) {
+-            if (auto* webView = webkitInputMethodContextGetWebView(context.get()))
+-                webkitWebViewCancelComposition(webView, fallback);
+-        }
+-    }
+-#else
+     cancelComposition();
+-#endif
+     m_cursorRect = { };
+     m_surrounding = { };
+ }
+@@ -312,6 +327,12 @@
+     unsigned cursorOffset;
+     webkit_input_method_context_get_preedit(m_context.get(), &newPreedit.outPtr(), &underlines, &cursorOffset);
+ 
++#if PLATFORM(GTK)
++    if (m_didConfirmDuringReset && (!newPreedit || !*newPreedit.get())) {
++        g_list_free_full(underlines, reinterpret_cast<GDestroyNotify>(webkit_input_method_underline_free));
++        return;
++    }
++#endif
+     if (m_preedit.text.utf8() == newPreedit.get()) {
+         g_list_free_full(underlines, reinterpret_cast<GDestroyNotify>(webkit_input_method_underline_free));
+         return;
+@@ -369,8 +390,8 @@
+             return;
+     }
+ #if PLATFORM(GTK)
+-    if (m_didConfirmDuringFocusOutReset)
+-        *m_didConfirmDuringFocusOutReset = true;
++    if (m_didConfirmDuringReset)
++        *m_didConfirmDuringReset = true;
+ #endif
+     webkitWebViewConfirmComposition(webView, m_compositionResult);
+     m_compositionResult = { };
+@@ -391,10 +412,24 @@
+     if (m_preedit.text.isNull())
+         return;
+ 
++#if PLATFORM(GTK)
++    auto owner = session();
++    GRefPtr context = m_context;
++    bool didConfirm = false;
++    {
++        SetForScope capture(m_didConfirmDuringReset, &didConfirm);
++        resetComposition();
++    }
++    if (!didConfirm && owner && owner == session() && context.get() == m_context.get()) {
++        if (auto* currentView = webkitInputMethodContextGetWebView(context.get()))
++            webkitWebViewGetPage(currentView).finishComposition(*owner);
++    }
++#else
+     auto* webView = webkitInputMethodContextGetWebView(m_context.get());
+     ASSERT(webView);
+     webkitWebViewCancelComposition(webView, m_preedit.text);
+     resetComposition();
++#endif
+ }
+ 
+ void InputMethodFilter::resetComposition()
+--- a/Source/WebKit/UIProcess/API/glib/InputMethodFilter.h
++++ b/Source/WebKit/UIProcess/API/glib/InputMethodFilter.h
+@@ -54,6 +54,7 @@
+ 
+ #if PLATFORM(GTK)
+     using PlatformEventKey = GdkEvent;
++    std::optional<WTF::UUID> session() const { return m_state ? m_state->session : std::nullopt; }
+ #elif PLATFORM(WPE)
+     using PlatformEventKey = void;
+ 
+@@ -121,7 +122,8 @@
+ 
+     String m_compositionResult;
+ #if PLATFORM(GTK)
+-    bool* m_didConfirmDuringFocusOutReset { nullptr };
++    bool* m_didConfirmDuringReset { nullptr };
++    std::optional<WTF::UUID> m_lastSession;
+ #endif
+     WebCore::IntRect m_cursorRect;
+ 
+--- a/Source/WebKit/UIProcess/API/glib/WebKitWebView.cpp
++++ b/Source/WebKit/UIProcess/API/glib/WebKitWebView.cpp
+@@ -3327,10 +3327,12 @@
+     webkitWebViewSynthesizeCompositionKeyPress(webView, text, std::nullopt, std::nullopt);
+ }
+ 
++#if PLATFORM(WPE)
+ void webkitWebViewCancelComposition(WebKitWebView* webView, const String& text)
+ {
+     getPage(webView).cancelComposition(text);
+ }
++#endif
+ 
+ void webkitWebViewDeleteSurrounding(WebKitWebView* webView, int offset, unsigned characterCount)
+ {
+--- a/Source/WebKit/UIProcess/API/glib/WebKitWebViewPrivate.h
++++ b/Source/WebKit/UIProcess/API/glib/WebKitWebViewPrivate.h
+@@ -126,7 +126,9 @@
+ 
+ void webkitWebViewSetComposition(WebKitWebView*, const String&, const Vector<WebCore::CompositionUnderline>&, WebKit::EditingRange&&);
+ void webkitWebViewConfirmComposition(WebKitWebView*, const String&);
++#if PLATFORM(WPE)
+ void webkitWebViewCancelComposition(WebKitWebView*, const String&);
++#endif
+ void webkitWebViewDeleteSurrounding(WebKitWebView*, int offset, unsigned characterCount);
+ void webkitWebViewSetIsWebProcessResponsive(WebKitWebView*, bool);
+ 
+--- a/Source/WebKit/UIProcess/API/gtk/WebKitInputMethodContextImplGtk.cpp
++++ b/Source/WebKit/UIProcess/API/gtk/WebKitInputMethodContextImplGtk.cpp
+@@ -34,7 +34,8 @@
+ struct _WebKitInputMethodContextImplGtkPrivate {
+     GRefPtr<GtkIMContext> context;
+     CString surroundingText;
+-    unsigned surroundingCursorIndex;
++    unsigned surroundingCursorIndex { 0 };
++    bool usePreedit { true };
+ };
+ 
+ WEBKIT_DEFINE_TYPE(WebKitInputMethodContextImplGtk, webkit_input_method_context_impl_gtk, WEBKIT_TYPE_INPUT_METHOD_CONTEXT)
+@@ -119,13 +120,8 @@
+     return TRUE;
+ }
+ 
+-static void webkitInputMethodContextImplGtkConstructed(GObject* object)
+-{
+-    G_OBJECT_CLASS(webkit_input_method_context_impl_gtk_parent_class)->constructed(object);
+-
+-    g_signal_connect_swapped(object, "notify::input-purpose", G_CALLBACK(inputPurposeChangedCallback), object);
+-    g_signal_connect_swapped(object, "notify::input-hints", G_CALLBACK(inputHintsChangedCallback), object);
+-
++static void createPlatformContext(GObject* object)
++{
+     auto* priv = WEBKIT_INPUT_METHOD_CONTEXT_IMPL_GTK(object)->priv;
+     priv->context = adoptGRef(gtk_im_multicontext_new());
+     g_signal_connect_object(priv->context.get(), "preedit-start", G_CALLBACK(contextPreeditStartCallback), object, G_CONNECT_SWAPPED);
+@@ -138,9 +134,36 @@
+     inputHintsChangedCallback(WEBKIT_INPUT_METHOD_CONTEXT_IMPL_GTK(object));
+ }
+ 
++static void webkitInputMethodContextImplGtkConstructed(GObject* object)
++{
++    G_OBJECT_CLASS(webkit_input_method_context_impl_gtk_parent_class)->constructed(object);
++
++    g_signal_connect_swapped(object, "notify::input-purpose", G_CALLBACK(inputPurposeChangedCallback), object);
++    g_signal_connect_swapped(object, "notify::input-hints", G_CALLBACK(inputHintsChangedCallback), object);
++
++    createPlatformContext(object);
++}
++
++void webkitInputMethodContextImplGtkRenew(WebKitInputMethodContextImplGtk* context, GtkWidget* widget)
++{
++    auto* priv = context->priv;
++    GRefPtr previous = priv->context;
++    g_signal_handlers_disconnect_matched(previous.get(), G_SIGNAL_MATCH_DATA, 0, 0, nullptr, nullptr, context);
++    gtk_im_context_focus_out(previous.get());
++    webkitInputMethodContextImplGtkSetClientWidget(context, nullptr);
++    priv->surroundingText = { };
++    priv->surroundingCursorIndex = 0;
++    createPlatformContext(G_OBJECT(context));
++    inputPurposeChangedCallback(context);
++    gtk_im_context_set_use_preedit(priv->context.get(), priv->usePreedit);
++    if (widget && gtk_widget_get_realized(widget))
++        webkitInputMethodContextImplGtkSetClientWidget(context, widget);
++}
++
+ static void webkitInputMethodContextImplGtkSetEnablePreedit(WebKitInputMethodContext* context, gboolean enabled)
+ {
+     auto* priv = WEBKIT_INPUT_METHOD_CONTEXT_IMPL_GTK(context)->priv;
++    priv->usePreedit = enabled;
+     gtk_im_context_set_use_preedit(priv->context.get(), enabled);
+ }
+ 
+@@ -188,7 +211,8 @@
+ #endif
+ {
+     auto* priv = WEBKIT_INPUT_METHOD_CONTEXT_IMPL_GTK(context)->priv;
+-    return gtk_im_context_filter_keypress(priv->context.get(), keyEvent);
++    GRefPtr platformContext = priv->context;
++    return gtk_im_context_filter_keypress(platformContext.get(), keyEvent);
+ }
+ 
+ static void webkitInputMethodContextImplGtkNotifyFocusIn(WebKitInputMethodContext* context)
+--- a/Source/WebKit/UIProcess/API/gtk/WebKitInputMethodContextImplGtk.h
++++ b/Source/WebKit/UIProcess/API/gtk/WebKitInputMethodContextImplGtk.h
+@@ -48,6 +48,7 @@
+ GType webkit_input_method_context_impl_gtk_get_type();
+ WebKitInputMethodContext* webkitInputMethodContextImplGtkNew();
+ void webkitInputMethodContextImplGtkSetClientWidget(WebKitInputMethodContextImplGtk*, GtkWidget*);
++void webkitInputMethodContextImplGtkRenew(WebKitInputMethodContextImplGtk*, GtkWidget*);
+ 
+ G_END_DECLS
+ 
+--- a/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
++++ b/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
+@@ -1218,10 +1218,13 @@
+     }
+ #endif
+ 
++    auto session = priv->inputMethodFilter.session();
+     auto filterResult = priv->inputMethodFilter.filterKeyEvent(reinterpret_cast<GdkEvent*>(keyEvent));
+     if (!filterResult.handled) {
+-        priv->pageProxy->handleKeyboardEvent(NativeWebKeyboardEvent(reinterpret_cast<GdkEvent*>(keyEvent), filterResult.keyText, isAutoRepeat,
+-            priv->keyBindingTranslator.commandsForKeyEvent(keyEvent)));
++        NativeWebKeyboardEvent key(reinterpret_cast<GdkEvent*>(keyEvent), filterResult.keyText, isAutoRepeat, priv->keyBindingTranslator.commandsForKeyEvent(keyEvent));
++        if (!filterResult.keyText.isNull())
++            key.setInputMethodSession(session);
++        priv->pageProxy->handleKeyboardEvent(key);
+     }
+ 
+     return GDK_EVENT_STOP;
+@@ -1293,10 +1296,13 @@
+     }
+ #endif
+ 
++    auto session = priv->inputMethodFilter.session();
+     auto filterResult = priv->inputMethodFilter.filterKeyEvent(event);
+     if (!filterResult.handled) {
+-        priv->pageProxy->handleKeyboardEvent(NativeWebKeyboardEvent(event, filterResult.keyText, isAutoRepeat,
+-            priv->keyBindingTranslator.commandsForKeyEvent(GTK_EVENT_CONTROLLER_KEY(controller))));
++        NativeWebKeyboardEvent key(event, filterResult.keyText, isAutoRepeat, priv->keyBindingTranslator.commandsForKeyEvent(GTK_EVENT_CONTROLLER_KEY(controller)));
++        if (!filterResult.keyText.isNull())
++            key.setInputMethodSession(session);
++        priv->pageProxy->handleKeyboardEvent(key);
+     }
+ 
+     return GDK_EVENT_STOP;
+@@ -3177,7 +3183,12 @@
+ 
+ void webkitWebViewBaseSynthesizeCompositionKeyPress(WebKitWebViewBase* webViewBase, const String& text, std::optional<Vector<CompositionUnderline>>&& underlines, std::optional<EditingRange>&& selectionRange)
+ {
+-    webViewBase->priv->pageProxy->handleKeyboardEvent(NativeWebKeyboardEvent(text, WTF::move(underlines), WTF::move(selectionRange)));
++    auto session = webViewBase->priv->inputMethodFilter.session();
++    if (!session)
++        return;
++    NativeWebKeyboardEvent event(text, WTF::move(underlines), WTF::move(selectionRange));
++    event.setInputMethodSession(session);
++    webViewBase->priv->pageProxy->handleKeyboardEvent(event);
+ }
+ 
+ static inline OptionSet<WebEventModifier> toWebKitModifiers(unsigned modifiers)
+--- a/Source/WebKit/UIProcess/WebPageProxy.cpp
++++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
+@@ -5130,6 +5130,12 @@
+     LOG_WITH_STREAM(KeyHandling, stream << "WebPageProxy::handleKeyboardEvent: " << event.type());
+ 
+     internals().keyEventQueue.append(event);
++#if PLATFORM(GTK)
++    if (event.inputMethodSession()) {
++        RefPtr target = m_focusedFrame ? m_focusedFrame : m_mainFrame;
++        internals().keyEventQueue.last().bindInputMethodTarget(target->frameID(), target->process().coreProcessIdentifier());
++    }
++#endif
+ 
+     // Otherwise, sent from DidReceiveEvent message handler.
+     if (internals().keyEventQueue.size() == 1) {
+@@ -13482,6 +13488,22 @@
+ {
+     auto event = internals().keyEventQueue.takeFirst();
+ 
++#if PLATFORM(GTK)
++    if (m_mainFrame) {
++        RefPtr target = m_focusedFrame ? m_focusedFrame : m_mainFrame;
++        auto finish = [this, frameID = target->frameID()](const NativeWebKeyboardEvent& completed) {
++            if (auto session = completed.compositionToFinish())
++                sendToProcessContainingFrame(frameID, Messages::WebPage::FinishComposition(*session));
++        };
++        finish(event);
++        // Never retarget a queued IME edit to a different frame or process.
++        // Only the first event has been sent and it has just been acknowledged.
++        auto& queue = internals().keyEventQueue;
++        while (!queue.isEmpty() && !queue.first().matchesInputMethodTarget(target->frameID(), target->process().coreProcessIdentifier()))
++            finish(queue.takeFirst());
++    }
++#endif
++
+ #if PLATFORM(WIN)
+     if (!handled && event.type() == WebEventType::RawKeyDown)
+         dispatchPendingCharEvents(event);
+@@ -16302,6 +16324,22 @@
+ 
+ #if PLATFORM(GTK) || PLATFORM(WPE)
+ 
++#if PLATFORM(GTK)
++void WebPageProxy::finishComposition(WTF::UUID session)
++{
++    if (!hasRunningProcess() || !m_mainFrame)
++        return;
++
++    // End the marked range at the current FIFO boundary. Waiting for the whole
++    // queue to drain would also consume a new preedit after a quick refocus.
++    if (!internals().keyEventQueue.isEmpty()) {
++        internals().keyEventQueue.last().finishCompositionAfter(session);
++        return;
++    }
++    RefPtr target = m_focusedFrame ? m_focusedFrame : m_mainFrame;
++    sendToProcessContainingFrame(target->frameID(), Messages::WebPage::FinishComposition(session));
++}
++#else
+ void WebPageProxy::cancelComposition(const String& compositionString)
+ {
+     if (!hasRunningProcess())
+@@ -16317,6 +16355,7 @@
+     }
+     send(Messages::WebPage::CancelComposition(compositionString));
+ }
++#endif
+ 
+ void WebPageProxy::deleteSurrounding(int64_t offset, unsigned characterCount)
+ {
+--- a/Source/WebKit/UIProcess/WebPageProxy.h
++++ b/Source/WebKit/UIProcess/WebPageProxy.h
+@@ -1350,7 +1350,11 @@
+     bool updateLayoutViewportParameters(const MainFrameData&);
+ 
+ #if PLATFORM(GTK) || PLATFORM(WPE)
++#if PLATFORM(GTK)
++    void finishComposition(WTF::UUID);
++#else
+     void cancelComposition(const String& compositionString);
++#endif
+     void deleteSurrounding(int64_t offset, unsigned characterCount);
+ 
+     void setInputMethodState(std::optional<InputMethodState>&&);
+--- a/Source/WebKit/WebProcess/WebPage/WebFrame.cpp
++++ b/Source/WebKit/WebProcess/WebPage/WebFrame.cpp
+@@ -1539,6 +1539,17 @@
+ 
+     if (keyboardEvent.type() == WebEventType::Char && keyboardEvent.isSystemKey())
+         return coreFrame->eventHandler().handleAccessKey(platform(keyboardEvent));
++#if PLATFORM(GTK)
++    if (auto session = keyboardEvent.inputMethodSession()) {
++        RefPtr document = coreFrame->document();
++        if (!document || !document->ownsInputMethodSession(*session))
++            return true;
++        auto binding = document->bindInputMethodSession(*session);
++        return coreFrame->eventHandler().keyEvent(platform(keyboardEvent));
++    }
++    if (keyboardEvent.handledByInputMethod())
++        return true;
++#endif
+     return coreFrame->eventHandler().keyEvent(platform(keyboardEvent));
+ }
+ 
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.h
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.h
+@@ -1317,7 +1317,11 @@
+     SandboxExtensionTracker& sandboxExtensionTracker() LIFETIME_BOUND { return m_sandboxExtensionTracker; }
+ 
+ #if PLATFORM(GTK) || PLATFORM(WPE)
++#if PLATFORM(GTK)
++    void finishComposition(WTF::UUID);
++#else
+     void cancelComposition(const String& text);
++#endif
+     void deleteSurrounding(int64_t offset, unsigned characterCount);
+ #endif
+ 
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.messages.in
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.messages.in
+@@ -551,7 +551,12 @@
+     SetCanRunModal(bool canRunModal)
+ 
+ #if PLATFORM(GTK) || PLATFORM(WPE)
++#if PLATFORM(GTK)
++    FinishComposition(WTF::UUID session)
++#endif
++#if PLATFORM(WPE)
+     CancelComposition(String text)
++#endif
+     DeleteSurrounding(int64_t offset, unsigned characterCount)
+ #endif
+ 
+--- a/Source/WebKit/WebProcess/WebPage/glib/WebPageGLib.cpp
++++ b/Source/WebKit/WebProcess/WebPage/glib/WebPageGLib.cpp
+@@ -149,11 +149,27 @@
+     return targetFrame;
+ }
+ 
++#if PLATFORM(GTK)
++void WebPage::finishComposition(WTF::UUID session)
++{
++    RefPtr targetFrame = targetFrameForEditing(*this);
++    if (!targetFrame || !targetFrame->editor().hasComposition())
++        return;
++
++    RefPtr document = targetFrame->document();
++    if (!document || !document->ownsInputMethodSession(session))
++        return;
++
++    auto binding = document->bindInputMethodSession(session);
++    protect(targetFrame->editor())->confirmComposition();
++}
++#else
+ void WebPage::cancelComposition(const String& compositionString)
+ {
+     if (RefPtr targetFrame = targetFrameForEditing(*this))
+         protect(targetFrame->editor())->confirmComposition(compositionString);
+ }
++#endif
+ 
+ enum class SurrogatePairDirection : bool { Backward, Forward };
+ 
+@@ -389,6 +405,14 @@
+ void WebPage::sendInputMethodState(Element* element, InhibitOnScreenKeyboard inhibitOnScreenKeyboard)
+ {
+     auto state = inputMethodStateForElement(element);
++#if PLATFORM(GTK)
++    if (state) {
++        Ref document = element->document();
++        if (!element->isConnected() || document->focusedElement() != element || document->page() != m_page.get())
++            return;
++        state->session = document->ensureInputMethodSession();
++    }
++#endif
+ 
+     if (state && inhibitOnScreenKeyboard == InhibitOnScreenKeyboard::Yes)
+         state->hints.add(InputMethodState::Hint::InhibitOnScreenKeyboard);
+--- a/Tools/TestWebKitAPI/Tests/WebKit/WKWebView/glib/TestInputMethodContext.cpp
++++ b/Tools/TestWebKitAPI/Tests/WebKit/WKWebView/glib/TestInputMethodContext.cpp
+@@ -1597,6 +1597,56 @@
+     "</body></html>";
+ 
+ #if PLATFORM(GTK)
++static void testWebKitInputMethodContextQueuedReset(InputMethodTest* test, gconstpointer)
++{
++    test->loadHtml("<input id='editable' style='position:fixed;left:0;top:0;width:300px;height:40px'>", nullptr);
++    test->waitUntilLoadFinished();
++    test->focusEditableAndWaitUntilInputMethodEnabled();
++
++    // No main loop iteration between signals. Only the first commit is in flight
++    // when the click resets the context. The second identical commit must survive.
++    auto* context = test->m_context.get();
++    g_signal_emit_by_name(context, "committed", "ni", nullptr);
++    g_signal_emit_by_name(context, "committed", "ni", nullptr);
++    context->preedit = g_string_new("ma");
++    g_signal_emit_by_name(context, "preedit-started", nullptr);
++    g_signal_emit_by_name(context, "preedit-changed", nullptr);
++    test->clickMouseButton(150, 20);
++    g_signal_emit_by_name(context, "committed", "!", nullptr);
++    test->assertJavaScriptBecomesTrue("editable.value === 'ninima!'");
++}
++
++static void testWebKitInputMethodContextRetiredTarget(InputMethodTest* test, gconstpointer)
++{
++    test->loadHtml("<input id='editable' onbeforeinput='this.onbeforeinput = null; second.focus()'><input id='second' value='XY'>", nullptr);
++    test->waitUntilLoadFinished();
++    test->focusEditableAndWaitUntilInputMethodEnabled();
++
++    // Move focus during the first edit. Neither the original command nor the
++    // waiting commit may write the new field. A new commit belongs to it.
++    auto* context = test->m_context.get();
++    g_signal_emit_by_name(context, "committed", "ni", nullptr);
++    g_signal_emit_by_name(context, "committed", "hao", nullptr);
++    test->waitForSurroundingText("XY");
++    test->runJavaScriptAndWaitUntilFinished("second.setSelectionRange(2, 2)", nullptr);
++    g_signal_emit_by_name(context, "committed", "!", nullptr);
++    test->assertJavaScriptBecomesTrue("document.activeElement === second && editable.value === '' && second.value === 'XY!'");
++}
++
++static void testWebKitInputMethodContextRenewedTarget(InputMethodTest* test, gconstpointer)
++{
++    test->loadHtml("<input id='editable' onbeforeinput='this.onbeforeinput = null; this.autocomplete = &quot;one-time-code&quot;'>", nullptr);
++    test->waitUntilLoadFinished();
++    test->focusEditableAndWaitUntilInputMethodEnabled();
++
++    auto* context = test->m_context.get();
++    g_signal_emit_by_name(context, "committed", "old", nullptr);
++    g_signal_emit_by_name(context, "committed", "pending", nullptr);
++    test->assertJavaScriptBecomesTrue("editable.autocomplete === 'one-time-code'");
++    g_signal_emit_by_name(context, "committed", "fresh", nullptr);
++    test->assertJavaScriptBecomesTrue("editable.value === 'fresh'");
++}
++
+ static void testWebKitInputMethodContextCursorAreaAfterLayout(InputMethodTest* test, gconstpointer)
+ {
+     test->loadHtml(testHTML, nullptr);
+@@ -2764,6 +2814,9 @@
+     InputMethodTest::add("WebKitInputMethodContext", "reset", testWebKitInputMethodContextReset);
+     InputMethodTest::add("WebKitInputMethodContext", "cursor-area", testWebKitInputMethodContextCursorArea);
+ #if PLATFORM(GTK)
++    InputMethodTest::add("WebKitInputMethodContext", "queued-reset", testWebKitInputMethodContextQueuedReset);
++    InputMethodTest::add("WebKitInputMethodContext", "retired-target", testWebKitInputMethodContextRetiredTarget);
++    InputMethodTest::add("WebKitInputMethodContext", "renewed-target", testWebKitInputMethodContextRenewedTarget);
+     InputMethodTest::add("WebKitInputMethodContext", "cursor-area-after-layout", testWebKitInputMethodContextCursorAreaAfterLayout);
+ #endif
+     InputMethodTest::add("WebKitInputMethodContext", "preedit-cursor", testWebKitInputMethodContextPreeditCursor);
