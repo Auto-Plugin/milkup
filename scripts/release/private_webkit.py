@@ -27,6 +27,9 @@ LIB = PREFIX + "/lib/x86_64-linux-gnu"
 APP = "usr/bin/milkup-desktop"
 MARKER = "usr/share/milkup/private-webkit-install.sha256"
 SONAMES = {"webkit": "libwebkit2gtk-4.1.so.0", "jsc": "libjavascriptcoregtk-4.1.so.0"}
+# WebKit starts the sandbox helpers and libepoxy opens libGLESv2.so.2 at
+# runtime. None of these requirements can be inferred from DT_NEEDED alone.
+RUNTIME_DEPENDENCIES = ("bubblewrap", "xdg-dbus-proxy", "libgles2")
 HELPERS = {"web": "WebKitWebProcess", "network": "WebKitNetworkProcess",
            "gpu": "WebKitGPUProcess", "bundle": "libwebkit2gtkinjectedbundle.so",
            "pc": "webkit2gtk-4.1.pc", "typelib": "WebKit2-4.1.typelib"}
@@ -345,8 +348,7 @@ def dependencies(base, root, rows):
          *["-e" + str(p) for p in executables]], text=True, cwd=base, env=tools_env())
     matched = re.fullmatch(r"shlibs:Depends=([^\n]+)\n?", result)
     need(matched and not re.search(r"lib(?:webkit2|javascriptcore)gtk-", result), "system WebKit dependency")
-    # Loaded by WebKit at runtime, independently of DT_NEEDED.
-    return matched[1] + ", bubblewrap, xdg-dbus-proxy"
+    return ", ".join((matched[1], *RUNTIME_DEPENDENCIES))
 
 
 def private_build_env(stage, pc_dir, pin):
@@ -538,6 +540,8 @@ def verify(directory, sha, manifest_sha, installed=False):
     rows = checked_json(directory / "payload.json", receipt["payloadSHA256"])
     check_roles(rows, receipt["roles"])
     check_binding(directory, receipt, rows)
+    need(set(RUNTIME_DEPENDENCIES).issubset(dep.strip() for dep in receipt["depends"].split(",")),
+         "missing WebKit runtime dependency")
     verify_payload(deb, rows, version, receipt["depends"])
     if installed:
         check_installation(rows, version)

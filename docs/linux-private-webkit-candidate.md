@@ -7,7 +7,7 @@
 - 原 `linux-deb` 仍使用系统 WebKitGTK。schema 1 校验器拒绝把它标成私有引擎或填写安装验收已通过。
 - `scripts/release/private_webkit.py build` 调用同一个干净提交的 Tauri 构建入口，开启 `private-webkit`。构建期仅重定位临时 pkg-config 副本，检查 JSC、WebKitGTK、Web 扩展的 2.54.4 版本、私有库目录、头文件目录和链接别名。插件与输出的两个 C 守卫都从该环境取参数。中间文件 `shell/unassembled.deb` 不能安装或交付。
 - 最终单个 `milkup` deb 在 `/usr/bin/milkup-desktop` 保留原入口，完整 CMake 树位于 `/opt/milkup/runtime/webkitgtk-2.54.4`。应用使用固定的 DT_RPATH。UI 与重新执行的输出、插件辅助进程在分派前检查安装标记、受保护路径、实际加载库的设备号、inode 和可执行映射。启动不设置全局加载路径，不写系统 WebKit 目录。检查在 ELF 装载后执行，不防御预加载代码的构造函数。
-- 打包时逐 ELF 检查路径并用目标发行版的 `dpkg-shlibdeps` 重新求依赖，显式列出 bubblewrap、xdg-dbus-proxy。包内两种私有 SONAME 不再依赖同名系统引擎。完整解包复核成员、属主、权限、哈希与链接，最后使用原 `bind-nine.py` 对同一 deb、应用 ELF、联合编译结果及独立探针做绑定。schema 3 的 `manifest.json`、`payload.json`、`bound/` 和 `original-pdf-checks/` 是本地候选取证材料。不要将其当成签名或正式渠道元数据。
+- 打包时逐 ELF 检查路径并用目标发行版的 `dpkg-shlibdeps` 重新求依赖。另显式要求沙箱使用的 `bubblewrap`、`xdg-dbus-proxy`，以及 libepoxy 运行时加载 `libGLESv2.so.2` 所需的 `libgles2`。包内两种私有 SONAME 不再依赖同名系统引擎。完整解包复核成员、属主、权限、哈希与链接，最后使用原 `bind-nine.py` 对同一 deb、应用 ELF、联合编译结果及独立探针做绑定。schema 3 的 `manifest.json`、`payload.json`、`bound/` 和 `original-pdf-checks/` 是本地候选取证材料。不要将其当成签名或正式渠道元数据。
 - 安装标记绑定编译期的 `install.json` 摘要。启动不逐字节哈希大库。包和安装核对阶段必须做完整内容校验。安装中断、运行中升级、当前版本内替换或撤销、旧进程重新派发助手的行为仍需验证。
 
 ## 复核输入

@@ -287,7 +287,8 @@ class BindingTest(unittest.TestCase):
                         "installedAcceptance": "not-run", "rollbackAcceptance": "not-run",
                         "nativePdfAcceptance": "not-run", "sourceArchive": pkg.UPSTREAM, "joint": pkg.JOINT,
                         "installer": {"name": deb, "bytes": 3, "sha256": sha("deb")},
-                        "installSHA256": sha("install"), "depends": "fixture", "roles": self.roles}
+                        "installSHA256": sha("install"), "roles": self.roles,
+                        "depends": "fixture, bubblewrap, xdg-dbus-proxy, libgles2"}
 
     def seal(self):
         def save(path, obj):
@@ -302,6 +303,16 @@ class BindingTest(unittest.TestCase):
                                    for p in self.bound.rglob("*") if p.is_file()}
         self.receipt["payloadSHA256"] = save(self.root / "payload.json", self.rows)
         return save(self.root / "manifest.json", self.receipt)
+
+    def test_runtime_dependencies_are_mandatory_even_with_a_fresh_manifest(self):
+        for missing in ("bubblewrap", "xdg-dbus-proxy", "libgles2"):
+            with self.subTest(missing=missing):
+                original = self.receipt["depends"]
+                self.receipt["depends"] = original.replace(", " + missing, "")
+                pin = self.seal()
+                with self.assertRaisesRegex(ValueError, "missing WebKit runtime dependency"):
+                    pkg.verify(self.root, self.commit, pin)
+                self.receipt["depends"] = original
 
     def test_verified_output_is_bound_and_does_not_grant_pdf_acceptance(self):
         pin = self.seal()
@@ -461,7 +472,8 @@ class PackageTest(unittest.TestCase):
         rows, files, deps = pkg.assemble(work / "shell.deb", sdk, install, pin, "0.1", base, deb)
         self.assertEqual(set(files), set(roles))
         self.assertIn("libc6", deps)
-        self.assertIn("bubblewrap", deps)
+        for package in ("bubblewrap", "xdg-dbus-proxy", "libgles2"):
+            self.assertIn(package, deps.split(", "))
         self.assertNotIn("libwebkit", deps)
         self.assertNotIn("libjavascriptcore", deps)
         bad = {**rows, pkg.APP: {**rows[pkg.APP], "sha256": "0"*64}}
