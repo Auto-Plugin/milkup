@@ -1,6 +1,12 @@
-# Milkup Windows frame boundary patch
+# Milkup Wry changes
 
-This is the pinned wry 0.55.1 crate, retaining upstream licenses. `MILKUP-UPSTREAM.json` records the original file hashes. The only upstream files changed are `src/webview2/mod.rs` and its API documentation in `src/lib.rs`.
+This is the pinned wry 0.55.1 crate, retaining upstream licenses. `MILKUP-UPSTREAM.json` records the original file hashes and the upstream files changed in this tree.
+
+## WebKitGTK input
+
+The GTK backend keeps the input method's default preedit policy. The editor can render a composition range and distinguish confirmation from cancellation. Milkup's private WebKitGTK runtime manages the candidate window position and associates pending composition updates with the original editable element.
+
+## Windows frame boundary
 
 WebView2 injects initialization scripts into child frames. The patched Windows backend honors `for_main_frame_only` by guarding the script before it runs. This prevents Tauri's invocation credential and main-frame plugin state from being initialized inside the opaque fixed Mermaid frame. The generic `window.ipc` convenience wrapper is also initialized only in the top frame.
 
