@@ -374,31 +374,16 @@ pub(crate) fn open_child(
 #[cfg(windows)]
 pub(crate) fn windows_identity(file: &File) -> Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
-    #[repr(C)]
-    struct Info {
-        attributes: u32,
-        creation: [u32; 2],
-        access: [u32; 2],
-        write: [u32; 2],
-        volume: u32,
-        size_high: u32,
-        size_low: u32,
-        links: u32,
-        index_high: u32,
-        index_low: u32,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut Info) -> i32;
-    }
-    let mut info = std::mem::MaybeUninit::<Info>::uninit();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(err(io::Error::last_os_error()));
     }
-    let info = unsafe { info.assume_init() };
     Ok((
-        info.volume as u64,
-        ((info.index_high as u64) << 32) | info.index_low as u64,
+        info.dwVolumeSerialNumber as u64,
+        ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
     ))
 }
 /// Conservative name protection, including a currently absent file. Directory
@@ -1498,6 +1483,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_identity_tracks_the_file_across_names() {
+        let fixture = Fixture::new();
+        fixture.write("first.md", "shared");
+        fixture.write("second.md", "shared");
+        let first = fixture.0.join("first.md");
+        let alias = fixture.0.join("alias.md");
+        fs::hard_link(&first, &alias).unwrap();
+        let identity = |path: &Path| windows_identity(&File::open(path).unwrap()).unwrap();
+        assert_eq!(identity(&first), identity(&alias));
+        assert_ne!(identity(&first), identity(&fixture.0.join("second.md")));
     }
     fn entry(
         registry: &WorkspaceRegistry,

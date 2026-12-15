@@ -16,6 +16,9 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Prefix};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION as FileInfo,
+};
 
 type Handle = *mut c_void;
 type Status = i32;
@@ -60,26 +63,6 @@ struct ObjectAttributes {
 struct IoStatus {
     status_or_pointer: usize,
     information: usize,
-}
-#[repr(C)]
-#[derive(Default)]
-struct FileTime {
-    low: u32,
-    high: u32,
-}
-#[repr(C)]
-#[derive(Default)]
-struct FileInfo {
-    attributes: u32,
-    creation: FileTime,
-    access: FileTime,
-    write: FileTime,
-    volume_serial: u32,
-    size_high: u32,
-    size_low: u32,
-    links: u32,
-    index_high: u32,
-    index_low: u32,
 }
 #[repr(C)]
 struct RenameInfo {
@@ -159,7 +142,6 @@ extern "system" {
         flags: u32,
         template: Handle,
     ) -> Handle;
-    fn GetFileInformationByHandle(handle: Handle, info: *mut FileInfo) -> i32;
     fn GetVolumeInformationByHandleW(
         handle: Handle,
         name: *mut u16,
@@ -226,19 +208,19 @@ fn info(file: &File) -> Result<FileInfo> {
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(err("io", std::io::Error::last_os_error()));
     }
-    if info.attributes & (ATTR_REPARSE | ATTR_DEVICE) != 0 {
+    if info.dwFileAttributes & (ATTR_REPARSE | ATTR_DEVICE) != 0 {
         return Err(err("invalid", "reparse/device catalog entry rejected"));
     }
     // Hardlinks have no reparse flag. Never read, lock or modify an alias to a
     // regular file outside the catalog. NTFS directories normally have 1 link.
-    if info.attributes & ATTR_DIRECTORY == 0 && info.links != 1 {
+    if info.dwFileAttributes & ATTR_DIRECTORY == 0 && info.nNumberOfLinks != 1 {
         return Err(err("invalid", "hard-linked catalog file rejected"));
     }
     Ok(info)
 }
 fn regular(file: &File) -> Result<FileInfo> {
     let meta = info(file)?;
-    if meta.attributes & ATTR_DIRECTORY != 0 {
+    if meta.dwFileAttributes & ATTR_DIRECTORY != 0 {
         return Err(err("invalid", "regular file required"));
     }
     Ok(meta)
@@ -453,7 +435,7 @@ impl Dir {
         let (dir, name) = self.parent(path, false)?;
         let file = dir.raw(&name, READ_DATA, OPEN, NON_DIRECTORY, SHARE_READ)?;
         let meta = regular(&file)?;
-        let len = (meta.size_high as u64) << 32 | meta.size_low as u64;
+        let len = (meta.nFileSizeHigh as u64) << 32 | meta.nFileSizeLow as u64;
         if len > limit as u64 {
             return Err(err("quota", "resource must be bounded regular file"));
         }
@@ -485,7 +467,7 @@ impl Dir {
     /// Validate the pinned directory; see module-level durability limitation.
     /// No failed file FlushFileBuffers operation is ignored or converted to success.
     pub fn sync(&self) -> Result<()> {
-        if info(&self.file)?.attributes & ATTR_DIRECTORY == 0 {
+        if info(&self.file)?.dwFileAttributes & ATTR_DIRECTORY == 0 {
             return Err(err("invalid", "directory handle required"));
         }
         Ok(())
@@ -653,7 +635,7 @@ impl Dir {
                     .map_err(|_| err("invalid", "non-Unicode package filename"))?;
                 if name != "." && name != ".." {
                     let file = self.raw(&name, 0, OPEN, 0, SHARE_READ)?;
-                    out.push((name, info(&file)?.attributes & ATTR_DIRECTORY != 0));
+                    out.push((name, info(&file)?.dwFileAttributes & ATTR_DIRECTORY != 0));
                     if out.len() > MAX_FILES + MAX_ENTRIES {
                         return Err(err("quota", "directory entry budget"));
                     }
