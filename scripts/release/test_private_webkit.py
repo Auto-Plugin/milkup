@@ -288,7 +288,8 @@ class BindingTest(unittest.TestCase):
                         "nativePdfAcceptance": "not-run", "sourceArchive": pkg.UPSTREAM, "joint": pkg.JOINT,
                         "installer": {"name": deb, "bytes": 3, "sha256": sha("deb")},
                         "installSHA256": sha("install"), "roles": self.roles,
-                        "depends": "fixture, bubblewrap, xdg-dbus-proxy, libgles2"}
+                        "depends": ("fixture, bubblewrap, xdg-dbus-proxy, libgles2, "
+                                    "gstreamer1.0-plugins-base, gstreamer1.0-plugins-good")}
 
     def seal(self):
         def save(path, obj):
@@ -305,7 +306,8 @@ class BindingTest(unittest.TestCase):
         return save(self.root / "manifest.json", self.receipt)
 
     def test_runtime_dependencies_are_mandatory_even_with_a_fresh_manifest(self):
-        for missing in ("bubblewrap", "xdg-dbus-proxy", "libgles2"):
+        for missing in ("bubblewrap", "xdg-dbus-proxy", "libgles2",
+                        "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good"):
             with self.subTest(missing=missing):
                 original = self.receipt["depends"]
                 self.receipt["depends"] = original.replace(", " + missing, "")
@@ -472,7 +474,8 @@ class PackageTest(unittest.TestCase):
         rows, files, deps = pkg.assemble(work / "shell.deb", sdk, install, pin, "0.1", base, deb)
         self.assertEqual(set(files), set(roles))
         self.assertIn("libc6", deps)
-        for package in ("bubblewrap", "xdg-dbus-proxy", "libgles2"):
+        for package in ("bubblewrap", "xdg-dbus-proxy", "libgles2",
+                        "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good"):
             self.assertIn(package, deps.split(", "))
         self.assertNotIn("libwebkit", deps)
         self.assertNotIn("libjavascriptcore", deps)

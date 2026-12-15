@@ -27,9 +27,12 @@ LIB = PREFIX + "/lib/x86_64-linux-gnu"
 APP = "usr/bin/milkup-desktop"
 MARKER = "usr/share/milkup/private-webkit-install.sha256"
 SONAMES = {"webkit": "libwebkit2gtk-4.1.so.0", "jsc": "libjavascriptcoregtk-4.1.so.0"}
-# WebKit starts the sandbox helpers and libepoxy opens libGLESv2.so.2 at
-# runtime. None of these requirements can be inferred from DT_NEEDED alone.
-RUNTIME_DEPENDENCIES = ("bubblewrap", "xdg-dbus-proxy", "libgles2")
+# The sandbox helpers, GLES dispatcher and GStreamer elements are loaded at
+# runtime. The ELF dependencies alone do not bring them into a clean desktop.
+RUNTIME_DEPENDENCIES = (
+    "bubblewrap", "xdg-dbus-proxy", "libgles2",
+    "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good",
+)
 HELPERS = {"web": "WebKitWebProcess", "network": "WebKitNetworkProcess",
            "gpu": "WebKitGPUProcess", "bundle": "libwebkit2gtkinjectedbundle.so",
            "pc": "webkit2gtk-4.1.pc", "typelib": "WebKit2-4.1.typelib"}
