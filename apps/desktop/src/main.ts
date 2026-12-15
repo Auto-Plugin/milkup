@@ -5,6 +5,7 @@ import { formatDisplayPath } from './display-path'
 import { recoveryStatusText } from './recovery-status-presentation'
 import { blockedReloadNotice, blockedSaveNotice, externalFileNotice } from './external-file-notice'
 import { getSaveAsDialogSafety } from './save-as-safety'
+import { createSaveTargetChooser } from './save-target-focus'
 import { LargeDocumentSource } from './large-document-source'
 import { canRestoreFocus, moveDesktopFocus, restoreDesktopFocus } from './desktop-focus'
 import { TitlebarMenu, isTitlebarDragGesture } from './titlebar-menu'
@@ -1058,8 +1059,11 @@ function currentEditorInput(): HTMLTextAreaElement | undefined {
 }
 
 function backgroundFocusBlocked(): boolean {
+  return !document.hasFocus() || editorFocusBlocked()
+}
+
+function editorFocusBlocked(): boolean {
   return (
-    !document.hasFocus() ||
     menuOpen ||
     closeConfirmOpen ||
     documentTransitions.hasPendingTransition() ||
@@ -1194,6 +1198,14 @@ const resourceService = createDesktopResourceService({
     notice = `图片资源操作未完成：${getErrorMessage(error)}`
     renderSession()
   },
+})
+
+const selectDocumentSaveTarget = createSaveTargetChooser({
+  select: (defaultPath) => resourceService.selectSaveTarget(defaultPath),
+  documentId: () => session.documentId,
+  currentEditorInput,
+  blocked: editorFocusBlocked,
+  allowLateWindowFocus: platform === 'linux' && isTauriRuntime(),
 })
 
 let resourceDocumentId = session.documentId
@@ -2333,7 +2345,24 @@ appRoot.querySelector<HTMLElement>('[data-plugin-manager]')?.addEventListener('c
     }
     case 'open-ui':
       if (pluginId && button.dataset.pluginUiId) {
-        void desktopPluginUi.open(pluginId, button.dataset.pluginUiId)
+        // Other contributions may still be rendering when this menu is
+        // dismissed. Do not let a stale request cover the user's next edit.
+        const generation = desktopPluginManager.documentRendererGeneration(pluginId)
+        const documentId = session.documentId
+        const trigger = document.activeElement
+        void desktopPluginUi.open(
+          pluginId,
+          button.dataset.pluginUiId,
+          () =>
+            desktopPluginManager.documentRendererGeneration(pluginId) === generation &&
+            menuOpen &&
+            session.documentId === documentId &&
+            document.hasFocus() &&
+            document.activeElement === trigger &&
+            canRestoreFocus(button) &&
+            !closeConfirmOpen &&
+            !recoveryDialogOpen,
+        )
       }
       break
   }
@@ -3755,7 +3784,7 @@ function showPendingCompositionNotice(): void {
 }
 
 // Saving never owns focus. Menu dismissal and the native destination chooser
-// handle their own return paths before any asynchronous write completes.
+// handle their own return paths independently of write completion.
 function runDocumentSave(task: () => Promise<boolean>, allowEditing = false): Promise<boolean> {
   if (saveState.phase === 'saving') return saveState.promise
   if (blockDuringComposition()) return Promise.resolve(false)
@@ -4332,41 +4361,6 @@ async function* readNativeResourceChunks(
     fromByte = chunk.nextByte
   }
   if (preview.source.version !== version) throw new Error('扫描图片资源期间文档已改变。')
-}
-
-async function selectDocumentSaveTarget(defaultPath: string) {
-  const documentId = session.documentId
-  const owner = currentEditorInput()
-  if (!owner || document.activeElement !== owner || backgroundFocusBlocked())
-    return resourceService.selectSaveTarget(defaultPath)
-
-  // Body alone is ambiguous. Require a window blur during the chooser and
-  // stop repairing on any focus return, even if that control later blurs.
-  let leftWindow = false
-  let superseded = false
-  const onBlur = () => {
-    leftWindow = true
-  }
-  const onFocus = () => {
-    superseded = true
-  }
-  window.addEventListener('blur', onBlur)
-  document.addEventListener('focusin', onFocus, true)
-  try {
-    return await resourceService.selectSaveTarget(defaultPath)
-  } finally {
-    window.removeEventListener('blur', onBlur)
-    document.removeEventListener('focusin', onFocus, true)
-    if (
-      leftWindow &&
-      !superseded &&
-      session.documentId === documentId &&
-      document.activeElement === document.body &&
-      !backgroundFocusBlocked() &&
-      currentEditorInput() === owner
-    )
-      owner.focus({ preventScroll: true })
-  }
 }
 
 /** The save lock is held by runDocumentSave through chooser, copy and write. */
@@ -5043,6 +5037,7 @@ function setMenuOpen(open: boolean): void {
     menuReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
   if (!open)
     menuLastFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  if (!open) desktopPluginUi.cancelPendingMenuModals()
   menuOpen = open
   titlebarMenu.setOpen(open)
   setTransitionBackgroundInert(closeConfirmOpen)
@@ -5074,6 +5069,7 @@ function setMenuOpen(open: boolean): void {
 }
 
 function showMenuSection(section: string): void {
+  if (section !== 'plugins') desktopPluginUi.cancelPendingMenuModals()
   for (const button of Array.from(
     appRoot.querySelectorAll<HTMLButtonElement>('[data-menu-section]'),
   )) {
