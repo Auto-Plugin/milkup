@@ -1,6 +1,6 @@
 --- a/Source/ThirdParty/skia/src/pdf/SkPDFDevice.cpp
 +++ b/Source/ThirdParty/skia/src/pdf/SkPDFDevice.cpp
-@@ -1015,7 +1015,74 @@
+@@ -1015,7 +1015,99 @@
      SkBulkGlyphMetricsAndPaths paths{pdfStrike->fPath.fStrikeSpec};
      auto glyphs = paths.glyphs(glyphRun.glyphsIDs());
  
@@ -32,6 +32,31 @@
 +            return false;
 +        }
 +        const uint32_t i = left.fGlyphIndex;
++
++        // A standalone space separates ordinary ASCII words for PDF text
++        // selection. Pair only next to non-ASCII text or at a font-run edge,
++        // where the neighboring typeface can change the estimated word gap.
++        const auto text = glyphRun.text();
++        const size_t space = starts[a == ' ' ? i : i + 1];
++        if (space >= text.size() || text[space] != ' ') {
++            return false;
++        }
++        if (space && space + 1 < text.size()) {
++            auto printable = [](char ch) { return ch > ' ' && ch <= '~'; };
++            size_t before = space;
++            size_t after = space + 1;
++            while (before && printable(text[before - 1])) {
++                --before;
++            }
++            while (after < text.size() && printable(text[after])) {
++                ++after;
++            }
++            if ((!before || static_cast<uint8_t>(text[before - 1]) < 0x80) &&
++                (after == text.size() || static_cast<uint8_t>(text[after]) < 0x80)) {
++                return false;
++            }
++        }
++
 +        if (positions[i].y() != positions[i + 1].y() || !(positions[i].x() < positions[i + 1].x())) {
 +            return false;
 +        }
@@ -76,7 +101,7 @@
          int glyphIndex = c.fGlyphIndex;
          int glyphLimit = glyphIndex + c.fGlyphCount;
  
-@@ -1110,6 +1177,7 @@
+@@ -1110,6 +1202,7 @@
              }
              glyphPositioner.writeGlyph(encodedGlyph, advance, xy);
          }

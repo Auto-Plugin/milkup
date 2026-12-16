@@ -5,7 +5,7 @@ from pathlib import Path, PurePosixPath
 import zipfile
 
 HERE = Path(__file__).resolve().parent
-PIN = "f92ae0b9fc70f076e0e98224b283dfe7eafe9e130b75a4e6b561374c8eb1470d"
+PIN = "71af304aca6f2097821190d865fc5ad09fe912f6d9579fc9c6a2bcbd3b6d3cb4"
 GTK = ["07-ime-caret.patch", "08-ime-sync-reset.patch", "09-ime-api-test.patch",
        "10-ime-composition-ownership.patch"]
 PRINT_FIXES = {

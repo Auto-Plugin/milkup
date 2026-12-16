@@ -38,13 +38,13 @@ HELPERS = {"web": "WebKitWebProcess", "network": "WebKitNetworkProcess",
            "pc": "webkit2gtk-4.1.pc", "typelib": "WebKit2-4.1.typelib"}
 UPSTREAM = "de57254e61b024d60f2a17455c7bcee50722a118f2b623afa0ad42ad1d2c0b6d"
 UPSTREAM_SIGNER = "5AA3BC334FD7E3369E7C77B291C559DBE4C9123B"
-JOINT = "f92ae0b9fc70f076e0e98224b283dfe7eafe9e130b75a4e6b561374c8eb1470d"
+JOINT = "71af304aca6f2097821190d865fc5ad09fe912f6d9579fc9c6a2bcbd3b6d3cb4"
 ARCHIVE = "webkitgtk-2544-ime-pdf-private-install.zip"
 PINS = {
     ARCHIVE: JOINT,
     "series/manifest.json": "c01bfd0921e1cfa0fd5e6cf3a61abb5e3b1cc9207b508576575ffa6219e2eb9c",
     "bind-nine.py": "8868cb9b1e9926a2e260c659cbd05b9179d068a151260b3401c24aacec180182",
-    "joint.py": "d092f528050806d2ec7c6e64c9b34a5f185149e354a7d25b35f97096304e3a94",
+    "joint.py": "292b7b8b27ccde243a5165788ca3b342481aaa26ad22f5fb18b96e647c0bd844",
     "nine-original/contract.json": "ddbc141de6af2a517c8979f4305fe02fe8cc91d3a921c188aec69fd27696e48d",
     "nine-original/admission.py": "8cc0c1ce02a9d8429c7480bc6d6dc48267015c5ac113bb4692e0894ebfc295fa",
     "nine-original/evaluate.py": "20f340e84b2f64ce27264327e98274ebe6ace7b4dc63a2657f9e73b408c14959",
@@ -56,7 +56,7 @@ GIB = 1024**3
 # Canonical JSON of the two frozen tables in PINS["nine-original/contract.json"]
 # and the ordered (name, SHA-256) pairs in JOINT's series/manifest.json. Verify
 # this pin both against the original inputs and in the standalone deliverable.
-GATES_SHA256 = "8ba2435589c6223658fcd9fa1b06589c35a8bc596e51fe88bba5dc79a7602cd9"
+GATES_SHA256 = "e006fa85ab01bfb2cd73af19e1093b9a08e21764692884984af8b2def3ec79f0"
 # Output of admission_template(), before inserting a candidate-specific contract digest.
 ADMISSION_SHA256 = "3029156cf43c7c5fab5efb332ea8e3a89d84bee76da225c547bb51710781eae8"
 
