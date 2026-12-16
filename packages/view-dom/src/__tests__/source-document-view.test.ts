@@ -1227,6 +1227,33 @@ describe('SourceDocumentView', () => {
     )
   })
 
+  it('aborts a pending flush on teardown and allows a later drain of the retired queue', async () => {
+    const view = new SourceDocumentView({
+      parent: document.createElement('main'),
+      source: new MemoryDocumentSource({ documentId: 'teardown', text: 'alpha' }),
+    })
+    await view.renderVisibleWindow()
+    let entered!: () => void
+    let release!: () => void
+    const running = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const pending = view.runAfterPendingEdits(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve
+          entered()
+        }),
+    )
+    await running
+    const flush = view.flushPendingEdits()
+    view.destroy()
+    release()
+    await expect(flush).rejects.toMatchObject({ name: 'AbortError' })
+    await pending
+    await expect(view.flushPendingEdits()).resolves.toBeUndefined()
+  })
+
   it('does not block saving when a structural edit commits but its viewport refresh fails', async () => {
     const parent = document.createElement('main')
     const source = new FailingLineWindowSource({ documentId: 'large-source', text: 'alpha' })

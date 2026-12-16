@@ -1242,6 +1242,9 @@ export class SourceDocumentView {
   }
 
   async flushPendingEdits(): Promise<void> {
+    // Teardown has detached the old tasks. A later drain can only wait for
+    // serialized writes. A flush already in progress must still abort below.
+    if (this.destroyed) return this.editCommitQueue
     const generation = this.documentGeneration
     // More input can arrive while waiting for a native write or a history
     // command. Include every accepted edit up to the last settled write.
