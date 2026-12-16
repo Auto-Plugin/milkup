@@ -106,13 +106,13 @@ pub(crate) struct PreparedOpen {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Stamp {
+pub(super) struct Stamp {
     identity: (u64, u64),
     size: u64,
     modified: u128,
     changed: i128,
 }
-fn stamp(file: &File) -> Result<Stamp> {
+pub(super) fn stamp(file: &File) -> Result<Stamp> {
     let metadata = file.metadata().map_err(err)?;
     let modified = metadata
         .modified()
@@ -2073,6 +2073,10 @@ mod tests {
         let opened = open_large_lease(&registry, &large, &scope, &prepared.id, "a".into()).unwrap();
         assert_eq!(opened.size_bytes, text.len());
         assert_eq!(opened.utf16_length, text.encode_utf16().count());
+        assert_eq!(
+            opened.disk_snapshot_hash,
+            super::super::hash_file_contents(&fixture.0.join("a.md")).unwrap()
+        );
         let stores = large.0.lock().unwrap();
         let tree = &stores["a"].piece_tree;
         assert_eq!(

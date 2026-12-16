@@ -6,7 +6,8 @@ import type {
   DesktopLargeTextFileSnapshot,
 } from './large-file-service'
 
-export interface LargeDocumentSourceConfig extends DesktopLargeTextFileSnapshot {
+export interface LargeDocumentSourceConfig
+  extends Omit<DesktopLargeTextFileSnapshot, 'diskSnapshotHash'> {
   readonly service: DesktopLargeTextFileService
 }
 

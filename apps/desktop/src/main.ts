@@ -3752,11 +3752,12 @@ async function commitLargeDocumentPreview(
   session = createDocumentSession({
     documentId,
     file: { path: preview.path },
-    diskSnapshotHash: largeSnapshotHash(preview.version, preview.sizeBytes),
+    diskSnapshotHash: preview.diskSnapshotHash,
     readonly: openPolicy.metadata.readonly ?? false,
     viewMode: 'live',
   })
   onCommit?.()
+  watchCurrentFile()
   await applyLargeSourceView()
   tracker.mark('memory-document-end', `${preview.window.lines.length} preview lines`)
   tracker.mark('editor-dom-commit', `${openPolicy.featurePolicy.mode} native-line-window`)
@@ -3984,7 +3985,7 @@ async function saveLargeDocument(inEditQueue = false): Promise<boolean> {
         {
           documentId: session.documentId,
           file: { path: snapshot.path },
-          diskSnapshotHash: largeSnapshotHash(snapshot.version, snapshot.sizeBytes),
+          diskSnapshotHash: snapshot.diskSnapshotHash,
         },
         savedVersion,
       )
@@ -4297,14 +4298,33 @@ async function reloadExternalDocument(): Promise<void> {
 }
 
 async function reloadLargeExternalDocument(): Promise<void> {
+  const preview = largeDocumentPreview
+  const editor = sourceView
+  if (!preview || !editor) return
   // A finalized replacement may still own its range in the source edit queue.
   // Do not enter the readonly loading phase or prompt for discard ahead of it.
-  if (sourceView?.hasPendingComposition) {
+  if (editor.hasPendingComposition) {
     showPendingCompositionNotice()
     return
   }
 
-  const path = session.file?.path ?? largeDocumentPreview?.source.path
+  // A file notification may precede an accepted edit's native commit.
+  // Settle that edit before deciding whether a reload would discard work.
+  const composition = editor.compositionRevision
+  await editor.flushPendingEdits()
+  if (
+    sourceView !== editor ||
+    largeDocumentPreview !== preview ||
+    session.documentId !== preview.documentId ||
+    editor.hasPendingComposition ||
+    editor.compositionRevision !== composition ||
+    isDocumentBusy() ||
+    isDocumentSaving() ||
+    closeConfirmOpen
+  )
+    return
+
+  const path = session.file?.path ?? preview.source.path
 
   if (!path) {
     notice = '当前大文件没有可重新载入的路径。'
@@ -4572,13 +4592,14 @@ async function saveLargeDocumentAs(): Promise<boolean> {
       version: snapshot.version,
       sizeBytes: snapshot.sizeBytes,
       lineCount: snapshot.lineCount,
+      diskSnapshotHash: snapshot.diskSnapshotHash,
     }
     session = recordFileSaveResult(
       session,
       {
         documentId: session.documentId,
         file: { path: snapshot.path },
-        diskSnapshotHash: largeSnapshotHash(snapshot.version, snapshot.sizeBytes),
+        diskSnapshotHash: snapshot.diskSnapshotHash,
       },
       savedVersion,
     )
@@ -4595,10 +4616,6 @@ async function saveLargeDocumentAs(): Promise<boolean> {
     renderSession()
     return false
   }
-}
-
-function largeSnapshotHash(version: number, sizeBytes: number): string {
-  return `large:${version}:${sizeBytes}`
 }
 
 async function revealCurrentFile(): Promise<void> {

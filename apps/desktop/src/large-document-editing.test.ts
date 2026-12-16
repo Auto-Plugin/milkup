@@ -67,6 +67,7 @@ function createService(): DesktopLargeTextFileService {
       path: 'D:/notes/large.md',
       version: 8,
       sizeBytes: 1024,
+      diskSnapshotHash: 'opened',
       utf16Length: 900,
       lineCount: 12,
     })),
@@ -83,6 +84,7 @@ it('restores opaque native history instead of treating its empty edit array as a
     path: '/notes/doc.md',
     version: 4,
     sizeBytes: 10,
+    diskSnapshotHash: 'opened',
     utf16Length: 6,
     lineCount: 2,
   })

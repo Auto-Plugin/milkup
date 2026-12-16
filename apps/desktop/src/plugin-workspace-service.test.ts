@@ -358,6 +358,7 @@ describe('desktop workspace scope and descriptor ownership', () => {
       const opened = await lease.openLarge('large-doc')
       expect(opened.sizeBytes).toBe(300_000)
       expect(opened.utf16Length).toBe(180_000)
+      expect(opened.diskSnapshotHash).toBe('workspace-disk')
       await lease.accept()
       return { status: 'opened' }
     })
@@ -372,6 +373,7 @@ describe('desktop workspace scope and descriptor ownership', () => {
       path: '/notes/a.md',
       version: 0,
       sizeBytes: 300_000,
+      diskSnapshotHash: 'workspace-disk',
       utf16Length: 180_000,
       lineCount: 20_000,
     })

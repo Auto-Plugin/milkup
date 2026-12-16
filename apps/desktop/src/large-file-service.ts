@@ -38,6 +38,8 @@ export interface DesktopLargeTextFileSnapshot {
   readonly documentId: string
   readonly path: string
   readonly version: number
+  /** Hash of the last disk revision, unchanged by unsaved edits. */
+  readonly diskSnapshotHash: string
   /** UTF-8 bytes in the native editing buffer, independent of the disk encoding. */
   readonly sizeBytes: number
   /** UTF-16 code units in the same revision, including line separators. */

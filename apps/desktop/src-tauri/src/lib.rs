@@ -1,7 +1,5 @@
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 #[cfg(test)]
 use std::io::{Seek, SeekFrom};
@@ -19,6 +17,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, State, Window};
 
 mod startup_timing;
@@ -223,6 +222,7 @@ struct LargeFileSnapshotResult {
     document_id: String,
     path: String,
     version: usize,
+    disk_snapshot_hash: String,
     // Chunk cursors use UTF-8 bytes. Editor offsets count UTF-16 code units.
     size_bytes: usize,
     utf16_length: usize,
@@ -1268,9 +1268,7 @@ pub fn run() {
 }
 
 fn snapshot_hash(text: &str) -> String {
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
 fn hash_file_contents(path: &Path) -> Result<String, String> {
@@ -1286,7 +1284,7 @@ fn hash_open_file_contents_with_progress(
     file: &mut fs::File,
     mut progress: impl FnMut() -> Result<(), String>,
 ) -> Result<String, String> {
-    let mut hasher = DefaultHasher::new();
+    let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
 
     loop {
@@ -1297,10 +1295,10 @@ fn hash_open_file_contents_with_progress(
             break;
         }
 
-        buffer[..read].hash(&mut hasher);
+        hasher.update(&buffer[..read]);
     }
 
-    Ok(format!("{:016x}", hasher.finish()))
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn read_markdown_file(document_id: String, path: String) -> Result<OpenFileResult, String> {
@@ -1337,8 +1335,10 @@ fn poll_watched_file(
     disk_snapshot_hash: Option<String>,
     stop: Arc<AtomicBool>,
 ) {
-    let mut last_snapshot_hash = disk_snapshot_hash.or_else(|| read_snapshot_hash(&path).ok());
-    let mut was_deleted = !Path::new(&path).exists();
+    let mut last_snapshot_hash =
+        disk_snapshot_hash.or_else(|| hash_file_contents(Path::new(&path)).ok());
+    let mut last_stamp = None;
+    let mut was_deleted = false;
 
     while !stop.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(1000));
@@ -1347,9 +1347,8 @@ fn poll_watched_file(
             break;
         }
 
-        let exists = Path::new(&path).exists();
-
-        if !exists {
+        if matches!(Path::new(&path).try_exists(), Ok(false)) {
+            last_stamp = None;
             if !was_deleted {
                 was_deleted = true;
                 emit_file_watch_event(
@@ -1368,10 +1367,14 @@ fn poll_watched_file(
 
         was_deleted = false;
 
-        let next_snapshot_hash = match read_snapshot_hash(&path) {
-            Ok(hash) => hash,
-            Err(_) => continue,
+        let Ok(Some(next_snapshot_hash)) =
+            read_watched_snapshot(Path::new(&path), &mut last_stamp, &stop)
+        else {
+            continue;
         };
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
 
         if last_snapshot_hash.as_deref() != Some(next_snapshot_hash.as_str()) {
             last_snapshot_hash = Some(next_snapshot_hash.clone());
@@ -1388,9 +1391,31 @@ fn poll_watched_file(
     }
 }
 
-fn read_snapshot_hash(path: &str) -> Result<String, String> {
-    let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    Ok(snapshot_hash(&text))
+// Polling must not materialize a large or UTF-16 document. Compare a stable
+// file handle before and after streaming. Saving always checks the bytes again.
+fn read_watched_snapshot(
+    path: &Path,
+    previous: &mut Option<workspace::Stamp>,
+    stop: &AtomicBool,
+) -> Result<Option<String>, String> {
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let before = workspace::stamp(&file).ok();
+    if before.is_some() && *previous == before {
+        return Ok(None);
+    }
+    let hash = hash_open_file_contents_with_progress(&mut file, || {
+        if stop.load(Ordering::Relaxed) {
+            Err("File watch stopped".into())
+        } else {
+            Ok(())
+        }
+    })?;
+    if before != workspace::stamp(&file).ok() {
+        *previous = None;
+        return Ok(None);
+    }
+    *previous = before;
+    Ok(Some(hash))
 }
 
 fn resolve_plugin_path(path: &str) -> Result<PathBuf, String> {
@@ -1697,6 +1722,7 @@ fn large_file_snapshot(
         document_id: document_id.to_string(),
         path: store.path.clone(),
         version: store.version,
+        disk_snapshot_hash: store.disk_snapshot_hash.clone(),
         size_bytes: store.size_bytes,
         utf16_length: store.piece_tree.utf16_len(),
         line_count: store.piece_tree.line_count(),
@@ -2621,6 +2647,35 @@ mod tests {
     }
 
     #[test]
+    fn watched_snapshot_skips_unchanged_files_and_detects_same_size_replacements() {
+        let dir = create_test_dir("watched-snapshot");
+        let path = dir.join("test.md");
+        let next = dir.join("replacement.md");
+        let stop = AtomicBool::new(false);
+        let mut stamp = None;
+        let text = format!("{}😀中文\r\nend", "a".repeat(65_535));
+        fs::write(&path, &text).unwrap();
+        assert_eq!(
+            read_watched_snapshot(&path, &mut stamp, &stop).unwrap(),
+            Some(snapshot_hash(&text))
+        );
+        assert!(read_watched_snapshot(&path, &mut stamp, &stop)
+            .unwrap()
+            .is_none());
+        let mut bytes = text.into_bytes();
+        bytes[..2].copy_from_slice(&[0xff, 0xfe]);
+        fs::write(&next, &bytes).unwrap();
+        fs::rename(&next, &path).unwrap();
+        assert_eq!(
+            read_watched_snapshot(&path, &mut stamp, &stop).unwrap(),
+            Some(format!("{:x}", Sha256::digest(&bytes)))
+        );
+        stop.store(true, Ordering::Relaxed);
+        assert!(read_watched_snapshot(&path, &mut None, &stop).is_err());
+        remove_test_dir(dir);
+    }
+
+    #[test]
     fn bounded_line_windows_use_utf16_before_text_allocation() {
         let dir = create_test_dir("bounded-window-utf16");
         let path = dir.join("unicode.md");
@@ -2632,6 +2687,7 @@ mod tests {
         let metadata = serde_json::to_value(&opened).unwrap();
         assert_eq!(metadata["sizeBytes"], "中文😀\r\nend".len());
         assert_eq!(metadata["utf16Length"], 9);
+        assert_eq!(metadata["diskSnapshotHash"], snapshot_hash("中文😀\r\nend"));
         assert_eq!(
             read_bounded_large_line_window(&registry.0, "doc".into(), 1, 1, Some(4))
                 .unwrap()
@@ -2663,6 +2719,8 @@ mod tests {
         )
         .unwrap();
         let saved = flush_large_text_file_in_registry(&registry.0, "doc".into(), 1).unwrap();
+        assert_eq!(edited.disk_snapshot_hash, opened.disk_snapshot_hash);
+        assert_eq!(saved.disk_snapshot_hash, snapshot_hash("中文图\r\nend"));
         for snapshot in [edited, saved] {
             assert_eq!(snapshot.size_bytes, "中文图\r\nend".len());
             assert_eq!(snapshot.utf16_length, 8);

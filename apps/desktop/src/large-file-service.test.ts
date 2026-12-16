@@ -13,6 +13,7 @@ describe('desktop large text file service', () => {
         path: 'D:/workspace/large.md',
         version: 0,
         sizeBytes: 1024,
+        diskSnapshotHash: 'opened',
         utf16Length: 900,
         lineCount: 12,
       },
@@ -43,6 +44,7 @@ describe('desktop large text file service', () => {
         path: 'D:/workspace/large.md',
         version: 1,
         sizeBytes: 1030,
+        diskSnapshotHash: 'opened',
         utf16Length: 904,
         lineCount: 13,
       },
@@ -51,6 +53,7 @@ describe('desktop large text file service', () => {
         path: 'D:/workspace/large.md',
         version: 1,
         sizeBytes: 1030,
+        diskSnapshotHash: 'written',
         utf16Length: 904,
         lineCount: 13,
       },
@@ -59,6 +62,7 @@ describe('desktop large text file service', () => {
         path: 'D:/workspace/large-copy.md',
         version: 1,
         sizeBytes: 1030,
+        diskSnapshotHash: 'written',
         utf16Length: 904,
         lineCount: 13,
       },
@@ -69,6 +73,7 @@ describe('desktop large text file service', () => {
     await expect(service.open('large-doc', 'D:/workspace/large.md')).resolves.toMatchObject({
       documentId: 'large-doc',
       sizeBytes: 1024,
+      diskSnapshotHash: 'opened',
       utf16Length: 900,
       lineCount: 12,
     })
@@ -90,12 +95,14 @@ describe('desktop large text file service', () => {
       service.applyChanges('large-doc', 0, [{ fromUtf16: 5, toUtf16: 5, insert: '😀\r\n' }]),
     ).resolves.toMatchObject({
       version: 1,
+      diskSnapshotHash: 'opened',
       utf16Length: 904,
       lineCount: 13,
     })
     await expect(service.flush('large-doc', 1)).resolves.toMatchObject({
       version: 1,
       sizeBytes: 1030,
+      diskSnapshotHash: 'written',
       utf16Length: 904,
     })
     await expect(
@@ -103,6 +110,7 @@ describe('desktop large text file service', () => {
     ).resolves.toMatchObject({
       path: 'D:/workspace/large-copy.md',
       version: 1,
+      diskSnapshotHash: 'written',
       utf16Length: 904,
     })
     await expect(service.close('large-doc')).resolves.toBe(true)

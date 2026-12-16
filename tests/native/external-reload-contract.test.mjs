@@ -448,3 +448,47 @@ test('only the newest memory read commits and leaves focus in the search field',
   assert(!effects.includes('focus'))
   assert(!effects.includes('new-focus'))
 })
+
+function setupNative() {
+  const fixture = setupMemory()
+  const { c, effects } = fixture
+  c.largeDocumentPreview = { documentId: c.session.documentId }
+  c.confirm = () => {
+    effects.push('confirm')
+    return false
+  }
+  const decision = readFileSync('apps/desktop/src/large-document-conflict.ts', 'utf8')
+  vm.runInContext(
+    stripTypeScriptTypes(
+      [fn(source, 'reloadLargeExternalDocument'), fn(decision, 'getLargeExternalReloadDecision')].join('\n'),
+    ),
+    c,
+  )
+  return fixture
+}
+
+test('a queued native edit is included before deciding to discard an external conflict', async () => {
+  const { c, editor, effects } = setupNative()
+  editor.flushPendingEdits = async () => {
+    effects.push('committed')
+    c.session = { ...c.session, dirty: true, externalChangeState: 'conflict' }
+  }
+  await c.reloadExternalDocument()
+  assert.deepEqual(effects, ['committed', 'confirm', 'render', 'new-focus'])
+  assert.equal(c.session.dirty, true)
+  assert.match(c.notice, /本地大文件编辑仍保留/)
+})
+
+for (const change of ['document', 'composition', 'save']) {
+  test('native reload releases its claim when a pending write overlaps a new ' + change, async () => {
+    const { c, editor, effects } = setupNative()
+    editor.flushPendingEdits = async () => {
+      effects.push('committed')
+      if (change === 'document') c.largeDocumentPreview = { documentId: 'B' }
+      if (change === 'composition') editor.compositionRevision++
+      if (change === 'save') c.saving = true
+    }
+    await c.reloadExternalDocument()
+    assert.deepEqual(effects, ['committed'])
+  })
+}

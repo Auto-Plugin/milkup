@@ -11,6 +11,7 @@ describe('desktop large open flow', () => {
         path: 'D:/notes/large.md',
         version: 0,
         sizeBytes: 256 * 1024 * 1024,
+        diskSnapshotHash: 'opened',
         utf16Length: 224 * 1024 * 1024,
         lineCount: 1_000_000,
       })),
@@ -48,6 +49,7 @@ describe('desktop large open flow', () => {
     expect(preview.lineCount).toBe(1_000_000)
     expect(preview.source.snapshot().length).toBe(224 * 1024 * 1024)
     expect(preview.source.sizeBytes).toBe(256 * 1024 * 1024)
+    expect(preview.diskSnapshotHash).toBe('opened')
     expect(formatLargeDocumentPreviewText(preview)).toContain('one\ntwo')
   })
 
@@ -58,6 +60,7 @@ describe('desktop large open flow', () => {
         path: 'D:/notes/large.md',
         version: 0,
         sizeBytes: 256 * 1024 * 1024,
+        diskSnapshotHash: 'opened',
         utf16Length: 224 * 1024 * 1024,
         lineCount: 1_000_000,
       })),

@@ -12,6 +12,7 @@ export interface LargeDocumentPreviewState {
   readonly version: number
   readonly sizeBytes: number
   readonly lineCount: number
+  readonly diskSnapshotHash: string
   readonly source: LargeDocumentSource
   readonly window: DocumentLineWindow
   readonly editSession?: LargeEditSession
@@ -55,6 +56,7 @@ export function createLargeDocumentPreview(
     version: opened.version,
     sizeBytes: opened.sizeBytes,
     lineCount: opened.lineCount,
+    diskSnapshotHash: opened.diskSnapshotHash,
     source,
     window,
     ...(editSession === undefined ? {} : { editSession }),
