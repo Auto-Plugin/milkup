@@ -13,6 +13,7 @@ describe('desktop large text file service', () => {
         path: 'D:/workspace/large.md',
         version: 0,
         sizeBytes: 1024,
+        utf16Length: 900,
         lineCount: 12,
       },
       read_large_text_file_chunk: {
@@ -42,6 +43,7 @@ describe('desktop large text file service', () => {
         path: 'D:/workspace/large.md',
         version: 1,
         sizeBytes: 1030,
+        utf16Length: 904,
         lineCount: 13,
       },
       flush_large_text_file: {
@@ -49,6 +51,7 @@ describe('desktop large text file service', () => {
         path: 'D:/workspace/large.md',
         version: 1,
         sizeBytes: 1030,
+        utf16Length: 904,
         lineCount: 13,
       },
       flush_large_text_file_as: {
@@ -56,6 +59,7 @@ describe('desktop large text file service', () => {
         path: 'D:/workspace/large-copy.md',
         version: 1,
         sizeBytes: 1030,
+        utf16Length: 904,
         lineCount: 13,
       },
       close_large_text_file: true,
@@ -65,6 +69,7 @@ describe('desktop large text file service', () => {
     await expect(service.open('large-doc', 'D:/workspace/large.md')).resolves.toMatchObject({
       documentId: 'large-doc',
       sizeBytes: 1024,
+      utf16Length: 900,
       lineCount: 12,
     })
     await expect(service.readChunk('large-doc', 0, 5)).resolves.toMatchObject({
@@ -82,20 +87,23 @@ describe('desktop large text file service', () => {
       ],
     })
     await expect(
-      service.applyChanges('large-doc', 0, [{ fromUtf16: 5, toUtf16: 5, insert: '!' }]),
+      service.applyChanges('large-doc', 0, [{ fromUtf16: 5, toUtf16: 5, insert: '😀\r\n' }]),
     ).resolves.toMatchObject({
       version: 1,
+      utf16Length: 904,
       lineCount: 13,
     })
     await expect(service.flush('large-doc', 1)).resolves.toMatchObject({
       version: 1,
       sizeBytes: 1030,
+      utf16Length: 904,
     })
     await expect(
       service.flushAs('large-doc', 1, 'D:/workspace/large-copy.md'),
     ).resolves.toMatchObject({
       path: 'D:/workspace/large-copy.md',
       version: 1,
+      utf16Length: 904,
     })
     await expect(service.close('large-doc')).resolves.toBe(true)
 
@@ -123,7 +131,7 @@ describe('desktop large text file service', () => {
     expect(invoke).toHaveBeenCalledWith('apply_large_text_file_changes', {
       documentId: 'large-doc',
       expectedVersion: 0,
-      changes: [{ fromUtf16: 5, toUtf16: 5, insert: '!' }],
+      changes: [{ fromUtf16: 5, toUtf16: 5, insert: '😀\r\n' }],
     })
     expect(invoke).toHaveBeenCalledWith('flush_large_text_file', {
       documentId: 'large-doc',

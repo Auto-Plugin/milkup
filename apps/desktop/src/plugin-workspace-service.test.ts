@@ -352,6 +352,32 @@ describe('desktop workspace scope and descriptor ownership', () => {
     expect(f.invoke.mock.calls.every(([, args]) => !args || !('path' in args))).toBe(true)
   })
 
+  it('preserves the native UTF-16 length on a workspace large-file open', async () => {
+    const f = fixture(async (request) => {
+      const lease = await request.prepare()
+      const opened = await lease.openLarge('large-doc')
+      expect(opened.sizeBytes).toBe(300_000)
+      expect(opened.utf16Length).toBe(180_000)
+      await lease.accept()
+      return { status: 'opened' }
+    })
+    f.responses.set('workspace_prepare_open', {
+      id: 'lease-1',
+      path: '/notes/a.md',
+      sizeBytes: 360_002,
+      readonly: false,
+    })
+    f.responses.set('workspace_open_large_file', {
+      documentId: 'large-doc',
+      path: '/notes/a.md',
+      version: 0,
+      sizeBytes: 300_000,
+      utf16Length: 180_000,
+      lineCount: 20_000,
+    })
+    await expect(f.adapter.requestOpen('file-1')).resolves.toEqual({ status: 'opened' })
+  })
+
   it('releases a prepared lease when native validation detects replacement', async () => {
     const f = fixture(async (request) => {
       const lease = await request.prepare()

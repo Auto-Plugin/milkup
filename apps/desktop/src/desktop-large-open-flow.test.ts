@@ -11,6 +11,7 @@ describe('desktop large open flow', () => {
         path: 'D:/notes/large.md',
         version: 0,
         sizeBytes: 256 * 1024 * 1024,
+        utf16Length: 224 * 1024 * 1024,
         lineCount: 1_000_000,
       })),
       readLineWindow: vi.fn(async () => ({
@@ -45,6 +46,8 @@ describe('desktop large open flow', () => {
     expect(service.readLineWindow).toHaveBeenCalledWith('large-doc', 1, 80)
     expect(service.readChunk).not.toHaveBeenCalled()
     expect(preview.lineCount).toBe(1_000_000)
+    expect(preview.source.snapshot().length).toBe(224 * 1024 * 1024)
+    expect(preview.source.sizeBytes).toBe(256 * 1024 * 1024)
     expect(formatLargeDocumentPreviewText(preview)).toContain('one\ntwo')
   })
 
@@ -55,6 +58,7 @@ describe('desktop large open flow', () => {
         path: 'D:/notes/large.md',
         version: 0,
         sizeBytes: 256 * 1024 * 1024,
+        utf16Length: 224 * 1024 * 1024,
         lineCount: 1_000_000,
       })),
       readLineWindow: vi.fn(async () => {

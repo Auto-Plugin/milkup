@@ -32,7 +32,7 @@ describe('large document editing bridge', () => {
         expectedVersion: 7,
         batch,
       }),
-    ).resolves.toMatchObject({ documentId: 'large-doc', version: 8 })
+    ).resolves.toMatchObject({ documentId: 'large-doc', version: 8, utf16Length: 900 })
 
     expect(service.applyChanges).toHaveBeenCalledWith('large-doc', 7, [
       { fromUtf16: 6, toUtf16: 11, insert: 'milkup' },
@@ -67,6 +67,7 @@ function createService(): DesktopLargeTextFileService {
       path: 'D:/notes/large.md',
       version: 8,
       sizeBytes: 1024,
+      utf16Length: 900,
       lineCount: 12,
     })),
     flush: vi.fn(),
@@ -77,7 +78,14 @@ function createService(): DesktopLargeTextFileService {
 
 it('restores opaque native history instead of treating its empty edit array as a no-op', async () => {
   const service = createService()
-  const restore = vi.fn().mockResolvedValue({ documentId: 'doc', version: 4 })
+  const restore = vi.fn().mockResolvedValue({
+    documentId: 'doc',
+    path: '/notes/doc.md',
+    version: 4,
+    sizeBytes: 10,
+    utf16Length: 6,
+    lineCount: 2,
+  })
   await expect(
     applyLargeDocumentEditBatch({
       service,
@@ -86,7 +94,7 @@ it('restores opaque native history instead of treating its empty edit array as a
       batch: { edits: [], nativeHistory: { token: 'snapshot', direction: 'undo' } },
       restoreNativeHistory: restore,
     }),
-  ).resolves.toMatchObject({ version: 4 })
+  ).resolves.toMatchObject({ version: 4, sizeBytes: 10, utf16Length: 6 })
   expect(restore).toHaveBeenCalledWith('snapshot', 'undo')
   expect(service.applyChanges).not.toHaveBeenCalled()
 })

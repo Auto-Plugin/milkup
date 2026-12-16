@@ -1144,7 +1144,7 @@ fn open_large_lease(
     scope_id: &str,
     open_id: &str,
     document_id: String,
-) -> Result<super::LargeFileOpenResult> {
+) -> Result<super::LargeFileSnapshotResult> {
     let lease = registry.lease(scope_id, open_id)?;
     let prepared = prepare_large(&lease)?;
     publish_large(
@@ -1201,14 +1201,12 @@ fn publish_large(
     document_id: String,
     lease: &Arc<OpenLease>,
     prepared: PreparedLarge,
-) -> Result<super::LargeFileOpenResult> {
+) -> Result<super::LargeFileSnapshotResult> {
     let PreparedLarge {
         tree,
         disk_snapshot_hash,
         path,
     } = prepared;
-    let size_bytes = tree.byte_len();
-    let line_count = tree.line_count();
     // Serialize publication with revocation. No descriptor opened in a released
     // scope can insert an orphaned large-file registration after cancellation.
     let scopes = registry.0.lock().map_err(err)?;
@@ -1224,26 +1222,19 @@ fn publish_large(
     if stores.contains_key(&document_id) {
         return Err("Document ID is already open".into());
     }
-    stores.insert(
-        document_id.clone(),
-        super::LargeFileRegistration {
-            path: path.clone(),
-            size_bytes,
-            piece_tree: tree,
-            disk_snapshot_hash,
-            version: 0,
-            saved_version: 0,
-        },
-    );
-    *lease.prepared_document.lock().map_err(err)? = Some(document_id.clone());
-    lease.ready.store(true, Ordering::Release);
-    Ok(super::LargeFileOpenResult {
-        document_id,
+    let store = super::LargeFileRegistration {
         path,
+        size_bytes: tree.byte_len(),
+        piece_tree: tree,
+        disk_snapshot_hash,
         version: 0,
-        size_bytes,
-        line_count,
-    })
+        saved_version: 0,
+    };
+    let snapshot = super::large_file_snapshot(&document_id, &store);
+    stores.insert(document_id.clone(), store);
+    *lease.prepared_document.lock().map_err(err)? = Some(document_id);
+    lease.ready.store(true, Ordering::Release);
+    Ok(snapshot)
 }
 
 fn transport_error(error: String) -> String {
@@ -1422,7 +1413,7 @@ pub(crate) async fn workspace_open_large_file(
     scope_id: String,
     open_id: String,
     document_id: String,
-) -> Result<super::LargeFileOpenResult> {
+) -> Result<super::LargeFileSnapshotResult> {
     async { open_large_lease(&registry, &large, &scope_id, &open_id, document_id) }
         .await
         .map_err(transport_error)
@@ -2079,7 +2070,9 @@ mod tests {
         let file = entry(&registry, &scope, &root, "a.md");
         let prepared = registry.prepare(&scope, &file.id).unwrap();
         let large = large_registry();
-        open_large_lease(&registry, &large, &scope, &prepared.id, "a".into()).unwrap();
+        let opened = open_large_lease(&registry, &large, &scope, &prepared.id, "a".into()).unwrap();
+        assert_eq!(opened.size_bytes, text.len());
+        assert_eq!(opened.utf16_length, text.encode_utf16().count());
         let stores = large.0.lock().unwrap();
         let tree = &stores["a"].piece_tree;
         assert_eq!(

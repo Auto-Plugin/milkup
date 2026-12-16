@@ -1,11 +1,3 @@
-export interface DesktopLargeTextFileOpenResult {
-  readonly documentId: string
-  readonly path: string
-  readonly version: number
-  readonly sizeBytes: number
-  readonly lineCount: number
-}
-
 export interface DesktopLargeTextFileChunk {
   readonly documentId: string
   readonly fromByte: number
@@ -46,12 +38,15 @@ export interface DesktopLargeTextFileSnapshot {
   readonly documentId: string
   readonly path: string
   readonly version: number
+  /** UTF-8 bytes in the native editing buffer, independent of the disk encoding. */
   readonly sizeBytes: number
+  /** UTF-16 code units in the same revision, including line separators. */
+  readonly utf16Length: number
   readonly lineCount: number
 }
 
 export interface DesktopLargeTextFileService {
-  open(documentId: string, path: string): Promise<DesktopLargeTextFileOpenResult>
+  open(documentId: string, path: string): Promise<DesktopLargeTextFileSnapshot>
   readChunk(
     documentId: string,
     fromByte: number,
@@ -90,7 +85,7 @@ export function createDesktopLargeTextFileService(
 
   return Object.freeze({
     open: (documentId: string, path: string) =>
-      invoke<DesktopLargeTextFileOpenResult>('open_large_text_file', {
+      invoke<DesktopLargeTextFileSnapshot>('open_large_text_file', {
         documentId,
         path,
       }),

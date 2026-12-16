@@ -6,7 +6,7 @@ import {
   type PluginWorkspacePage,
 } from '@milkup/plugin'
 import type { OpenFileResult } from '@milkup/tauri-bridge'
-import type { DesktopLargeTextFileOpenResult } from './large-file-service'
+import type { DesktopLargeTextFileSnapshot } from './large-file-service'
 
 export type WorkspaceInvoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>
 export interface WorkspaceOpenLease {
@@ -16,7 +16,7 @@ export interface WorkspaceOpenLease {
     readonly readonly: boolean
   }
   read(documentId: string): Promise<OpenFileResult>
-  openLarge(documentId: string): Promise<DesktopLargeTextFileOpenResult>
+  openLarge(documentId: string): Promise<DesktopLargeTextFileSnapshot>
   validate(): Promise<void>
   accept(): Promise<void>
 }
@@ -212,7 +212,7 @@ export function createDesktopWorkspaceAdapter(options: {
                 },
                 openLarge: async (documentId) => {
                   activeOpen()
-                  const result = await invoke<DesktopLargeTextFileOpenResult>(
+                  const result = await invoke<DesktopLargeTextFileSnapshot>(
                     'workspace_open_large_file',
                     { ...args, documentId },
                   )

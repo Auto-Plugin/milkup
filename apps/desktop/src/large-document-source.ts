@@ -3,15 +3,11 @@ import type { DocumentLineWindow, EditorDocumentSource, Line } from '@milkup/cor
 import type {
   DesktopLargeTextFileLineWindow,
   DesktopLargeTextFileService,
+  DesktopLargeTextFileSnapshot,
 } from './large-file-service'
 
-export interface LargeDocumentSourceConfig {
+export interface LargeDocumentSourceConfig extends DesktopLargeTextFileSnapshot {
   readonly service: DesktopLargeTextFileService
-  readonly documentId: string
-  readonly path: string
-  readonly version: number
-  readonly lineCount: number
-  readonly sizeBytes: number
 }
 
 export class LargeDocumentSource implements EditorDocumentSource {
@@ -20,6 +16,7 @@ export class LargeDocumentSource implements EditorDocumentSource {
   private sourceVersion: number
   private sourceLineCount: number
   private sourceSizeBytes: number
+  private sourceUtf16Length: number
 
   private readonly service: DesktopLargeTextFileService
 
@@ -30,6 +27,7 @@ export class LargeDocumentSource implements EditorDocumentSource {
     this.sourceVersion = config.version
     this.sourceLineCount = config.lineCount
     this.sourceSizeBytes = config.sizeBytes
+    this.sourceUtf16Length = config.utf16Length
   }
 
   get path(): string {
@@ -104,11 +102,19 @@ export class LargeDocumentSource implements EditorDocumentSource {
     readonly lineCount: number
     readonly length: number
   } {
+    // Native chunks advance in UTF-8 bytes. Their decoded text is measured
+    // in UTF-16 code units, including both units of each CRLF.
+    if (
+      !Number.isSafeInteger(this.sourceUtf16Length) ||
+      this.sourceUtf16Length < 0 ||
+      this.sourceUtf16Length > this.sizeBytes
+    )
+      throw new RangeError('无效的大文件 UTF-16 长度。')
     return Object.freeze({
       documentId: this.documentId,
       version: this.version,
       lineCount: this.lineCount,
-      length: this.sizeBytes,
+      length: this.sourceUtf16Length,
     })
   }
 
@@ -117,6 +123,7 @@ export class LargeDocumentSource implements EditorDocumentSource {
     readonly version: number
     readonly lineCount: number
     readonly sizeBytes: number
+    readonly utf16Length: number
   }): void {
     if (snapshot.path) {
       this.sourcePath = snapshot.path
@@ -125,6 +132,7 @@ export class LargeDocumentSource implements EditorDocumentSource {
     this.sourceVersion = snapshot.version
     this.sourceLineCount = snapshot.lineCount
     this.sourceSizeBytes = snapshot.sizeBytes
+    this.sourceUtf16Length = snapshot.utf16Length
   }
 }
 

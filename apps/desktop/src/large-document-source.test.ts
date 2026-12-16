@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { LargeDocumentSource, mapLargeLineWindow } from './large-document-source'
 import type { DesktopLargeTextFileService } from './large-file-service'
+import { scanDocumentResourceReferences } from './resource-reference-scan'
 
 describe('LargeDocumentSource', () => {
   it('maps native line windows to the editor document source contract', async () => {
@@ -12,6 +13,7 @@ describe('LargeDocumentSource', () => {
       path: 'D:/notes/large.md',
       version: 2,
       sizeBytes: 1024,
+      utf16Length: 900,
       lineCount: 12,
     })
 
@@ -33,7 +35,7 @@ describe('LargeDocumentSource', () => {
       documentId: 'large-doc',
       version: 2,
       lineCount: 12,
-      length: 1024,
+      length: 900,
     })
   })
 
@@ -44,6 +46,7 @@ describe('LargeDocumentSource', () => {
       path: 'D:/notes/large.md',
       version: 2,
       sizeBytes: 1024,
+      utf16Length: 900,
       lineCount: 12,
     })
 
@@ -51,6 +54,7 @@ describe('LargeDocumentSource', () => {
       path: 'D:/notes/large-copy.md',
       version: 3,
       sizeBytes: 1050,
+      utf16Length: 916,
       lineCount: 13,
     })
 
@@ -58,7 +62,59 @@ describe('LargeDocumentSource', () => {
     expect(source.version).toBe(3)
     expect(source.sizeBytes).toBe(1050)
     expect(source.lineCount).toBe(13)
-    expect(source.snapshot()).toMatchObject({ version: 3, lineCount: 13, length: 1050 })
+    expect(source.snapshot()).toMatchObject({ version: 3, lineCount: 13, length: 916 })
+  })
+
+  it('scans decoded chunks across a multibyte boundary, a CRLF and an image marker', async () => {
+    const service = createService()
+    const parts = ['x'.repeat(65535), '😀中文\r', '\n\r\n!', '[](assets/a.png)\r\n']
+    const text = parts.join('')
+    const sizeBytes = new TextEncoder().encode(text).length
+    const source = new LargeDocumentSource({
+      service,
+      documentId: 'large-doc',
+      path: '/notes/large.md',
+      version: 0,
+      lineCount: 4,
+      sizeBytes,
+      utf16Length: text.length,
+    })
+    async function* chunks() {
+      yield* parts
+    }
+    expect(source.sizeBytes).toBeGreaterThan(source.snapshot().length)
+    await expect(scanDocumentResourceReferences(source, { chunks: chunks() })).resolves.toEqual({
+      documentId: 'large-doc',
+      version: 0,
+      references: ['assets/a.png'],
+    })
+    expect(service.readLineWindow).not.toHaveBeenCalled()
+    source.applyNativeSnapshot({
+      version: 1,
+      lineCount: 4,
+      sizeBytes: sizeBytes + 4,
+      utf16Length: text.length + 2,
+    })
+    await expect(scanDocumentResourceReferences(source, { chunks: chunks() })).rejects.toMatchObject({
+      code: 'invalidated',
+    })
+  })
+
+  it('accepts empty snapshots and rejects impossible UTF-16 lengths', () => {
+    const source = new LargeDocumentSource({
+      service: createService(),
+      documentId: 'empty',
+      path: '/notes/empty.md',
+      version: 0,
+      lineCount: 1,
+      sizeBytes: 0,
+      utf16Length: 0,
+    })
+    expect(source.snapshot().length).toBe(0)
+    for (const utf16Length of [-1, 0.5, 1, NaN]) {
+      source.applyNativeSnapshot({ version: 1, lineCount: 1, sizeBytes: 0, utf16Length })
+      expect(() => source.snapshot()).toThrow(RangeError)
+    }
   })
 
   it('locates UTF-16 caret positions across CRLF and an empty final line', async () => {
@@ -97,6 +153,7 @@ describe('LargeDocumentSource', () => {
       version: 1,
       lineCount: 4,
       sizeBytes: 15,
+      utf16Length: 13,
     })
     for (const [position, number] of [
       [0, 1],
@@ -123,10 +180,11 @@ describe('LargeDocumentSource', () => {
       version: 1,
       lineCount: 3,
       sizeBytes: 20,
+      utf16Length: 16,
     })
     const read = service.readLineWindow
     service.readLineWindow = async (...args) => {
-      source.applyNativeSnapshot({ version: 2, lineCount: 3, sizeBytes: 20 })
+      source.applyNativeSnapshot({ version: 2, lineCount: 3, sizeBytes: 20, utf16Length: 16 })
       return read(...args)
     }
     await expect(source.lineAtPosition(8)).rejects.toThrow('changed')

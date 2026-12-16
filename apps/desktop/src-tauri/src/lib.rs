@@ -175,16 +175,6 @@ enum FileWatchEventKind {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct LargeFileOpenResult {
-    document_id: String,
-    path: String,
-    version: usize,
-    size_bytes: usize,
-    line_count: usize,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct LargeFileChunkResult {
     document_id: String,
     from_byte: usize,
@@ -233,7 +223,9 @@ struct LargeFileSnapshotResult {
     document_id: String,
     path: String,
     version: usize,
+    // Chunk cursors use UTF-8 bytes. Editor offsets count UTF-16 code units.
     size_bytes: usize,
+    utf16_length: usize,
     line_count: usize,
 }
 
@@ -544,7 +536,7 @@ fn open_large_text_file(
     registry: State<LargeFileRegistry>,
     document_id: String,
     path: String,
-) -> Result<LargeFileOpenResult, String> {
+) -> Result<LargeFileSnapshotResult, String> {
     open_large_text_file_in_registry(&registry.0, document_id, path)
 }
 
@@ -552,37 +544,26 @@ fn open_large_text_file_in_registry(
     registry: &Mutex<HashMap<String, LargeFileRegistration>>,
     document_id: String,
     path: String,
-) -> Result<LargeFileOpenResult, String> {
+) -> Result<LargeFileSnapshotResult, String> {
     cleanup_large_file_working_temps_for_path(Path::new(&path))?;
     let add_path = large_file_add_buffer_path(Path::new(&path), &document_id)?;
     let piece_tree = PieceTree::open(Path::new(&path), add_path)?;
-    let size_bytes = piece_tree.byte_len();
     let disk_snapshot_hash = hash_file_contents(Path::new(&path))?;
-    let line_count = piece_tree.line_count();
-
-    {
-        let mut stores = registry.lock().map_err(|error| error.to_string())?;
-        stores.insert(
-            document_id.clone(),
-            LargeFileRegistration {
-                path: path.clone(),
-                size_bytes,
-                piece_tree,
-                disk_snapshot_hash,
-                version: 0,
-                saved_version: 0,
-            },
-        );
-    }
-
-    resources::register_document(&document_id, Path::new(&path));
-    Ok(LargeFileOpenResult {
-        document_id,
+    let store = LargeFileRegistration {
         path,
+        size_bytes: piece_tree.byte_len(),
+        piece_tree,
+        disk_snapshot_hash,
         version: 0,
-        size_bytes,
-        line_count,
-    })
+        saved_version: 0,
+    };
+    let snapshot = large_file_snapshot(&document_id, &store);
+    registry
+        .lock()
+        .map_err(|error| error.to_string())?
+        .insert(document_id, store);
+    resources::register_document(&snapshot.document_id, Path::new(&snapshot.path));
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -1717,6 +1698,7 @@ fn large_file_snapshot(
         path: store.path.clone(),
         version: store.version,
         size_bytes: store.size_bytes,
+        utf16_length: store.piece_tree.utf16_len(),
         line_count: store.piece_tree.line_count(),
     }
 }
@@ -2644,7 +2626,12 @@ mod tests {
         let path = dir.join("unicode.md");
         fs::write(&path, "中文😀\r\nend").unwrap();
         let registry = LargeFileRegistry(Mutex::new(HashMap::new()));
-        open_large_text_file_in_registry(&registry.0, "doc".into(), path_to_string(path)).unwrap();
+        let opened =
+            open_large_text_file_in_registry(&registry.0, "doc".into(), path_to_string(path))
+                .unwrap();
+        let metadata = serde_json::to_value(&opened).unwrap();
+        assert_eq!(metadata["sizeBytes"], "中文😀\r\nend".len());
+        assert_eq!(metadata["utf16Length"], 9);
         assert_eq!(
             read_bounded_large_line_window(&registry.0, "doc".into(), 1, 1, Some(4))
                 .unwrap()
@@ -2664,6 +2651,22 @@ mod tests {
                 .to_utf16,
             9
         );
+        let edited = apply_large_text_file_changes_in_registry(
+            &registry.0,
+            "doc".into(),
+            0,
+            vec![LargeFileTextChange {
+                from_utf16: 2,
+                to_utf16: 4,
+                insert: "图".into(),
+            }],
+        )
+        .unwrap();
+        let saved = flush_large_text_file_in_registry(&registry.0, "doc".into(), 1).unwrap();
+        for snapshot in [edited, saved] {
+            assert_eq!(snapshot.size_bytes, "中文图\r\nend".len());
+            assert_eq!(snapshot.utf16_length, 8);
+        }
         drop(registry);
         release_test_document("doc");
         remove_test_dir(dir);

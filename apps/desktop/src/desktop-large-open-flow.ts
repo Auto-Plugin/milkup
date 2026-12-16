@@ -1,7 +1,7 @@
 import type { DocumentLineWindow, LargeEditSession } from '@milkup/core'
 
 import type {
-  DesktopLargeTextFileOpenResult,
+  DesktopLargeTextFileSnapshot,
   DesktopLargeTextFileService,
 } from './large-file-service'
 import { LargeDocumentSource } from './large-document-source'
@@ -28,14 +28,7 @@ export async function openLargeDocumentPreview(
   options: OpenLargeDocumentPreviewOptions,
 ): Promise<LargeDocumentPreviewState> {
   const opened = await options.service.open(options.documentId, options.path)
-  const source = new LargeDocumentSource({
-    service: options.service,
-    documentId: opened.documentId,
-    path: opened.path,
-    version: opened.version,
-    sizeBytes: opened.sizeBytes,
-    lineCount: opened.lineCount,
-  })
+  const source = new LargeDocumentSource({ ...opened, service: options.service })
   let firstWindow: DocumentLineWindow
   try {
     firstWindow = await source.readLineWindow(
@@ -51,7 +44,7 @@ export async function openLargeDocumentPreview(
 }
 
 export function createLargeDocumentPreview(
-  opened: DesktopLargeTextFileOpenResult,
+  opened: DesktopLargeTextFileSnapshot,
   source: LargeDocumentSource,
   window: DocumentLineWindow,
   editSession?: LargeEditSession,
