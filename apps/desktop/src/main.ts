@@ -1053,7 +1053,9 @@ const recovery = isTauriRuntime()
 function currentEditorInput(): HTMLTextAreaElement | undefined {
   const input = (sourceView ?? view)?.inputDOM
   if (!input || !editorRoot.contains(input) || !canRestoreFocus(input)) return undefined
-  if (sourceView ? sourceView.source.documentId !== session.documentId : view?.state.doc !== state.doc)
+  if (
+    sourceView ? sourceView.source.documentId !== session.documentId : view?.state.doc !== state.doc
+  )
     return undefined
   return input
 }
@@ -1802,7 +1804,12 @@ let presentationMemorySource: MemoryDocumentSource | undefined
 let presentationMemoryDocument: object | undefined
 function currentPresentationDocument() {
   if (documentPresentation === 'custom-view') return undefined
-  if (sourceView) return { source: sourceView.source, identity: sourceView.source, documentIdentity: presentationDocumentIdentity }
+  if (sourceView)
+    return {
+      source: sourceView.source,
+      identity: sourceView.source,
+      documentIdentity: presentationDocumentIdentity,
+    }
   if (
     !presentationMemorySource ||
     presentationMemoryDocument !== state.doc ||
@@ -1812,7 +1819,11 @@ function currentPresentationDocument() {
     presentationMemoryDocument = state.doc
     presentationMemorySource = createMemoryDocumentSource()
   }
-  return { source: presentationMemorySource, identity: state.doc, documentIdentity: presentationDocumentIdentity }
+  return {
+    source: presentationMemorySource,
+    identity: state.doc,
+    documentIdentity: presentationDocumentIdentity,
+  }
 }
 function applyMemoryTransaction(transaction: Transaction): void {
   const before = state
@@ -2251,7 +2262,6 @@ appRoot.querySelector('[data-menu-panel="about"]')?.addEventListener('click', (e
   else if (action === 'install') void installApplicationUpdate()
 })
 
-
 bindCommand('new', 'file.new')
 bindCommand('open-sample', 'file.open')
 bindCommand('save', 'file.save')
@@ -2290,7 +2300,9 @@ async function toggleDesktopPlugin(pluginId: string): Promise<void> {
     refreshPluginContributionsInViews()
   } catch (error) {
     // Revocation can complete even if later cleanup fails.
-    const current = desktopPluginManager.state().records.find((item) => item.manifest.id === pluginId)
+    const current = desktopPluginManager
+      .state()
+      .records.find((item) => item.manifest.id === pluginId)
     if (
       current?.enabled !== record.enabled ||
       desktopPluginManager.documentRendererGeneration(pluginId) !== generation
@@ -4802,8 +4814,12 @@ function renderOfficialReleaseStatus(): void {
   const { result, busy, error } = officialReleases.state
   const status = appRoot.querySelector<HTMLElement>('[data-official-release-status]')!
   const message = appRoot.querySelector<HTMLElement>('[data-official-release-error]')!
-  const check = appRoot.querySelector<HTMLButtonElement>('[data-application-update-action="discover"]')!
-  const open = appRoot.querySelector<HTMLButtonElement>('[data-application-update-action="open-release"]')!
+  const check = appRoot.querySelector<HTMLButtonElement>(
+    '[data-application-update-action="discover"]',
+  )!
+  const open = appRoot.querySelector<HTMLButtonElement>(
+    '[data-application-update-action="open-release"]',
+  )!
   check.setAttribute('aria-disabled', String(Boolean(busy)))
   check.setAttribute('aria-busy', String(busy === 'check'))
   open.hidden = result?.status !== 'available'

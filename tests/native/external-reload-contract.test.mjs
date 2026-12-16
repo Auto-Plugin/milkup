@@ -347,26 +347,29 @@ test('memory viewport reload retires the old range and history and keeps workspa
 })
 
 for (const beforeRead of [true, false]) {
-  test('memory viewport drains accepted typing ' + (beforeRead ? 'before' : 'during') + ' read', async () => {
-    const { c, editor, reads, effects, response } = setupMemory()
-    let drains = 0
-    const local = { doc: { text: 'LOCAL' } }
-    editor.flushPendingEdits = async () => {
-      if (++drains === (beforeRead ? 1 : 2)) {
-        c.state = local
-        c.session = { ...c.session, dirty: true, externalChangeState: 'conflict' }
+  test(
+    'memory viewport drains accepted typing ' + (beforeRead ? 'before' : 'during') + ' read',
+    async () => {
+      const { c, editor, reads, effects, response } = setupMemory()
+      let drains = 0
+      const local = { doc: { text: 'LOCAL' } }
+      editor.flushPendingEdits = async () => {
+        if (++drains === (beforeRead ? 1 : 2)) {
+          c.state = local
+          c.session = { ...c.session, dirty: true, externalChangeState: 'conflict' }
+        }
       }
-    }
-    const pending = c.reloadExternalDocument()
-    await nextTurn()
-    assert.equal(reads.length, beforeRead ? 0 : 1)
-    if (!beforeRead) reads[0].resolve(response())
-    await pending
-    assert.equal(c.state, local)
-    assert.equal(c.sourceView, editor)
-    assert.equal(c.session.externalChangeState, 'conflict')
-    assert.deepEqual(effects, ['render'])
-  })
+      const pending = c.reloadExternalDocument()
+      await nextTurn()
+      assert.equal(reads.length, beforeRead ? 0 : 1)
+      if (!beforeRead) reads[0].resolve(response())
+      await pending
+      assert.equal(c.state, local)
+      assert.equal(c.sourceView, editor)
+      assert.equal(c.session.externalChangeState, 'conflict')
+      assert.deepEqual(effects, ['render'])
+    },
+  )
 }
 
 for (const condition of ['active', 'queued', 'cancelled', 'dirty', 'busy', 'saving', 'close']) {
@@ -404,20 +407,23 @@ test('memory viewport rejects a queued IME commit and a conflict before reading'
 })
 
 for (const failed of [false, true]) {
-  test('same-id replacement owns focus and notice after a stale memory read, failure=' + failed, async () => {
-    const { c, editor, reads, effects, response } = setupMemory()
-    const state = c.state
-    const pending = c.reloadExternalDocument()
-    await nextTurn()
-    c.sourceView = { ...editor }
-    c.notice = 'new owner'
-    if (failed) reads[0].reject(new Error('old native read failed'))
-    else reads[0].resolve(response())
-    await pending
-    assert.equal(c.state, state)
-    assert.equal(c.notice, 'new owner')
-    assert.deepEqual(effects, [])
-  })
+  test(
+    'same-id replacement owns focus and notice after a stale memory read, failure=' + failed,
+    async () => {
+      const { c, editor, reads, effects, response } = setupMemory()
+      const state = c.state
+      const pending = c.reloadExternalDocument()
+      await nextTurn()
+      c.sourceView = { ...editor }
+      c.notice = 'new owner'
+      if (failed) reads[0].reject(new Error('old native read failed'))
+      else reads[0].resolve(response())
+      await pending
+      assert.equal(c.state, state)
+      assert.equal(c.notice, 'new owner')
+      assert.deepEqual(effects, [])
+    },
+  )
 }
 
 test('memory viewport validates path before retiring the old view', async () => {
@@ -460,7 +466,10 @@ function setupNative() {
   const decision = readFileSync('apps/desktop/src/large-document-conflict.ts', 'utf8')
   vm.runInContext(
     stripTypeScriptTypes(
-      [fn(source, 'reloadLargeExternalDocument'), fn(decision, 'getLargeExternalReloadDecision')].join('\n'),
+      [
+        fn(source, 'reloadLargeExternalDocument'),
+        fn(decision, 'getLargeExternalReloadDecision'),
+      ].join('\n'),
     ),
     c,
   )
@@ -480,15 +489,18 @@ test('a queued native edit is included before deciding to discard an external co
 })
 
 for (const change of ['document', 'composition', 'save']) {
-  test('native reload releases its claim when a pending write overlaps a new ' + change, async () => {
-    const { c, editor, effects } = setupNative()
-    editor.flushPendingEdits = async () => {
-      effects.push('committed')
-      if (change === 'document') c.largeDocumentPreview = { documentId: 'B' }
-      if (change === 'composition') editor.compositionRevision++
-      if (change === 'save') c.saving = true
-    }
-    await c.reloadExternalDocument()
-    assert.deepEqual(effects, ['committed'])
-  })
+  test(
+    'native reload releases its claim when a pending write overlaps a new ' + change,
+    async () => {
+      const { c, editor, effects } = setupNative()
+      editor.flushPendingEdits = async () => {
+        effects.push('committed')
+        if (change === 'document') c.largeDocumentPreview = { documentId: 'B' }
+        if (change === 'composition') editor.compositionRevision++
+        if (change === 'save') c.saving = true
+      }
+      await c.reloadExternalDocument()
+      assert.deepEqual(effects, ['committed'])
+    },
+  )
 }

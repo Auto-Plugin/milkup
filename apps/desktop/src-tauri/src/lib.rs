@@ -20,15 +20,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, State, Window};
 
-mod startup_timing;
-#[cfg(test)]
-#[path = "../../../../vendor/wry/src/webview2/startup_timing.rs"]
-mod wry_startup_timing_contracts;
 mod appearance_theme;
 mod appearance_theme_store;
-mod frontend_mermaid_guard;
-mod frontend_mermaid_document;
 mod frontend_mermaid_audit;
+mod frontend_mermaid_document;
+mod frontend_mermaid_guard;
 mod native_search;
 mod official_releases;
 pub mod output;
@@ -41,6 +37,10 @@ mod plugin_sidecar;
 mod private_mermaid;
 #[cfg(target_os = "linux")]
 pub mod private_mermaid_linux;
+mod startup_timing;
+#[cfg(test)]
+#[path = "../../../../vendor/wry/src/webview2/startup_timing.rs"]
+mod wry_startup_timing_contracts;
 use plugin_sidecar::{SidecarEvent, SidecarRegistry, SidecarStarted};
 mod recovery;
 mod recovery_storage;
@@ -1035,9 +1035,19 @@ fn frontend_mermaid_probe(
 }
 
 #[tauri::command]
-fn frontend_mermaid_audit(registry: State<frontend_mermaid_guard::Registry>, event: serde_json::Value) -> Result<(), String> { registry.record(event) }
+fn frontend_mermaid_audit(
+    registry: State<frontend_mermaid_guard::Registry>,
+    event: serde_json::Value,
+) -> Result<(), String> {
+    registry.record(event)
+}
 #[tauri::command]
-fn frontend_mermaid_audit_flush(registry: State<frontend_mermaid_guard::Registry>, owner_id: String) -> Result<(), String> { registry.flush(&owner_id) }
+fn frontend_mermaid_audit_flush(
+    registry: State<frontend_mermaid_guard::Registry>,
+    owner_id: String,
+) -> Result<(), String> {
+    registry.flush(&owner_id)
+}
 
 pub fn run() {
     startup_timing::mark("application-run-enter");
@@ -1046,17 +1056,34 @@ pub fn run() {
     let builder = builder.manage(milkup_mermaid_engine::Registry::default());
     let app = builder
         .register_uri_scheme_protocol("milkup-mermaid", |context, request| {
-            let allowed = frontend_mermaid_document::allowed_request(request.method().as_str(), &request.uri().to_string());
-            let registry = context.app_handle().state::<frontend_mermaid_guard::Registry>();
-            registry.document_protocol(frontend_mermaid_guard::DocumentProtocolStage::Received, allowed, 0);
+            let allowed = frontend_mermaid_document::allowed_request(
+                request.method().as_str(),
+                &request.uri().to_string(),
+            );
+            let registry = context
+                .app_handle()
+                .state::<frontend_mermaid_guard::Registry>();
+            registry.document_protocol(
+                frontend_mermaid_guard::DocumentProtocolStage::Received,
+                allowed,
+                0,
+            );
             let response = tauri::http::Response::builder()
                 .status(if allowed { 200 } else { 404 })
                 .header("Content-Type", "text/html; charset=utf-8")
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Cache-Control", "no-store")
-                .body(if allowed { frontend_mermaid_document::HTML } else { &[] })
+                .body(if allowed {
+                    frontend_mermaid_document::HTML
+                } else {
+                    &[]
+                })
                 .expect("Fixed response headers");
-            registry.document_protocol(frontend_mermaid_guard::DocumentProtocolStage::ResponseBuilt, allowed, response.body().len());
+            registry.document_protocol(
+                frontend_mermaid_guard::DocumentProtocolStage::ResponseBuilt,
+                allowed,
+                response.body().len(),
+            );
             response
         })
         .manage(WatchRegistry(Mutex::new(HashMap::new())))
@@ -1082,8 +1109,8 @@ pub fn run() {
                     .ok_or("Main WebView missing")?
                     .with_webview(move |webview| {
                         startup_timing::mark("main-webview-callback-enter");
-                        let result = unsafe { webview.controller().CoreWebView2() }
-                            .and_then(|view| {
+                        let result =
+                            unsafe { webview.controller().CoreWebView2() }.and_then(|view| {
                                 if startup_timing::install(&view).is_err() {
                                     startup_timing::mark("main-resource-observers-unavailable");
                                 }

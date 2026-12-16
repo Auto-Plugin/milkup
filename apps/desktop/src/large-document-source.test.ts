@@ -95,7 +95,9 @@ describe('LargeDocumentSource', () => {
       sizeBytes: sizeBytes + 4,
       utf16Length: text.length + 2,
     })
-    await expect(scanDocumentResourceReferences(source, { chunks: chunks() })).rejects.toMatchObject({
+    await expect(
+      scanDocumentResourceReferences(source, { chunks: chunks() }),
+    ).rejects.toMatchObject({
       code: 'invalidated',
     })
   })
