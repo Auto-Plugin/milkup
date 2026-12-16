@@ -55,6 +55,110 @@ function height(view: SourceDocumentView) {
 }
 
 describe('bounded document scroll coordinates', () => {
+  it.each([1, 3])('rejects a late far lookup after a nearer reveal of line %i', async (near) => {
+    const view = viewFor(generatedSource(500))
+    await view.revealSelection(1)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const far = view.revealSelection(async () => {
+      const window = await view.source.readLineWindow(500, 500, 65536)
+      await gate
+      return window.lines[0]!.number
+    })
+    const position = (near - 1) * 64
+    await view.revealSelection(async (assertCurrent) => {
+      assertCurrent()
+      return view.committedLineAtPosition(position)!.number
+    })
+    const scrollTop = view.dom.scrollTop
+    release()
+    await expect(far).rejects.toMatchObject({ name: 'AbortError' })
+    expect(view.selection.main.head).toBe(position)
+    expect(view.dom.scrollTop).toBe(scrollTop)
+    expect(view.committedLineAtPosition(position)?.number).toBe(near)
+    view.destroy()
+  })
+
+  it('retains identical source rows on nearby reveals while moving the caret and scroll', async () => {
+    const view = viewFor(generatedSource(36_001))
+    await view.revealSelection(1)
+    const row = view.contentDOM.querySelector('.milkup-line[data-line="3"]')
+    expect(row).not.toBeNull()
+    const replace = vi.spyOn(view.contentDOM, 'replaceChildren')
+    await view.revealSelection(3)
+    expect(view.selection.main.head).toBe(128)
+    expect(view.committedLineAtPosition(128)?.number).toBe(3)
+    expect(view.cursorLayerDOM.querySelector<HTMLElement>('.milkup-cursor')?.dataset.line).toBe('3')
+    expect(view.dom.scrollTop).toBeGreaterThan(0)
+    await view.revealSelection(1)
+    expect(view.selection.main.head).toBe(0)
+    expect(view.contentDOM.querySelector('.milkup-line[data-line="3"]')).toBe(row)
+    expect(replace).not.toHaveBeenCalled()
+    await view.revealSelection(500)
+    expect(replace).toHaveBeenCalled()
+    expect(view.committedLineAtPosition(128)).toBeUndefined()
+    expect(view.selection.main.head).toBe(499 * 64)
+    view.destroy()
+  })
+
+  it('never reuses a replaced or stale source window', async () => {
+    let version = 0
+    const source = {
+      ...generatedSource(500),
+      get version() {
+        return version
+      },
+    }
+    const view = viewFor(source)
+    await view.revealSelection(1)
+    expect(view.committedLineAtPosition(0)?.number).toBe(1)
+    const composition = vi.spyOn(view, 'hasPendingComposition', 'get').mockReturnValue(true)
+    expect(view.committedLineAtPosition(0)).toBeUndefined()
+    composition.mockRestore()
+    const queued = view.runAfterPendingEdits(() => undefined)
+    expect(view.committedLineAtPosition(0)).toBeUndefined()
+    await queued
+    expect(view.committedLineAtPosition(0)?.number).toBe(1)
+    const replace = vi.spyOn(view.contentDOM, 'replaceChildren')
+    version++
+    expect(view.committedLineAtPosition(0)).toBeUndefined()
+    await view.revealSelection(1)
+    expect(replace).toHaveBeenCalled()
+    view.updateSource(new MemoryDocumentSource({ documentId: 'other', text: '😀\r\n新' }))
+    expect(view.committedLineAtPosition(0)).toBeUndefined()
+    await view.revealSelection(2)
+    expect(view.committedLineAtPosition(3)).toBeUndefined()
+    expect(view.committedLineAtPosition(4)?.text).toBe('新')
+    expect(view.selection.main.head).toBe(4)
+    view.destroy()
+    expect(view.committedLineAtPosition(4)).toBeUndefined()
+  })
+
+  it('waits for a successful render before reusing a source window', async () => {
+    const view = viewFor(generatedSource(500))
+    await view.revealSelection(1)
+    const row = view.contentDOM.querySelector('.milkup-line')
+    const replace = vi.spyOn(view.contentDOM, 'replaceChildren')
+    replace.mockImplementationOnce(() => {
+      throw new Error('interrupted render')
+    })
+    await expect(view.renderVisibleWindow()).rejects.toThrow('interrupted render')
+    expect(view.contentDOM.querySelector('.milkup-line')).toBe(row)
+    expect(view.committedLineAtPosition(0)).toBeUndefined()
+    await view.revealSelection(1)
+    expect(view.contentDOM.querySelector('.milkup-line')).not.toBe(row)
+    expect(view.committedLineAtPosition(0)?.number).toBe(1)
+    view.setMode('live')
+    view.setMode('source')
+    expect(view.committedLineAtPosition(0)).toBeUndefined()
+    await view.revealSelection(3)
+    expect(view.selection.main.head).toBe(128)
+    expect(view.committedLineAtPosition(128)?.number).toBe(3)
+    view.destroy()
+  })
+
   it('renders an explicit jump once but still renders a subsequent user scroll', async () => {
     const view = viewFor()
     await view.renderVisibleWindow()

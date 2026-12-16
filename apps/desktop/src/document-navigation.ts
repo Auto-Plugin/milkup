@@ -5,7 +5,11 @@ import type { EditorDocumentSource, Line } from '@milkup/core'
 export async function locateDocumentPresentationTarget(
   source: Pick<EditorDocumentSource, 'lineCount' | 'readLineWindow'>,
   target: { readonly from: number; readonly to?: number },
-  operation: { readonly signal: AbortSignal; readonly assertCurrent: () => void },
+  operation: {
+    readonly signal: AbortSignal
+    readonly assertCurrent: () => void
+    readonly renderedLineAt?: (position: number) => Line | undefined
+  },
 ): Promise<{ readonly fromLine: number; readonly toLine: number }> {
   const guard = () => {
     operation.signal.throwIfAborted()
@@ -24,6 +28,16 @@ export async function locateDocumentPresentationTarget(
   )
     throw new RangeError('Invalid document location')
 
+  const complete = (line: Line): boolean =>
+    Number.isSafeInteger(line.number) &&
+    line.number >= 1 &&
+    line.number <= lineCount &&
+    Number.isSafeInteger(line.from) &&
+    Number.isSafeInteger(line.to) &&
+    line.from >= 0 &&
+    line.to >= line.from &&
+    line.text.length === line.to - line.from &&
+    line.text.length <= 65536
   const lines = new Map<number, Line>()
   let reads = 0
   const read = async (number: number): Promise<Line> => {
@@ -44,12 +58,7 @@ export async function locateDocumentPresentationTarget(
       window.lines.length !== 1 ||
       !line ||
       line.number !== number ||
-      !Number.isSafeInteger(line.from) ||
-      !Number.isSafeInteger(line.to) ||
-      line.from < 0 ||
-      line.to < line.from ||
-      line.text.length !== line.to - line.from ||
-      line.text.length > 65536 ||
+      !complete(line) ||
       window.text !== line.text ||
       window.from !== line.from ||
       window.to !== line.to
@@ -59,6 +68,11 @@ export async function locateDocumentPresentationTarget(
     return line
   }
   const locate = async (position: number): Promise<number> => {
+    // Only a complete committed line can prove a hit. A gap such as the
+    // interior of CRLF still uses the bounded line-start search below.
+    const visible = operation.renderedLineAt?.(position)
+    if (visible && complete(visible) && visible.from <= position && position <= visible.to)
+      return visible.number
     let low = 1,
       high = lineCount,
       found: Line | undefined

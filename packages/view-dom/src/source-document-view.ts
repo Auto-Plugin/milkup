@@ -255,6 +255,7 @@ export class SourceDocumentView {
   private deferredPresentationRender: { request: RenderRequest; promise: Promise<void> } | undefined
   private renderedSourceWindow: DocumentLineWindow | undefined
   private renderedDocumentVersion: number | undefined
+  private completedSourceEditRevision: number | undefined
   private sourceWindowCacheKey = ''
   private sourceWindowCacheLength = 0
   private readonly sourceWindowCache = new Map<string, DocumentLineWindow>()
@@ -803,6 +804,36 @@ export class SourceDocumentView {
     return this.currentSource
   }
 
+  private get committedWindow(): DocumentLineWindow | undefined {
+    const window = this.renderedSourceWindow
+    if (
+      !window ||
+      this.destroyed ||
+      this.mode !== 'source' ||
+      this.hasPendingComposition ||
+      this.pendingVisibleEdit ||
+      this.committingInput ||
+      this.activeVisibleEditTasks.size ||
+      this.visibleEditPreparationError !== undefined ||
+      this.completedSourceEditRevision !== this.editRevision ||
+      this.latestAppliedRequestId + 1 !== this.nextRequestId ||
+      this.renderedDocumentVersion !== this.currentSource.version ||
+      this.contentDOM.dataset.renderMode !== 'source' ||
+      this.contentDOM.dataset.fromLine !== String(window.fromLine) ||
+      this.contentDOM.dataset.toLine !== String(window.toLine) ||
+      this.contentDOM.childElementCount !== window.lines.length + 2
+    )
+      return undefined
+    return window
+  }
+
+  /** Use model offsets, never the presentation text or the empty-line placeholder. */
+  committedLineAtPosition(position: number): SourceLine | undefined {
+    const window = this.committedWindow
+    if (!window || position < window.from || position > window.to) return undefined
+    return this.findRenderedSourceLineAtPosition(position)
+  }
+
   /** Synchronous context for native copy events. Only a committed render owns
    * these absolute syntax ranges and the matching source bytes. */
   get clipboardSource() {
@@ -981,17 +1012,21 @@ export class SourceDocumentView {
   }
 
   async revealSelection(
-    lineNumber: number,
+    lineOrLookup: number | ((assertCurrent: () => void) => Promise<number>),
     selection?: Selection,
     options: { readonly signal?: AbortSignal; readonly assertCurrent?: () => void } = {},
   ): Promise<void> {
     options.signal?.throwIfAborted()
     options.assertCurrent?.()
-    if (this.isComposing) {
-      if (options.signal || options.assertCurrent)
-        throw new DOMException('Composition in progress', 'AbortError')
+    const lookup = typeof lineOrLookup === 'function'
+    const guarded = lookup || !!options.signal || !!options.assertCurrent
+    if (this.isComposing || (lookup && this.hasPendingComposition)) {
+      if (guarded) throw new DOMException('Composition in progress', 'AbortError')
       return
     }
+    // Reserve the navigation before reading native lines. A later intent may
+    // finish from the visible window without changing the current selection.
+    const request = lookup ? ++this.documentNavigationRequestRevision : undefined
     const revision = ++this.navigationRevision
     const selectionRevision = this.selectionGeneration
     const editRevision = this.editRevision
@@ -1001,22 +1036,28 @@ export class SourceDocumentView {
     const assertCurrent = () => {
       options.signal?.throwIfAborted()
       options.assertCurrent?.()
-      if (options.assertCurrent || options.signal) {
+      if (guarded) {
         if (
           this.destroyed ||
           revision !== this.navigationRevision ||
+          (request !== undefined && request !== this.documentNavigationRequestRevision) ||
           source !== this.currentSource ||
           version !== source.version
         )
           throw new DOMException('Navigation invalidated', 'AbortError')
       }
     }
+    const lineNumber = lookup ? await lineOrLookup(assertCurrent) : lineOrLookup
+    if (lookup) {
+      assertCurrent()
+      if (selectionRevision !== this.selectionGeneration || editRevision !== this.editRevision)
+        throw new DOMException('Selection changed during navigation', 'AbortError')
+    }
     await this.scrollToLine(lineNumber, { assertCurrent })
     assertCurrent()
     // A deferred reveal can finish after the user has typed or clicked inside the line.
     if (selectionRevision !== this.selectionGeneration || editRevision !== this.editRevision) {
-      if (options.signal || options.assertCurrent)
-        throw new DOMException('Selection changed during navigation', 'AbortError')
+      if (guarded) throw new DOMException('Selection changed during navigation', 'AbortError')
       return
     }
     if (
@@ -1032,8 +1073,7 @@ export class SourceDocumentView {
     )
     if (!line) {
       // A newer scroll window may supersede this navigation without changing the document.
-      if (options.signal || options.assertCurrent)
-        throw new DOMException('Navigation target window superseded', 'AbortError')
+      if (guarded) throw new DOMException('Navigation target window superseded', 'AbortError')
       return
     }
     const from = Number(line.dataset.from)
@@ -1085,7 +1125,22 @@ export class SourceDocumentView {
       ? geometry.toPhysical(this.lineTop(lineNumber) + this.contentPadding().top)
       : this.lineTop(lineNumber)
     this.scrollAnchor = Object.freeze({ scrollTop: this.dom.scrollTop })
-    await this.renderVisibleWindow(this.createRenderRequestForLine(lineNumber))
+    const current = this.committedWindow
+    const request = this.createRenderRequestForLine(lineNumber)
+    // Uncompressed source rows depend only on the committed range. Keep the
+    // normal scroll/offset correction and let revealSelection move the caret.
+    if (
+      !request.spacers &&
+      current &&
+      current.fromLine === request.fromLine &&
+      current.toLine === request.toLine &&
+      !this.deferredPresentationRender &&
+      !this.documentPresentation.hasReferencePointer()
+    ) {
+      this.latestAppliedRequestId = request.id
+    } else {
+      await this.renderVisibleWindow(request)
+    }
     if (!check()) return
     const target = this.contentDOM.querySelector<HTMLElement>(
       `.milkup-line[data-line="${lineNumber}"]`,
@@ -1171,6 +1226,8 @@ export class SourceDocumentView {
       }
     }
     this.latestAppliedRequestId = request.id
+    // A model snapshot becomes reusable only after its rows and overlays commit.
+    this.completedSourceEditRevision = undefined
     this.renderedSourceWindow = rendered.sourceWindow
     this.renderedDocumentVersion = renderVersion
     this.tableStarts = rendered.tableStarts ?? []
@@ -1220,6 +1277,7 @@ export class SourceDocumentView {
         .querySelector<HTMLButtonElement>(`.milkup-task-marker[data-from="${focusedTask}"]`)
         ?.focus({ preventScroll: true })
     this.scheduleMarkdownWarmup(request)
+    if (renderMode === 'source') this.completedSourceEditRevision = editRevision
   }
 
   // History must share the key queue: optimistic text can be visible before its

@@ -5520,15 +5520,18 @@ async function revealPluginLocation(
   const selection = Selection.range(request.from, request.to ?? request.from)
   if (sourceView) {
     const target = sourceView
-    const location = await locateDocumentPresentationTarget(target.source, request, {
-      signal: context.signal,
-      assertCurrent,
-    })
-    assertCurrent()
-    await target.revealSelection(location.fromLine, selection, {
-      signal: context.signal,
-      assertCurrent,
-    })
+    await target.revealSelection(
+      async (assertNavigation) => {
+        const location = await locateDocumentPresentationTarget(target.source, request, {
+          signal: context.signal,
+          assertCurrent: assertNavigation,
+          renderedLineAt: (position) => target.committedLineAtPosition(position),
+        })
+        return location.fromLine
+      },
+      selection,
+      { signal: context.signal, assertCurrent },
+    )
   } else if (view) {
     state = new EditorState({
       doc: state.doc,
