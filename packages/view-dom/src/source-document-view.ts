@@ -238,6 +238,7 @@ export class SourceDocumentView {
   private readonly composition = new CompositionSession()
   private documentGeneration = 0
   private compositionGeneration: number | undefined
+  private compositionSequence = 0
   private pendingCompositions = 0
   private visibleEditQueue: Promise<void> = Promise.resolve()
   private editCommitQueue: Promise<void> = Promise.resolve()
@@ -403,6 +404,7 @@ export class SourceDocumentView {
     if (!this.editable) return
     this.clearSelectionDrag()
     this.navigationRevision++
+    this.compositionSequence++
     this.compositionGeneration = this.documentGeneration
     this.composition.start(event?.data || this.inputDOM.value)
     this.renderCompositionBoundary()
@@ -693,6 +695,11 @@ export class SourceDocumentView {
 
   get isComposing(): boolean {
     return this.composition.active
+  }
+
+  /** A cancelled composition can leave both document and selection unchanged. */
+  get compositionRevision(): number {
+    return this.compositionSequence
   }
 
   /** External navigation must not retarget an accepted, still queued commit. */

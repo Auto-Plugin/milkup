@@ -4187,14 +4187,16 @@ async function applyLargeEditHistoryBatch(
 let externalReloadSequence = 0
 
 async function reloadExternalDocument(): Promise<void> {
-  if (!view) {
+  const memoryView = !view && !largeDocumentPreview ? sourceView : undefined
+  const editor = view ?? memoryView
+  if (!editor) {
     if (largeDocumentPreview) {
       await reloadLargeExternalDocument()
     }
     return
   }
 
-  if (view.isComposing) {
+  if (editor.isComposing || memoryView?.hasPendingComposition) {
     showPendingCompositionNotice()
     return
   }
@@ -4203,54 +4205,71 @@ async function reloadExternalDocument(): Promise<void> {
     importantNotice = true
     notice = blockedReloadNotice(session.externalChangeState)
     renderSession()
-    view.inputDOM.focus({ preventScroll: true })
+    editor.inputDOM.focus({ preventScroll: true })
     return
   }
 
   const request = ++externalReloadSequence
   const admitted = {
-    view,
-    compositionRevision: view.compositionRevision,
+    compositionRevision: editor.compositionRevision,
     document: state.doc,
     documentId: session.documentId,
     documentVersion: session.documentVersion,
     path: session.file?.path,
     diskSnapshotHash: session.diskSnapshotHash,
   }
-  const result = await fileService.reloadFile(session)
-
-  // Only the newest request may replace the same still-clean document.
-  // Reading is asynchronous: editing and navigation remain available meanwhile.
-  if (request !== externalReloadSequence) return
-  if (
-    view !== admitted.view ||
-    // A preedit can start and cancel during the read without making the
-    // document dirty. Do not reset the selection restored by cancellation.
-    view.isComposing ||
-    view.compositionRevision !== admitted.compositionRevision ||
-    state.doc !== admitted.document ||
-    session.documentId !== admitted.documentId ||
-    session.documentVersion !== admitted.documentVersion ||
-    session.file?.path !== admitted.path ||
-    session.diskSnapshotHash !== admitted.diskSnapshotHash ||
-    session.dirty ||
-    session.externalChangeState !== 'modified-clean' ||
-    isDocumentBusy() ||
-    isDocumentSaving() ||
-    closeConfirmOpen
-  ) {
-    if (view === admitted.view && session.documentId === admitted.documentId) {
+  const ownsRequest = () =>
+    request === externalReloadSequence &&
+    session.documentId === admitted.documentId &&
+    (memoryView ? !view && !largeDocumentPreview && sourceView === memoryView : view === editor)
+  const canReplace = () => {
+    if (!ownsRequest()) return false
+    if (
+      // A preedit can start and cancel during a read without dirtying the document.
+      editor.isComposing ||
+      memoryView?.hasPendingComposition ||
+      editor.compositionRevision !== admitted.compositionRevision ||
+      state.doc !== admitted.document ||
+      session.documentVersion !== admitted.documentVersion ||
+      session.file?.path !== admitted.path ||
+      session.diskSnapshotHash !== admitted.diskSnapshotHash ||
+      session.dirty ||
+      session.externalChangeState !== 'modified-clean' ||
+      isDocumentBusy() ||
+      isDocumentSaving() ||
+      closeConfirmOpen
+    ) {
       importantNotice = true
       notice = '重新载入已取消：文档或编辑状态已改变，当前内容已保留。'
       renderSession()
+      return false
     }
-    return
+    return true
   }
 
+  // Optimistic edits can precede their session update. Drain both sides of
+  // the native read without holding the input queue while the disk is read.
+  let result: OpenFileResult | undefined
+  try {
+    if (memoryView) {
+      await memoryView.flushPendingEdits()
+      if (!canReplace()) return
+    }
+    result = await fileService.reloadFile(session)
+    if (memoryView && ownsRequest() && !memoryView.hasPendingComposition)
+      await memoryView.flushPendingEdits()
+  } catch (error) {
+    if (memoryView && !ownsRequest()) return
+    throw error
+  }
+  if (!canReplace()) return
+
+  const restoreFocus =
+    !memoryView || (document.hasFocus() && document.activeElement === memoryView.inputDOM)
   if (!result) {
     notice = messages.notices.reloadCancelled
     renderSession()
-    view.inputDOM.focus({ preventScroll: true })
+    if (restoreFocus) editor.inputDOM.focus({ preventScroll: true })
     return
   }
 
@@ -4259,14 +4278,20 @@ async function reloadExternalDocument(): Promise<void> {
   state = new EditorState({
     doc: new MemoryTextDocument(result.text),
   })
+  // A new source with the same document id would retain the old range and caret.
+  if (memoryView) resetDocumentView()
   scheduleLargeDocumentPreviewClose()
-  currentOpenPolicy = resolveDesktopOpenPolicy(metadataFromOpenFileResult(result))
+  const metadata = metadataFromOpenFileResult(result)
+  currentOpenPolicy = memoryView
+    ? resolveDesktopMemoryViewportFallbackPolicy(metadata)
+    : resolveDesktopOpenPolicy(metadata)
   session = reloadedSession
   recentFiles = recordRecentFile(recentFiles, result.file, Date.now())
   watchCurrentFile()
   applyEditorViewState()
   notice = messages.notices.reloadedExternal
   renderSession()
+  if (!restoreFocus) return
   if (view) view.inputDOM.focus({ preventScroll: true })
   else focusActiveView()
 }

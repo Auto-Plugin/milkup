@@ -286,3 +286,165 @@ test('normal reload retains native readonly metadata and large-document routing'
   assert.equal(large.reads.length, 0)
   assert.deepEqual(large.effects, ['large-reload'])
 })
+
+// The production function and fixture promises live in separate VM contexts.
+const nextTurn = () => new Promise((resolve) => setImmediate(resolve))
+
+function setupMemory() {
+  const fixture = setup()
+  const { c, effects } = fixture
+  const editor = {
+    ...c.view,
+    hasPendingComposition: false,
+    flushPendingEdits: () => Promise.resolve(),
+  }
+  c.view = undefined
+  c.sourceView = editor
+  c.largeDocumentPreview = undefined
+  c.document = { hasFocus: () => true, activeElement: editor.inputDOM }
+  c.resetDocumentView = () => {
+    c.sourceView = undefined
+    effects.push('retire')
+  }
+  c.resolveDesktopMemoryViewportFallbackPolicy = (metadata) => {
+    effects.push('memory-policy')
+    return metadata
+  }
+  c.focusActiveView = () => effects.push('new-focus')
+  c.showPendingCompositionNotice = () => effects.push('pending-composition')
+  c.state = { ...c.state, history: ['old'], selection: { head: 4 } }
+  return { ...fixture, editor }
+}
+
+test('memory viewport reload retires the old range and history and keeps workspace identity', async () => {
+  const { c, reads, effects, response } = setupMemory()
+  const documentId = 'file:' + c.session.file.path
+  c.session = { ...c.session, documentId }
+  const pending = c.reloadExternalDocument()
+  await nextTurn()
+  assert.equal(reads[0].admitted, c.session)
+  reads[0].resolve(response('CLEAN\r\n', { documentId, readonly: true }))
+  await pending
+  assert.equal(c.session.documentId, documentId)
+  assert.equal(c.session.documentVersion, 2)
+  assert.equal(c.session.savedVersion, 2)
+  assert.equal(c.session.readonly, true)
+  assert.equal(c.session.lineEnding, 'crlf')
+  assert.equal(c.session.externalChangeState, 'none')
+  assert.equal(c.state.doc.text, 'CLEAN\r\n')
+  assert.equal(c.state.history, undefined)
+  assert.equal(c.state.selection, undefined)
+  assert.deepEqual(effects, [
+    'retire',
+    'close-large',
+    'memory-policy',
+    'recent',
+    'watch',
+    'paint',
+    'render',
+    'new-focus',
+  ])
+})
+
+for (const beforeRead of [true, false]) {
+  test('memory viewport drains accepted typing ' + (beforeRead ? 'before' : 'during') + ' read', async () => {
+    const { c, editor, reads, effects, response } = setupMemory()
+    let drains = 0
+    const local = { doc: { text: 'LOCAL' } }
+    editor.flushPendingEdits = async () => {
+      if (++drains === (beforeRead ? 1 : 2)) {
+        c.state = local
+        c.session = { ...c.session, dirty: true, externalChangeState: 'conflict' }
+      }
+    }
+    const pending = c.reloadExternalDocument()
+    await nextTurn()
+    assert.equal(reads.length, beforeRead ? 0 : 1)
+    if (!beforeRead) reads[0].resolve(response())
+    await pending
+    assert.equal(c.state, local)
+    assert.equal(c.sourceView, editor)
+    assert.equal(c.session.externalChangeState, 'conflict')
+    assert.deepEqual(effects, ['render'])
+  })
+}
+
+for (const condition of ['active', 'queued', 'cancelled', 'dirty', 'busy', 'saving', 'close']) {
+  test('memory viewport invalidates a read on ' + condition, async () => {
+    const { c, editor, reads, effects, response } = setupMemory()
+    const state = c.state
+    const pending = c.reloadExternalDocument()
+    await nextTurn()
+    if (condition === 'active') editor.isComposing = true
+    if (condition === 'queued') editor.hasPendingComposition = true
+    if (condition === 'cancelled') editor.compositionRevision++
+    if (condition === 'dirty') c.session = { ...c.session, dirty: true }
+    if (condition === 'busy') c.busy = true
+    if (condition === 'saving') c.saving = true
+    if (condition === 'close') c.closeConfirmOpen = true
+    reads[0].resolve(response())
+    await pending
+    assert.equal(c.state, state)
+    assert.equal(c.sourceView, editor)
+    assert.deepEqual(effects, ['render'])
+  })
+}
+
+test('memory viewport rejects a queued IME commit and a conflict before reading', async () => {
+  const { c, editor, reads, effects } = setupMemory()
+  editor.hasPendingComposition = true
+  await c.reloadExternalDocument()
+  assert.deepEqual(effects, ['pending-composition'])
+  editor.hasPendingComposition = false
+  c.session = { ...c.session, dirty: true, externalChangeState: 'conflict' }
+  await c.reloadExternalDocument()
+  assert.match(c.notice, /请先另存为新文件/)
+  assert.equal(reads.length, 0)
+  assert.equal(c.sourceView, editor)
+})
+
+for (const failed of [false, true]) {
+  test('same-id replacement owns focus and notice after a stale memory read, failure=' + failed, async () => {
+    const { c, editor, reads, effects, response } = setupMemory()
+    const state = c.state
+    const pending = c.reloadExternalDocument()
+    await nextTurn()
+    c.sourceView = { ...editor }
+    c.notice = 'new owner'
+    if (failed) reads[0].reject(new Error('old native read failed'))
+    else reads[0].resolve(response())
+    await pending
+    assert.equal(c.state, state)
+    assert.equal(c.notice, 'new owner')
+    assert.deepEqual(effects, [])
+  })
+}
+
+test('memory viewport validates path before retiring the old view', async () => {
+  const { c, editor, reads, effects, response } = setupMemory()
+  const state = c.state
+  const pending = c.reloadExternalDocument()
+  await nextTurn()
+  reads[0].resolve(response('OTHER', { file: { path: '/synthetic/other.md' } }))
+  await assert.rejects(pending, /does not match/)
+  assert.equal(c.state, state)
+  assert.equal(c.sourceView, editor)
+  assert.deepEqual(effects, [])
+})
+
+test('only the newest memory read commits and leaves focus in the search field', async () => {
+  const { c, reads, effects, response } = setupMemory()
+  const first = c.reloadExternalDocument()
+  await nextTurn()
+  const second = c.reloadExternalDocument()
+  await nextTurn()
+  c.document.activeElement = { name: 'search' }
+  reads[1].resolve(response('LATEST'))
+  await second
+  reads[0].resolve(response('STALE'))
+  await first
+  assert.equal(c.state.doc.text, 'LATEST')
+  assert.equal(effects.filter((effect) => effect === 'retire').length, 1)
+  assert(!effects.includes('focus'))
+  assert(!effects.includes('new-focus'))
+})
