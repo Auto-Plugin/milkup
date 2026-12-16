@@ -1259,3 +1259,110 @@ describe('bounded scan progress refreshes', () => {
     },
   )
 })
+
+describe('published outline navigation', () => {
+  function sidebar(phase: 'focus' | 'blur' | 'update', activeLine: number) {
+    return plugin.renderers['outline-panel']({
+      nodeType: 'ui:sidebar-panel',
+      node: {
+        phase,
+        visible: true,
+        documentId: 'doc',
+        documentVersion: 1,
+        selectionRevision: 4,
+        viewMode: 'live',
+        viewport: { activeLine, fromLine: activeLine, toLine: activeLine },
+      },
+    })
+  }
+
+  function windowOf(output: unknown) {
+    return elements(output, (e) => e.attributes['data-virtual-list'] === 'outline')[0]!.attributes
+  }
+
+  it('keeps focus notifications from consuming a confirmed location or requesting it twice', async () => {
+    const env = setup([heading('A', 1), heading('B', 5, 2), heading('C', 8)], 10)
+    render()
+    await complete()
+    const first = sidebar('update', 1)
+    const revision = Number(windowOf(first)['data-virtual-revision'])
+    const target = action(first, 'outline.gotoHeading', 'B')
+    const release = gate()
+    const started = gate()
+    env.revealLocation.mockImplementation(async () => {
+      started.resolve()
+      await release.promise
+    })
+    env.requestUpdate.mockClear()
+    expect(sidebar('focus', 1)).toBe('')
+    const click = plugin.commands['outline.gotoHeading']({}, target)
+    await started.promise
+    try {
+      expect(sidebar('blur', 5)).toBe('')
+      expect(activeTitle(sidebar('update', 5))).toBe('A')
+      expect(env.requestUpdate).not.toHaveBeenCalled()
+    } finally {
+      release.resolve()
+    }
+    await click
+    expect(env.revealLocation).toHaveBeenCalledWith(
+      { documentId: 'doc', version: 1, from: 500 },
+      { signal: expect.any(AbortSignal) },
+    )
+    expect(sidebar('blur', 5)).toBe('')
+    const next = sidebar('update', 5)
+    expect(activeTitle(next)).toBe('B')
+    expect(windowOf(next)).toMatchObject({
+      'data-virtual-active': '1',
+      'data-virtual-follow-active': 'true',
+      'data-virtual-revision': String(revision + 1),
+      'data-virtual-start': '0',
+      'data-virtual-end': '3',
+    })
+    expect(windowOf(sidebar('update', 5))['data-virtual-follow-active']).toBe('false')
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(env.requestUpdate).toHaveBeenCalledTimes(1)
+  })
+
+  it('uses published identity and coordinates only after a successful reveal', async () => {
+    const env = setup([heading('Same', 1, 1, 0), heading('Same', 5, 2, 50)], 9)
+    render()
+    await complete()
+    const initial = sidebar('update', 1)
+    const input = elements(initial, (e) => e.action?.command === 'outline.gotoHeading')[1]!
+      .action!.input as Record<string, unknown>
+    await expect(
+      plugin.commands['outline.gotoHeading']({}, { ...input, id: '1:0' }),
+    ).rejects.toThrow('过期')
+    expect(env.revealLocation).not.toHaveBeenCalled()
+    env.revealLocation.mockRejectedValueOnce(new Error('blocked'))
+    await expect(plugin.commands['outline.gotoHeading']({}, input)).rejects.toThrow('blocked')
+    expect(windowOf(sidebar('update', 1))['data-virtual-active']).toBe('0')
+    await plugin.commands['outline.gotoHeading']({}, { ...input, line: 1, from: 0 })
+    expect(env.revealLocation).toHaveBeenLastCalledWith(
+      { documentId: 'doc', version: 1, from: 50 },
+      { signal: expect.any(AbortSignal) },
+    )
+    expect(windowOf(sidebar('update', 5))['data-virtual-active']).toBe('1')
+  })
+
+  it('still recenters a visible target when following it needs a different window', async () => {
+    setup(
+      Array.from({ length: 300 }, (_, i) => heading('Title ' + i, i + 1)),
+      300,
+    )
+    render()
+    await complete()
+    const target = action(render(), 'outline.gotoHeading', 'Title 135')
+    await plugin.commands['outline.gotoHeading']({}, target)
+    await vi.waitFor(() => {
+      const current = render()
+      expect(activeTitle(current)).toBe('Title 135')
+      expect(windowOf(current)).toMatchObject({
+        'data-virtual-active': '135',
+        'data-virtual-start': '55',
+        'data-virtual-end': '215',
+      })
+    })
+  })
+})

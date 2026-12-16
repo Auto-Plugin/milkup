@@ -61,6 +61,12 @@ headings still use the visibility tree. Adjacent rows on one page share a lookup
 within a batch. Obsolete range requests finish their current batch before
 stopping. An incomplete range is discarded, and storage failures still surface.
 
+Outline 1.3.11 resolves a click from the committed window when the document,
+index generation and heading identity match. A successful jump can update the
+active rank without fetching the same rows again. A hidden heading still needs
+its ancestors checked before navigation. Sidebar focus and blur notifications
+leave the pending scroll destination for the next visible render.
+
 Outline 1.3.8 introduced one immutable set of row descriptions in the Worker.
 During a pending range change it can return the current rows again when the
 document, session, selection, view, active heading and displayed range are
@@ -75,7 +81,7 @@ rebuilds the rows on a window change. On a newer host, Outline 1.3.5 and earlier
 omit the hint and use that same path. An unversioned hint also uses the full
 render path.
 
-The paired desktop host can offer the 1.3.10 archive to installations with
+The paired desktop host can offer the 1.3.11 archive to installations with
 reviewed bundled receipts for 1.3.4, 1.3.5 or 1.3.6. The existing user enable
 flow stages the update. Restarting alone does not opt the user into an outline
 upgrade. Local installs and removed copies retain existing catalog protections.
@@ -86,7 +92,7 @@ Copy this entire directory to any location outside the Milkup checkout. Keep
 `package.json`, `tsconfig.json`, `plugin.json`, `src/*.ts` and `scripts/build.mjs`.
 Tests are development-only and are not needed to build the package.
 
-Outline 1.3.10 uses the public SDK 0.3.8. Its manifest requires
+Outline 1.3.11 uses the public SDK 0.3.8. Its manifest requires
 `>=0.3.8 <0.4.0` for version-bound source navigation. The v2 checkout
 provides the SDK as a local archive.
 
@@ -113,7 +119,7 @@ It checks that imports come only from local plugin source or the public SDK,
 then rejects any residual imports in the ESM output. Outputs:
 
 - `dist/plugin.js`: one self-contained ESM module with its default plugin export.
-- `dist/milkup.outline-1.3.10.milkup-plugin`: JSON archive containing the manifest and
+- `dist/milkup.outline-1.3.11.milkup-plugin`: JSON archive containing the manifest and
   UTF-8 module, using the host's standard `milkup-plugin` version 1 archive format.
 - `dist/build-meta.json`: esbuild input/output inventory for auditing dependencies.
 
@@ -128,7 +134,7 @@ claim that the original source package supplies a frozen dependency lock.
 ## Install, enable, disable, uninstall
 
 1. In Milkup choose `菜单 > 插件 > 安装本地插件`.
-2. Select `dist/milkup.outline-1.3.10.milkup-plugin`.
+2. Select `dist/milkup.outline-1.3.11.milkup-plugin`.
 3. Review the manifest and enable `Milkup Outline`.
 4. Open a Markdown document and use the sidebar panel.
 5. Disable the plugin in the same manager to remove its UI and stop its Worker.

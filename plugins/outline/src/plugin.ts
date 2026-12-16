@@ -55,7 +55,7 @@ interface Session {
   preparedFollow: boolean
   fromIndex: number
   rowCount: number
-  rows: Heading[]
+  rows: readonly Heading[]
   collapsedRoots?: readonly Heading[]
   allCollapsed: boolean
   rowsDirty: boolean
@@ -95,11 +95,16 @@ const plugin = definePlugin({
     'outline.gotoHeading': async (_context: unknown, input: unknown) => {
       const current = requireSession(input)
       await enqueue(current, async () => {
-        const item = await requireHeading(current, input)
+        const shown = visibleHeading(current, input)
+        const item = shown ?? (await requireHeading(current, input))
         if (!host?.ui) throw new Error('大纲导航暂时不可用')
         const foldedAncestors: number[] = []
-        for (const ordinal of item.ancestors) {
-          if ((await current.records!.get(ordinal))!.collapsed) foldedAncestors.push(ordinal)
+        // A committed visible heading cannot have a folded ancestor. A command
+        // from an older window still goes through the complete hierarchy.
+        if (!shown) {
+          for (const ordinal of item.ancestors) {
+            if ((await current.records!.get(ordinal))!.collapsed) foldedAncestors.push(ordinal)
+          }
         }
         if (foldedAncestors.length)
           await changeFold(current, async () => {
@@ -114,7 +119,8 @@ const plugin = definePlugin({
         assertCurrent(current)
         current.activeLine = item.line
         current.followActive = true
-        scheduleRefresh(current)
+        if (shown && followInPlace(current, shown)) void updatePanel(current)
+        else scheduleRefresh(current)
       })
     },
     'outline.toggleHeading': async (_context: unknown, input: unknown) => {
@@ -190,6 +196,16 @@ function renderPanel(context: SdkPluginRendererContext): SdkRendererOutput {
     current.activeLine = activeLine
     current.followActive = true
     scheduleRefresh(current)
+  }
+  // The sidebar consumes mount/update output. Focus notifications only carry
+  // lifecycle state; they must not consume a pending follow or publish a range.
+  if (
+    context.nodeType === 'ui:sidebar-panel' &&
+    (node?.phase === 'focus' || node?.phase === 'blur') &&
+    !node.virtualViewport
+  ) {
+    delete current.rowSnapshot
+    return ''
   }
   let waitingForWindow = false
   const viewport = node?.virtualViewport
@@ -521,7 +537,7 @@ async function prepareRows(current: Session, request: number): Promise<void> {
   const end = Math.min(records.visibleSize, start + count)
   let rows = current.rows
   if (roots) {
-    rows = roots.slice(start, end)
+    rows = start === 0 && end === roots.length ? roots : roots.slice(start, end)
   } else if (current.rowsDirty || start !== current.rowStart || end !== current.rowEnd) {
     const sharedStart = Math.max(start, current.rowStart)
     const sharedEnd = Math.min(end, current.rowEnd)
@@ -534,13 +550,13 @@ async function prepareRows(current: Session, request: number): Promise<void> {
       // Keep both edges private until the whole request is ready to publish.
       const left = start < sharedStart ? await records.rows(start, sharedStart, wanted) : []
       if (!left || !wanted()) return
-      rows = left
-      rows.push(...current.rows.slice(sharedStart - current.rowStart, sharedEnd - current.rowStart))
+      left.push(...current.rows.slice(sharedStart - current.rowStart, sharedEnd - current.rowStart))
       if (sharedEnd < end) {
         const right = await records.rows(sharedEnd, end, wanted)
         if (!right) return
-        rows.push(...right)
+        left.push(...right)
       }
+      rows = left
     }
   }
   // A user can request another range while storage is awaited. Commit only the
@@ -556,7 +572,17 @@ async function prepareRows(current: Session, request: number): Promise<void> {
     rows.reduce((sum, row) => sum + row.title.length, 0) <= maximumRootTitleUnits
   )
     current.collapsedRoots = rows
-  if (current.status === 'complete') current.preparedActiveLine = activeLine
+  publishRows(current, rows, start, activeVisible, followActive)
+}
+
+function publishRows(
+  current: Session,
+  rows: readonly Heading[],
+  start: number,
+  activeVisible: number,
+  followActive: boolean,
+): void {
+  if (current.status === 'complete') current.preparedActiveLine = current.activeLine
   current.activeVisible = activeVisible
   delete current.pendingWindowRequest
   delete current.rowSnapshot
@@ -565,9 +591,45 @@ async function prepareRows(current: Session, request: number): Promise<void> {
   current.preparedFollow = followActive
   current.followActive = false
   current.rowStart = start
-  current.rowEnd = end
+  current.rowEnd = start + rows.length
   current.fromIndex = start
   current.revision++
+}
+
+function visibleHeading(current: Session, input: unknown): Heading | undefined {
+  if (
+    current.status !== 'complete' ||
+    current.rebuilding ||
+    current.rowsDirty ||
+    current.preparedActiveLine === undefined ||
+    current.rowStart !== current.returnedStart ||
+    current.rowEnd !== current.returnedEnd
+  )
+    return undefined
+  const value = input as { ordinal?: unknown; id?: unknown }
+  return current.rows.find((row) => row.ordinal === value.ordinal && row.id === value.id)
+}
+
+function followInPlace(current: Session, item: Heading): boolean {
+  if (
+    current.status !== 'complete' ||
+    current.rebuilding ||
+    current.rowsDirty ||
+    current.pendingWindowRequest !== undefined ||
+    current.rows[item.visibleIndex - current.rowStart] !== item ||
+    Math.max(0, item.visibleIndex - Math.floor(current.rowCount / 2)) !== current.rowStart ||
+    Math.min(current.records!.visibleSize, current.rowStart + current.rowCount) !== current.rowEnd
+  )
+    return false
+  // A focus notification can arrive during revealLocation. Its queued read
+  // cannot supersede this confirmed location or request a second render.
+  if (current.refreshTimer !== undefined) {
+    clearTimeout(current.refreshTimer)
+    delete current.refreshTimer
+  }
+  current.renderRequest++
+  publishRows(current, current.rows, current.rowStart, item.visibleIndex, true)
+  return true
 }
 
 // Keep the cached description immutable even for a direct SDK consumer. Row
