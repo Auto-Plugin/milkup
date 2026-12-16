@@ -46,6 +46,9 @@ for (const item of plugins) {
     platform: 'browser',
     target: item.closure?.target ?? 'es2022',
     minify: item.closure?.minify ?? false,
+    // Keep source comments relative to the installed package even when the
+    // dependency lives behind a junction. Verification still checks real paths.
+    preserveSymlinks: Boolean(item.bundledDependencies?.length),
     outfile: 'dist/plugin.js',
     legalComments: 'eof',
     write: false,
