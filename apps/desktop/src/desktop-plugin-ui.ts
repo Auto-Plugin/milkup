@@ -17,7 +17,7 @@ import {
   describeTreeWindow,
   planTreeWindow,
   publishTreeWindow,
-  insertTreeEdges,
+  applyTreeWindow,
   type PublishedTreeWindow,
   type TreeWindowPlan,
 } from './retained-tree-rows'
@@ -910,17 +910,29 @@ export class DesktopPluginUiController {
           ? describeTreeWindow(output, virtualListMaximumWindowItems)
           : undefined
       const previous = mount.publishedTreeWindow
-      const plan =
+      let plan: TreeWindowPlan | undefined
+      if (
         canRetain &&
         previous &&
         treeWindow &&
-        requestedScroll?.requested?.viewport.userInitiated &&
         requestedScroll === mount.virtualScrollRequest &&
-        previous.selectionRevision === renderState.selectionRevision &&
         !mount.virtualPointerActive &&
         !mount.body.contains(focused)
-          ? planTreeWindow(previous, treeWindow)
-          : undefined
+      ) {
+        if (
+          requestedScroll?.requested?.viewport.userInitiated &&
+          previous.selectionRevision === renderState.selectionRevision
+        ) {
+          plan = planTreeWindow(previous, treeWindow, 'scroll')
+        } else if (
+          !requestedScroll &&
+          treeWindow.tree.attributes?.['data-virtual-follow-active'] === 'true' &&
+          Number.isSafeInteger(renderState.selectionRevision) &&
+          renderState.selectionRevision === this.renderState().selectionRevision
+        ) {
+          plan = planTreeWindow(previous, treeWindow, 'follow')
+        }
+      }
       const render = (value: ControlledRendererOutput) =>
         createControlledRendererNodes(this.root.ownerDocument, uiKey(mount.contribution), value)
       let nodes = toolbarNodes ?? render(plan?.output ?? output)
@@ -929,7 +941,7 @@ export class DesktopPluginUiController {
       let retained =
         canRetain && nodes.length === 1 && refreshVirtualTree(mount.body, nodes[0]!, plan)
       if (plan && !retained) {
-        // The detached edges are never a complete fallback for an incompatible shell.
+        // A partial render cannot replace an incompatible shell.
         nodes = render(output)
         retained = nodes.length === 1 && refreshVirtualTree(mount.body, nodes[0]!)
       }
@@ -1267,14 +1279,14 @@ export class DesktopPluginUiController {
 
     // The live scroller already has passive input listeners and may be ahead
     // of the latest scroll event. Writing a saved offset would drop that input.
-    if (retained) return true
+    if (retained && !metadata.followActive) return true
     if (metadata.followActive && metadata.active >= 0 && list.clientHeight > 0) {
       const maximumScrollTop = Math.max(0, metadata.total * metadata.itemHeight - list.clientHeight)
       list.scrollTop = Math.min(
         maximumScrollTop,
         Math.max(0, (metadata.active + 0.5) * metadata.itemHeight - list.clientHeight / 2),
       )
-    } else if (mount.virtualScrollTop !== undefined) {
+    } else if (!retained && mount.virtualScrollTop !== undefined) {
       list.scrollTop = mount.virtualScrollTop
     }
     if (
@@ -1286,6 +1298,7 @@ export class DesktopPluginUiController {
       mount.virtualAdjustmentRevision = metadata.revision
     }
     mount.virtualScrollTop = list.scrollTop
+    if (retained) return true
 
     list.addEventListener(
       'pointerdown',
@@ -1899,8 +1912,8 @@ function addVirtualSpacers(list: HTMLElement, metadata: VirtualListMetadata): vo
   list.append(after)
 }
 
-// The live tree owns the compositor's wheel target. Siblings and all rows
-// outside a proven overlap come from the controlled renderer.
+// Siblings and changed rows come from the controlled renderer. Preserve the
+// wheel target when scrolling, and allow explicit follow on an unchanged range.
 function refreshVirtualTree(body: HTMLElement, incoming: Node, plan?: TreeWindowPlan): boolean {
   const previous = body.firstElementChild
   if (
@@ -1938,9 +1951,9 @@ function refreshVirtualTree(body: HTMLElement, incoming: Node, plan?: TreeWindow
     current.itemHeight !== metadata.itemHeight ||
     (plan &&
       (live !== plan.list ||
-        current.active !== metadata.active ||
-        next.childNodes.length !== plan.edgeCount)) ||
-    metadata.followActive ||
+        (plan.reason === 'scroll' && current.active !== metadata.active) ||
+        next.childNodes.length !== plan.freshCount)) ||
+    metadata.followActive !== (plan?.reason === 'follow') ||
     metadata.scrollAdjust !== 0
   )
     return false
@@ -1958,11 +1971,11 @@ function refreshVirtualTree(body: HTMLElement, incoming: Node, plan?: TreeWindow
       if (child !== live) child.replaceWith(newChildren[index]!)
     })
   }
-  addVirtualSpacers(next, metadata)
+  if (plan?.reason !== 'follow') addVirtualSpacers(next, metadata)
   for (const name of live.getAttributeNames())
     if (!next.hasAttribute(name)) live.removeAttribute(name)
   for (const attr of Array.from(next.attributes)) live.setAttribute(attr.name, attr.value)
-  if (plan) insertTreeEdges(plan, next)
+  if (plan) applyTreeWindow(plan, next)
   else live.replaceChildren(...Array.from(next.childNodes))
   return true
 }

@@ -38,12 +38,17 @@ export function decorateControlledTrees(
       items.find((item) => item.getAttribute('aria-current') === 'location') ??
       items[0]!
     const remember = (item: HTMLButtonElement) => {
-      for (const candidate of items) candidate.tabIndex = candidate === item ? 0 : -1
+      for (const candidate of items) {
+        const index = candidate === item ? 0 : -1
+        if (candidate.getAttribute('tabindex') !== String(index)) candidate.tabIndex = index
+      }
       focus.set(key, { label: item.getAttribute('aria-label') ?? '', index: items.indexOf(item) })
     }
     remember(chosen)
     for (const item of items) {
-      item.style.setProperty('--plugin-tree-depth', String(Math.min(6, level(item) - 1)))
+      const depth = String(Math.min(6, level(item) - 1))
+      if (item.style.getPropertyValue('--plugin-tree-depth') !== depth)
+        item.style.setProperty('--plugin-tree-depth', depth)
     }
     const onFocus = (event: FocusEvent) => {
       if (!(event.target instanceof HTMLButtonElement)) return

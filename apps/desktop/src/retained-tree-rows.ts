@@ -125,61 +125,91 @@ export function publishTreeWindow(
   }
 }
 
-export function planTreeWindow(previous: PublishedTreeWindow, next: WindowRows) {
+export function planTreeWindow(
+  previous: PublishedTreeWindow,
+  next: WindowRows,
+  reason: 'scroll' | 'follow',
+) {
   const { list, nodes, start, keys } = previous
   const end = start + keys.length
   const lo = Math.max(start, next.start)
   const hi = Math.min(end, next.end)
+  const stationary = start === next.start && end === next.end
   if (
     lo >= hi ||
     !retainsTreeRows(list.className) ||
-    (start === next.start && end === next.end) ||
+    stationary !== (reason === 'follow') ||
     list.childNodes.length !== nodes.length ||
     Number(list.dataset.virtualStart) !== start ||
     Number(list.dataset.virtualEnd) !== end ||
     nodes.some((node, i) => node !== list.childNodes[i])
   )
     return
+  const wasActive = Number(list.dataset.virtualActive)
+  const active = Number(next.tree.attributes?.['data-virtual-active'])
+  if (
+    stationary &&
+    (next.tree.attributes?.['data-virtual-follow-active'] !== 'true' ||
+      !Number.isSafeInteger(active) ||
+      active < start ||
+      active >= end ||
+      active === wasActive)
+  )
+    return
+  const changed: ChildNode[] = []
+  const fresh: Output[] = []
   for (let i = lo; i < hi; i++) {
     const row = nodes[1 + i - start]!
     const bound = bindings.get(row)
     const key = keys[i - start]
     if (
       !bound ||
-      key !== next.keys[i - next.start] ||
       row.childNodes.length !== 2 ||
       bound.first !== row.firstChild ||
       bound.last !== row.lastChild ||
       JSON.stringify(bound.source) !== key
     )
       return
+    if (key !== next.keys[i - next.start]) {
+      // Leave every changed command with a freshly validated control. During
+      // a follow only the old and new active ranks may need new rows.
+      if (!stationary || (i !== wasActive && i !== active)) return
+      changed.push(row)
+      fresh.push(next.tree.children![i - next.start]!)
+    }
   }
 
-  // Construct only the new edges. Keep the intersection in the live tree,
-  // including while the controlled renderer creates and validates the siblings.
+  // The controlled renderer still validates the shell and every new row.
   const rows = next.tree.children!
   const prefix = lo - next.start
-  const edges = [...rows.slice(0, prefix), ...rows.slice(hi - next.start)]
+  if (!stationary) fresh.push(...rows.slice(0, prefix), ...rows.slice(hi - next.start))
   const children = next.children.map((child) =>
-    child === next.tree ? { ...next.tree, children: edges } : child,
+    child === next.tree ? { ...next.tree, children: fresh } : child,
   )
   return {
     output: { ...next.output, children },
     list,
+    reason,
+    changed,
     first: nodes[1 + lo - start]!,
     last: nodes[hi - start]!,
     prefix,
-    edgeCount: edges.length,
+    freshCount: fresh.length,
   }
 }
 
 export type TreeWindowPlan = NonNullable<ReturnType<typeof planTreeWindow>>
 
-export function insertTreeEdges(plan: TreeWindowPlan, incoming: HTMLElement): void {
+export function applyTreeWindow(plan: TreeWindowPlan, incoming: HTMLElement): void {
   const { list, first, last, prefix } = plan
+  const nodes = Array.from(incoming.childNodes)
+  if (plan.reason === 'follow') {
+    // Existing spacers already represent this exact range.
+    plan.changed.forEach((row, i) => row.replaceWith(nodes[i]!))
+    return
+  }
   // The new spacers travel with their respective edges. Never detach a kept
   // row, even briefly, or write a previously sampled scrollTop.
-  const nodes = Array.from(incoming.childNodes)
   while (list.firstChild !== first) list.firstChild!.remove()
   while (list.lastChild !== last) list.lastChild!.remove()
   list.prepend(...nodes.slice(0, prefix + 1))

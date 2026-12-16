@@ -111,9 +111,11 @@ plugin may use to inspect the DOM: `plugin-list-panel`, `plugin-list-item`,
 Tree views can use `plugin-tree-row`, `plugin-tree-toggle`, and
 `plugin-tree-toolbar`, with the same level and active classes.
 A document sidebar with a two-control virtual tree can opt into
-`plugin-tree-retain-rows-v1` on the list. This permits a host to retain overlapping
-rows during scrolling within one plugin execution and document version when the
-entire row output, including command inputs, matches at the same visible rank.
+`plugin-tree-retain-rows-v1` on the list. Within one plugin execution and
+document version, the host may retain unchanged rows during scrolling or when
+following the active item in the same range. The entire output of each retained
+row, including command inputs, must match at the same visible rank. Changed rows
+receive new controls and command bindings.
 Supply exactly one version of this hint. Hosts that do not recognize it can
 rebuild every row. Commands must work with either rendering strategy.
 The host owns their theme/zoom adaptation. `data-host-icon` accepts the documented
