@@ -24,7 +24,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 fs2 = "0.4.3"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+base64 = "0.22"
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 tauri-plugin-updater = "=2.10.1"
 tokio = { version = "1", features = ["sync", "macros", "rt", "time"] }
 semver = "1"
@@ -43,7 +45,6 @@ windows = { version = "=0.61.3", features = ["Win32_System_Com", "Win32_UI_Shell
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-base64 = "0.22"
 minisign-verify = "0.2.5"
 rustix = { version = "1.1", features = ["fs"] }
 gtk = "=0.18.2"
@@ -53,7 +54,6 @@ javascriptcore-rs = "=1.1.2"
 
 [dev-dependencies]
 tauri = { version = "2.9.5", features = ["test"] }
-base64 = "0.22"
 
 [patch.crates-io]
 tauri-plugin-updater = { path = "../../../vendor/tauri-plugin-updater" }

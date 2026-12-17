@@ -4,6 +4,7 @@
 //! Windows flushes each written file and revalidates pinned directory handles;
 //! it does not promise POSIX directory-metadata fsync or arbitrary power-loss
 //! durability. All file flush errors are propagated, never ignored.
+use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,6 +17,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
+pub(crate) mod folders;
+pub(crate) use folders::restore_image_folders;
+use folders::{authorized_directory, authorized_file, FolderGrant};
+pub(crate) mod network;
+mod vector;
 use tauri_plugin_dialog::DialogExt;
 
 type Result<T> = std::result::Result<T, String>;
@@ -32,11 +38,14 @@ fn token(kind: &str) -> Result<String> {
     crate::workspace::id(kind)
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum ResourcePolicy {
+    Document,
     Assets,
     DocumentAssets,
+    Custom(String),
+    Folder(String),
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -99,7 +108,7 @@ pub(crate) struct ResourceSource {
     pub size_bytes: usize,
 }
 struct Source {
-    document: Arc<Document>,
+    document: Option<Arc<Document>>,
     document_id: String,
     image: ClipboardImage,
     created: Instant,
@@ -119,7 +128,7 @@ struct StagedFile {
 }
 struct Transaction {
     document_id: String,
-    destination: Arc<Document>,
+    destination: Option<Arc<Document>>,
     files: Vec<StagedFile>,
     relocation: bool,
 }
@@ -129,6 +138,7 @@ struct Registry {
     targets: HashMap<String, Destination>,
     transactions: HashMap<String, Transaction>,
     sources: HashMap<String, Source>,
+    folders: HashMap<String, FolderGrant>,
 }
 fn registry() -> &'static Mutex<Registry> {
     static STORE: OnceLock<Mutex<Registry>> = OnceLock::new();
@@ -327,7 +337,10 @@ pub(crate) fn document_write_committed(document_id: &str, path: &Path) {
     for transaction in store.transactions.values_mut() {
         if transaction.relocation
             && transaction.document_id == document_id
-            && transaction.destination.path == path
+            && transaction
+                .destination
+                .as_ref()
+                .is_some_and(|doc| doc.path == path)
         {
             for file in &mut transaction.files {
                 file.accepted = true;
@@ -346,8 +359,21 @@ fn current_document(document_id: &str) -> Result<Arc<Document>> {
     value.parent.verify()?;
     Ok(value)
 }
+fn descend(base: &Arc<Directory>, path: &str, create: bool) -> Result<Arc<Directory>> {
+    if path.is_empty() {
+        base.verify()?;
+        return Ok(base.clone());
+    }
+    let mut directory = base.clone();
+    for component in path.split('/') {
+        directory = directory.directory(component, create)?;
+    }
+    Ok(directory)
+}
+
 fn policy_directory(document: &Document, policy: ResourcePolicy) -> Result<String> {
-    let name = match policy {
+    let directory = match policy {
+        ResourcePolicy::Document => return Ok(String::new()),
         ResourcePolicy::Assets => "assets".into(),
         ResourcePolicy::DocumentAssets => format!(
             "{}.assets",
@@ -357,20 +383,42 @@ fn policy_directory(document: &Document, policy: ResourcePolicy) -> Result<Strin
                 .and_then(|s| s.to_str())
                 .ok_or("Invalid document name")?
         ),
+        ResourcePolicy::Custom(path) => {
+            if path.is_empty() || path.split('/').count() > 12 {
+                return Err("Invalid relative image folder".into());
+            }
+            path
+        }
+        ResourcePolicy::Folder(_) => return Err("External folder requires a separate grant".into()),
     };
-    valid_component(&name)?;
-    Ok(name)
+    let mut segments = Vec::new();
+    for part in directory.split('/') {
+        valid_component(part)?;
+        if part.contains(['<', '>', '"', '|', '?', '*']) {
+            return Err("Invalid relative image folder".into());
+        }
+        segments.push(encode_segment(part));
+    }
+    if segments.join("/").len() > 1900 {
+        return Err("Image folder name is too long".into());
+    }
+    Ok(directory)
 }
 fn validate_image(bytes: &[u8]) -> Result<(ImageMetadata, &'static str)> {
     if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
         return Err("Image exceeds the 16 MiB limit".into());
+    }
+    if vector::candidate(bytes) {
+        return Ok((vector::metadata(bytes)?, "svg"));
     }
     let format = image::guess_format(bytes).map_err(error)?;
     let (mime_type, extension) = match format {
         ImageFormat::Png => ("image/png", "png"),
         ImageFormat::Jpeg => ("image/jpeg", "jpg"),
         ImageFormat::WebP => ("image/webp", "webp"),
-        _ => return Err("Only local PNG, JPEG and WebP images are supported".into()),
+        ImageFormat::Gif => ("image/gif", "gif"),
+        ImageFormat::Bmp => ("image/bmp", "bmp"),
+        _ => return Err("Only PNG, JPEG, WebP, GIF and BMP images are supported".into()),
     };
     let mut limits = Limits::default();
     limits.max_image_width = Some(16384);
@@ -436,7 +484,11 @@ fn managed_parts(url: &str) -> Result<(String, String)> {
             let hex = url
                 .get(index + 1..index + 3)
                 .ok_or("Invalid image URL escape")?;
-            decoded.push(u8::from_str_radix(hex, 16).map_err(error)?);
+            let byte = u8::from_str_radix(hex, 16).map_err(error)?;
+            if byte == b'/' || byte == b'\\' {
+                return Err("Encoded separator in image URL".into());
+            }
+            decoded.push(byte);
             index += 3;
         } else {
             decoded.push(bytes[index]);
@@ -445,19 +497,26 @@ fn managed_parts(url: &str) -> Result<(String, String)> {
     }
     let decoded = String::from_utf8(decoded).map_err(error)?;
     let decoded = decoded.strip_prefix("./").unwrap_or(&decoded);
-    let mut parts = decoded.split('/');
-    let directory = parts.next().ok_or("Missing image directory")?;
-    let name = parts.next().ok_or("Missing image filename")?;
-    if parts.next().is_some()
-        || !(directory == "assets" || (directory.ends_with(".assets") && directory.len() > 7))
-    {
-        return Err(
-            "Unsupported image URL; only assets or document.assets directories are managed".into(),
-        );
+    let mut parts: Vec<_> = decoded.split('/').collect();
+    if parts.len() > 13 {
+        return Err("Image URL is too deep".into());
     }
-    valid_component(directory)?;
-    valid_component(name)?;
-    Ok((directory.into(), name.into()))
+    for component in &parts {
+        valid_component(component)?;
+    }
+    let name = parts.pop().ok_or("Invalid image name")?;
+    let extension = name
+        .rsplit_once('.')
+        .ok_or("Missing image extension")?
+        .1
+        .to_ascii_lowercase();
+    if !matches!(
+        extension.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg"
+    ) {
+        return Err("Unsupported local image extension".into());
+    }
+    Ok((parts.join("/"), name.into()))
 }
 fn write_staged(
     directory: Arc<Directory>,
@@ -585,7 +644,7 @@ fn store_transaction(transaction: Transaction) -> Result<PreparedResources> {
 }
 fn stage_images(
     document_id: &str,
-    expected: Arc<Document>,
+    expected: Option<Arc<Document>>,
     policy: ResourcePolicy,
     images: Vec<ClipboardImage>,
 ) -> Result<PreparedResources> {
@@ -595,24 +654,45 @@ fn stage_images(
     {
         return Err("Image batch exceeds 16 images or 64 MiB".into());
     }
-    let current = current_document(document_id)?;
-    if current.path != expected.path {
-        return Err("Document changed while choosing images".into());
-    }
     let validated = images
         .iter()
         .map(|image| validate_image(&image.data))
         .collect::<Result<Vec<_>>>()?;
-    let directory_name = policy_directory(&expected, policy)?;
-    let directory = expected.parent.directory(&directory_name, true)?;
+    let (directory, prefix) = match policy {
+        ResourcePolicy::Folder(handle) => {
+            let folder = authorized_directory(&handle)?;
+            let prefix = reqwest::Url::from_directory_path(&folder.path)
+                .map_err(|_| "Invalid image folder URL")?
+                .to_string();
+            (folder, prefix.replace('(', "%28").replace(')', "%29"))
+        }
+        policy => {
+            let document = expected
+                .as_ref()
+                .ok_or("Save the document before selecting a relative folder")?;
+            if current_document(document_id)?.path != document.path {
+                return Err("Document changed while choosing images".into());
+            }
+            let path = policy_directory(document, policy)?;
+            let directory = descend(&document.parent, &path, true)?;
+            let prefix = if path.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "{}/",
+                    path.split('/')
+                        .map(encode_segment)
+                        .collect::<Vec<_>>()
+                        .join("/")
+                )
+            };
+            (directory, prefix)
+        }
+    };
     let mut files = Vec::new();
     for (input, (image, extension)) in images.into_iter().zip(validated) {
         let name = format!("{}.{}", token("image")?, extension);
-        let relative = format!(
-            "{}/{}",
-            encode_segment(&directory_name),
-            encode_segment(&name)
-        );
+        let relative = format!("{prefix}{}", encode_segment(&name));
         match write_staged(
             directory.clone(),
             name,
@@ -641,13 +721,14 @@ fn stage_images(
 
 fn grant_source(
     document_id: String,
-    expected: Arc<Document>,
+    expected: Option<Arc<Document>>,
     input: ClipboardImage,
 ) -> Result<ResourceSource> {
     let (metadata, _) = validate_image(&input.data)?;
-    let current = current_document(&document_id)?;
-    if current.path != expected.path {
-        return Err("Document changed while acquiring image".into());
+    if let Some(document) = &expected {
+        if current_document(&document_id)?.path != document.path {
+            return Err("Document changed while acquiring image".into());
+        }
     }
     let id = token("resource-source")?;
     let public = ResourceSource {
@@ -698,43 +779,77 @@ fn grant_source(
 pub(crate) async fn resources_choose_image(
     app: AppHandle,
     document_id: String,
-) -> Result<Option<ResourceSource>> {
-    let expected = current_document(&document_id)?;
+    detached: bool,
+) -> Result<Vec<ResourceSource>> {
+    let expected = (!detached)
+        .then(|| current_document(&document_id))
+        .transpose()?;
     let (send, receive) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
-        .add_filter("Local images", &["png", "jpg", "jpeg", "webp"])
-        .pick_file(move |file| {
-            let _ = send.send(file);
+        .add_filter(
+            "Images",
+            &["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg"],
+        )
+        .pick_files(move |files| {
+            let _ = send.send(files);
         });
-    let Some(selected) = receive.await.map_err(error)? else {
-        return Ok(None);
-    };
-    let path = selected.into_path().map_err(error)?;
-    let parent = Directory::open(path.parent().ok_or("Missing image directory")?)?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or("Invalid image name")?;
-    let data = read_bounded(parent.child(name, false)?)?;
-    grant_source(
-        document_id,
-        expected,
-        ClipboardImage {
-            name: name.into(),
-            data,
-        },
-    )
-    .map(Some)
+    let files = receive.await.map_err(error)?.unwrap_or_default();
+    if files.len() > 8 {
+        return Err("Choose at most 8 images".into());
+    }
+    let mut grants = Vec::new();
+    let result = (|| {
+        for file in files {
+            let path = file.into_path().map_err(error)?;
+            let parent = Directory::open(path.parent().ok_or("Missing image directory")?)?;
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("Invalid image name")?;
+            let data = read_bounded(parent.child(name, false)?)?;
+            grants.push(grant_source(
+                document_id.clone(),
+                expected.clone(),
+                ClipboardImage {
+                    name: name.into(),
+                    data,
+                },
+            )?);
+        }
+        Ok(())
+    })();
+    if let Err(failure) = result {
+        for grant in grants {
+            resources_release_source(grant.id)?;
+        }
+        return Err(failure);
+    }
+    Ok(grants)
 }
 #[tauri::command]
 pub(crate) fn resources_grant_clipboard(
     document_id: String,
     name: String,
     data: Vec<u8>,
+    detached: bool,
 ) -> Result<ResourceSource> {
-    let document = current_document(&document_id)?;
+    let document = (!detached)
+        .then(|| current_document(&document_id))
+        .transpose()?;
     grant_source(document_id, document, ClipboardImage { name, data })
+}
+fn take_source(document_id: &str, source_id: &str) -> Result<Source> {
+    let source = registry()
+        .lock()
+        .map_err(error)?
+        .sources
+        .remove(source_id)
+        .ok_or("Unknown or consumed image source")?;
+    if source.document_id != document_id || source.created.elapsed() >= Duration::from_secs(120) {
+        return Err("Image source expired or belongs to another document".into());
+    }
+    Ok(source)
 }
 #[tauri::command]
 pub(crate) fn resources_stage_image(
@@ -742,16 +857,27 @@ pub(crate) fn resources_stage_image(
     source_id: String,
     policy: ResourcePolicy,
 ) -> Result<PreparedResources> {
-    let source = registry()
-        .lock()
-        .map_err(error)?
-        .sources
-        .remove(&source_id)
-        .ok_or("Unknown or consumed image source")?;
-    if source.document_id != document_id || source.created.elapsed() >= Duration::from_secs(120) {
-        return Err("Image source expired or belongs to another document".into());
-    }
+    let source = take_source(&document_id, &source_id)?;
     stage_images(&document_id, source.document, policy, vec![source.image])
+}
+#[tauri::command]
+pub(crate) fn resources_embed_image(
+    document_id: String,
+    source_id: String,
+) -> Result<PreparedAsset> {
+    let source = take_source(&document_id, &source_id)?;
+    let (image, _) = validate_image(&source.image.data)?;
+    let relative_path = format!(
+        "data:{};base64,{}",
+        image.mime_type,
+        STANDARD.encode(source.image.data)
+    );
+    Ok(PreparedAsset {
+        id: token("asset")?,
+        relative_path,
+        image,
+        original_name: source.image.name,
+    })
 }
 #[tauri::command]
 pub(crate) fn resources_release_source(source_id: String) -> Result<bool> {
@@ -764,13 +890,19 @@ pub(crate) fn resources_validate_assets(
     document_id: String,
     asset_ids: Vec<String>,
 ) -> Result<bool> {
-    let current = current_document(&document_id)?;
     let store = registry().lock().map_err(error)?;
     let transaction = store
         .transactions
         .get(&transaction_id)
         .ok_or("Unknown resource transaction")?;
-    if transaction.document_id != document_id || transaction.destination.path != current.path {
+    if transaction.document_id != document_id
+        || transaction.destination.as_ref().is_some_and(|doc| {
+            !store
+                .documents
+                .get(&document_id)
+                .is_some_and(|current| current.path == doc.path)
+        })
+    {
         return Err("Resource document changed before insertion".into());
     }
     for id in asset_ids {
@@ -828,21 +960,48 @@ pub(crate) fn resources_abort(transaction_id: String) -> Result<bool> {
     cleanup(&transaction.files)?;
     Ok(true)
 }
+pub(crate) fn resolve_bitmap(data: Vec<u8>) -> Result<ResolvedImage> {
+    if vector::candidate(&data) {
+        return vector::rasterize(&data);
+    }
+    let (image, _) = validate_image(&data)?;
+    Ok(ResolvedImage { data, image })
+}
+
 #[tauri::command]
 pub(crate) fn resources_resolve_image(
     document_id: String,
     relative_url: String,
 ) -> Result<ResolvedImage> {
-    let current = current_document(&document_id)?;
-    let (directory, name) = managed_parts(&relative_url)?;
-    let data = read_bounded(
-        current
-            .parent
-            .directory(&directory, false)?
-            .child(&name, false)?,
-    )?;
-    let (image, _) = validate_image(&data)?;
-    Ok(ResolvedImage { data, image })
+    if relative_url
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
+        let (header, encoded) = relative_url.split_once(',').ok_or("Invalid inline image")?;
+        if header.len() > 32 || encoded.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+            return Err("Inline image exceeds the size limit".into());
+        }
+        let data = STANDARD.decode(encoded).map_err(error)?;
+        if vector::candidate(&data) {
+            if !header.eq_ignore_ascii_case("data:image/svg+xml;base64") {
+                return Err("Inline vector type mismatch".into());
+            }
+            return vector::rasterize(&data);
+        }
+        let (image, _) = validate_image(&data)?;
+        if !header.eq_ignore_ascii_case(&format!("data:{};base64", image.mime_type)) {
+            return Err("Inline image type does not match its content".into());
+        }
+        return Ok(ResolvedImage { data, image });
+    }
+    let file = if relative_url.starts_with("file:///") {
+        authorized_file(&relative_url)?
+    } else {
+        let current = current_document(&document_id)?;
+        let (directory, name) = managed_parts(&relative_url)?;
+        descend(&current.parent, &directory, false)?.child(&name, false)?
+    };
+    resolve_bitmap(read_bounded(file)?)
 }
 #[tauri::command]
 pub(crate) async fn resources_choose_save_target(
@@ -915,7 +1074,7 @@ pub(crate) fn resources_prepare_relocation(
     let files = copy_managed_resources(source.as_deref(), &destination, relative_urls, |_| Ok(()))?;
     let prepared = store_transaction(Transaction {
         document_id,
-        destination,
+        destination: Some(destination),
         files,
         relocation: true,
     })?;
@@ -944,20 +1103,15 @@ fn copy_managed_resources(
             if !seen.insert((directory_name.clone(), name.clone())) {
                 continue;
             }
-            let data = read_bounded(
-                source
-                    .ok_or("Unregistered source document")?
-                    .parent
-                    .directory(&directory_name, false)?
-                    .child(&name, false)?,
-            )?;
+            let parent = &source.ok_or("Unregistered source document")?.parent;
+            let data = read_bounded(descend(parent, &directory_name, false)?.child(&name, false)?)?;
             total += data.len();
             if total > MAX_BATCH_BYTES {
                 return Err("Resource relocation exceeds 64 MiB".into());
             }
             let (image, _) = validate_image(&data)?;
             admit(data.len())?;
-            let directory = destination.parent.directory(&directory_name, true)?;
+            let directory = descend(&destination.parent, &directory_name, true)?;
             files.push(write_staged(
                 directory,
                 name.clone(),
@@ -1074,7 +1228,11 @@ pub(crate) fn resources_commit_relocation(transaction_id: String) -> Result<bool
         .documents
         .get(&transaction.document_id)
         .ok_or("Document is no longer registered")?;
-    if current.path != transaction.destination.path {
+    if !transaction
+        .destination
+        .as_ref()
+        .is_some_and(|doc| doc.path == current.path)
+    {
         return Err("Save has not committed to the authorized destination".into());
     }
     store.transactions.remove(&transaction_id);
@@ -1222,7 +1380,7 @@ mod tests {
         fn stage(&self, bytes: Vec<u8>, policy: ResourcePolicy) -> PreparedResources {
             stage_images(
                 &self.id,
-                self.document.clone(),
+                Some(self.document.clone()),
                 policy,
                 vec![ClipboardImage {
                     name: "照片.png".into(),
@@ -1315,11 +1473,13 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn accepts_three_decodable_formats_and_rejects_forged_truncated_and_oversize_images() {
+    fn accepts_five_decodable_formats_and_rejects_forged_truncated_and_oversize_images() {
         for (format, mime) in [
             (ImageFormat::Png, "image/png"),
             (ImageFormat::Jpeg, "image/jpeg"),
             (ImageFormat::WebP, "image/webp"),
+            (ImageFormat::Gif, "image/gif"),
+            (ImageFormat::Bmp, "image/bmp"),
         ] {
             let bytes = image_bytes(format, 1);
             let (metadata, _) = validate_image(&bytes).unwrap();
@@ -1364,7 +1524,7 @@ mod tests {
         let fixture = Fixture::new();
         let source = grant_source(
             fixture.id.clone(),
-            fixture.document.clone(),
+            Some(fixture.document.clone()),
             ClipboardImage {
                 name: "looks-like-png.png".into(),
                 data: image_bytes(ImageFormat::WebP, 3),
@@ -1384,7 +1544,7 @@ mod tests {
         let other = Fixture::new();
         let source = grant_source(
             fixture.id.clone(),
-            fixture.document.clone(),
+            Some(fixture.document.clone()),
             ClipboardImage {
                 name: "one.png".into(),
                 data: image_bytes(ImageFormat::Png, 1),
@@ -1406,6 +1566,96 @@ mod tests {
         .is_err());
     }
     #[test]
+    fn inline_image_roundtrip_does_not_require_a_path_or_write_a_file() {
+        let id = token("untitled").unwrap();
+        for format in [
+            ImageFormat::Png,
+            ImageFormat::Jpeg,
+            ImageFormat::WebP,
+            ImageFormat::Gif,
+            ImageFormat::Bmp,
+        ] {
+            let bytes = image_bytes(format, 3);
+            let source =
+                resources_grant_clipboard(id.clone(), "image.jpg".into(), bytes.clone(), true)
+                    .unwrap();
+            let asset = resources_embed_image(id.clone(), source.id.clone()).unwrap();
+            assert!(asset
+                .relative_path
+                .starts_with(&format!("data:{};base64,", source.mime_type)));
+            assert!(resources_embed_image(id.clone(), source.id).is_err());
+            let decoded = resources_resolve_image(id.clone(), asset.relative_path.clone()).unwrap();
+            assert_eq!(decoded.data, bytes);
+            assert_eq!(decoded.image.mime_type, source.mime_type);
+            let wrong = asset
+                .relative_path
+                .replace(source.mime_type, "image/svg+xml");
+            assert!(resources_resolve_image(id.clone(), wrong).is_err());
+        }
+        let source = resources_grant_clipboard(
+            id.clone(),
+            "image.png".into(),
+            image_bytes(ImageFormat::Png, 1),
+            true,
+        )
+        .unwrap();
+        assert!(resources_stage_image(id, source.id, ResourcePolicy::Document).is_err());
+    }
+
+    #[test]
+    fn local_images_next_to_document_and_nested_in_custom_folders_relocate_together() {
+        let fixture = Fixture::new();
+        let png = image_bytes(ImageFormat::Png, 8);
+        let local = fixture.stage(png.clone(), ResourcePolicy::Document);
+        let nested = fixture.stage(
+            png.clone(),
+            ResourcePolicy::Custom("notes (new)/图 片".into()),
+        );
+        let a = local.assets[0].relative_path.clone();
+        let b = nested.assets[0].relative_path.clone();
+        assert!(!a.contains('/'));
+        assert!(b.starts_with("notes%20%28new%29/%E5%9B%BE%20%E7%89%87/"));
+        for prepared in [local, nested] {
+            resources_accept(prepared.id, vec![prepared.assets[0].id.clone()]).unwrap();
+        }
+        let dir = fixture.root.join("new");
+        fs::create_dir(&dir).unwrap();
+        let destination = document(&dir.join("copy.md"), false).unwrap();
+        let files = copy_managed_resources(
+            Some(&fixture.document),
+            &destination,
+            vec![a.clone(), format!("./{a}"), b.clone()],
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(files.len(), 2);
+        for url in [format!("./{a}"), b] {
+            let img = resources_resolve_image(fixture.id.clone(), url.clone()).unwrap();
+            assert_eq!(img.data, png);
+            let (folder, name) = managed_parts(&url).unwrap();
+            assert_eq!(fs::read(dir.join(folder).join(name)).unwrap(), png);
+        }
+        cleanup(&files).unwrap();
+        assert!(!dir.join(&a).exists());
+        assert!(fixture.root.join(&a).is_file());
+        for path in [
+            "dir%2fsecret.png",
+            "dir/%2e%2e/x.png",
+            "../x.png",
+            "x.png:stream",
+            "bad/file.xml",
+            "/tmp/a.png",
+        ] {
+            assert!(managed_parts(path).is_err(), "{path}");
+        }
+        for path in ["", "./a", "../dir", "/tmp", "a//b", "C:\\images", "one/.."] {
+            assert!(
+                policy_directory(&fixture.document, ResourcePolicy::Custom(path.into())).is_err()
+            );
+        }
+    }
+
+    #[test]
     fn simultaneous_identical_imports_have_distinct_exclusive_files() {
         let fixture = Fixture::new();
         let a_id = fixture.id.clone();
@@ -1415,7 +1665,7 @@ mod tests {
         let a = std::thread::spawn(move || {
             stage_images(
                 &a_id,
-                a_doc,
+                Some(a_doc),
                 ResourcePolicy::Assets,
                 vec![ClipboardImage {
                     name: "same.png".into(),
@@ -1427,7 +1677,7 @@ mod tests {
         let b = std::thread::spawn(move || {
             stage_images(
                 &b_id,
-                b_doc,
+                Some(b_doc),
                 ResourcePolicy::Assets,
                 vec![ClipboardImage {
                     name: "same.png".into(),
@@ -1626,7 +1876,7 @@ mod tests {
         symlink(&outside.root, fixture.root.join("assets")).unwrap();
         assert!(stage_images(
             &fixture.id,
-            fixture.document.clone(),
+            Some(fixture.document.clone()),
             ResourcePolicy::Assets,
             vec![ClipboardImage {
                 name: "a.png".into(),

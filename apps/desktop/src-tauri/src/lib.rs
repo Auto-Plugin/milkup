@@ -1099,6 +1099,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             startup_timing::mark("setup-enter");
+            resources::restore_image_folders(app.handle());
             #[cfg(windows)]
             {
                 let registry = app
@@ -1163,6 +1164,7 @@ pub fn run() {
             workspace::workspace_release_root,
             workspace::workspace_release_scope,
             workspace::workspace_prepare_open,
+            workspace::workspace_read_image,
             workspace::workspace_read_file,
             workspace::workspace_open_large_file,
             workspace::workspace_validate_open,
@@ -1190,6 +1192,11 @@ pub fn run() {
             save_markdown_file,
             resources::resources_read_document_chunk,
             resources::resources_choose_image,
+            resources::folders::resources_choose_image_folder,
+            resources::folders::resources_forget_image_folders,
+            resources::resources_embed_image,
+            resources::network::resources_upload_image,
+            resources::network::resources_fetch_image,
             resources::resources_grant_clipboard,
             resources::resources_stage_image,
             resources::resources_validate_assets,

@@ -297,12 +297,24 @@ fn relative_components(relative: &str) -> Result<Vec<&str>> {
     Ok(parts)
 }
 fn supported(path: &Path) -> bool {
+    workspace_image(path)
+        || path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|extension| {
+                matches!(
+                    extension.to_ascii_lowercase().as_str(),
+                    "md" | "markdown" | "mdown" | "mkd"
+                )
+            })
+}
+fn workspace_image(path: &Path) -> bool {
     path.extension()
         .and_then(|value| value.to_str())
         .is_some_and(|extension| {
             matches!(
                 extension.to_ascii_lowercase().as_str(),
-                "md" | "markdown" | "mdown" | "mkd"
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg"
             )
         })
 }
@@ -962,7 +974,7 @@ impl WorkspaceRegistry {
         }
         Ok(())
     }
-    fn prepare(&self, scope_id: &str, file_id: &str) -> Result<PreparedOpen> {
+    fn file_entry(&self, scope_id: &str, file_id: &str) -> Result<(Arc<Root>, EntryRecord)> {
         let roots: Vec<_> = self
             .0
             .lock()
@@ -984,6 +996,42 @@ impl WorkspaceRegistry {
         let (root, entry) = found.ok_or("Unknown or stale workspace file")?;
         if entry.public.kind != "file" {
             return Err("Workspace entry is not a file".into());
+        }
+        Ok((root, entry))
+    }
+    fn image_request(
+        &self,
+        scope_id: &str,
+        anchor_id: &str,
+        file_id: &str,
+    ) -> Result<WorkspaceImageRequest> {
+        let (root, anchor) = self.file_entry(scope_id, anchor_id)?;
+        let entry = root
+            .entries
+            .lock()
+            .map_err(err)?
+            .get(file_id)
+            .cloned()
+            .ok_or("Unknown workspace image")?;
+        let origin = Path::new(&anchor.public.relative_path);
+        let target = Path::new(&entry.public.relative_path);
+        if entry.public.kind != "file"
+            || !workspace_image(origin)
+            || !workspace_image(target)
+            || origin.parent() != target.parent()
+        {
+            return Err("Workspace gallery requires images from the same directory".into());
+        }
+        Ok(WorkspaceImageRequest {
+            root,
+            anchor,
+            entry,
+        })
+    }
+    fn prepare(&self, scope_id: &str, file_id: &str) -> Result<PreparedOpen> {
+        let (root, entry) = self.file_entry(scope_id, file_id)?;
+        if workspace_image(Path::new(&entry.public.relative_path)) {
+            return Err("Workspace images cannot be opened as documents".into());
         }
         let checked = root.validate(&entry)?;
         let metadata = checked.file.metadata().map_err(err)?;
@@ -1056,6 +1104,40 @@ impl WorkspaceRegistry {
         } else {
             document.into_iter().collect()
         })
+    }
+}
+struct WorkspaceImageRequest {
+    root: Arc<Root>,
+    anchor: EntryRecord,
+    entry: EntryRecord,
+}
+impl WorkspaceImageRequest {
+    fn read(self) -> Result<super::resources::ResolvedImage> {
+        // The original click and its sibling must still name the same held directory.
+        let origin = self.root.validate(&self.anchor)?;
+        let target = self.root.validate(&self.entry)?;
+        let parent = |entry: &CheckedPath| entry.ancestors.last().map(|(_, stamp)| stamp.identity);
+        if parent(&origin) != parent(&target) {
+            return Err("Workspace image directory changed".into());
+        }
+        let metadata = target.file.metadata().map_err(err)?;
+        if !metadata.is_file() || metadata.len() > ORDINARY_READ_LIMIT {
+            return Err("Workspace image exceeds read budget".into());
+        }
+        let mut bytes = Vec::new();
+        target
+            .file
+            .take(ORDINARY_READ_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(err)?;
+        if bytes.len() as u64 > ORDINARY_READ_LIMIT {
+            return Err("Workspace image exceeds read budget".into());
+        }
+        let image = super::resources::resolve_bitmap(bytes)?;
+        self.root.validate(&self.anchor)?;
+        self.root.validate(&self.entry)?;
+        self.root.ensure_active()?;
+        Ok(image)
     }
 }
 impl OpenLease {
@@ -1396,6 +1478,21 @@ pub(crate) fn workspace_prepare_open(
     (|| registry.prepare(&scope_id, &file_id))().map_err(transport_error)
 }
 #[tauri::command]
+pub(crate) async fn workspace_read_image(
+    registry: State<'_, WorkspaceRegistry>,
+    scope_id: String,
+    anchor_id: String,
+    file_id: String,
+) -> Result<super::resources::ResolvedImage> {
+    let request = registry
+        .image_request(&scope_id, &anchor_id, &file_id)
+        .map_err(transport_error)?;
+    tauri::async_runtime::spawn_blocking(move || request.read())
+        .await
+        .map_err(|_| "[unavailable] Workspace image worker stopped".to_owned())?
+        .map_err(transport_error)
+}
+#[tauri::command]
 pub(crate) async fn workspace_read_file(
     registry: State<'_, WorkspaceRegistry>,
     scope_id: String,
@@ -1500,6 +1597,106 @@ mod tests {
             .resolve(path)
             .unwrap()
             .unwrap()
+    }
+    fn picture(fixture: &Fixture, relative: &str) {
+        let path = fixture.0.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        image::DynamicImage::new_rgb8(2, 3)
+            .save_with_format(path, image::ImageFormat::Png)
+            .unwrap();
+    }
+    #[test]
+    fn gallery_reads_only_granted_sibling_images_without_document_leases() {
+        let fixture = Fixture::new();
+        picture(&fixture, "相册/a.PNG");
+        picture(&fixture, "相册/b.png");
+        picture(&fixture, "other/c.png");
+        fixture.write("相册/file.md", "note");
+        fixture.write("相册/ignored.txt", "ignored");
+        let (registry, scope, root) = fixture.register();
+        let folder = entry(&registry, &scope, &root, "相册");
+        let list = registry
+            .list(&scope, &root.id, Some(&folder.id), None, None)
+            .unwrap();
+        assert_eq!(list.entries.len(), 3);
+        let a = list.entries.iter().find(|f| f.name == "a.PNG").unwrap();
+        let b = list.entries.iter().find(|f| f.name == "b.png").unwrap();
+        let doc = list.entries.iter().find(|f| f.name == "file.md").unwrap();
+        let other = entry(&registry, &scope, &root, "other/c.png");
+        assert_eq!(a.kind, "file");
+        assert!(registry.prepare(&scope, &a.id).is_err());
+        for target in [a, b] {
+            let result = registry
+                .image_request(&scope, &a.id, &target.id)
+                .unwrap()
+                .read()
+                .unwrap();
+            assert_eq!(result.image.mime_type, "image/png");
+            assert_eq!((result.image.width, result.image.height), (2, 3));
+            assert_eq!(
+                result.data,
+                fs::read(fixture.0.join(&target.relative_path)).unwrap()
+            );
+        }
+        for invalid in [&other.id, &folder.id, &doc.id, &other.relative_path] {
+            assert!(registry.image_request(&scope, &a.id, invalid).is_err());
+        }
+        assert!(registry.image_request(&scope, &doc.id, &a.id).is_err());
+        let second = registry.adopt_selected(&scope, &fixture.0).unwrap();
+        let alien = entry(&registry, &scope, &second, "相册/b.png");
+        assert!(registry.image_request(&scope, &a.id, &alien.id).is_err());
+        let foreign = registry.create_scope().unwrap();
+        assert!(registry.image_request(&foreign, &a.id, &b.id).is_err());
+        assert!(registry.0.lock().unwrap()[&scope].opens.is_empty());
+    }
+    #[test]
+    fn gallery_revalidates_both_handles_and_rejects_bad_or_oversized_images() {
+        let fixture = Fixture::new();
+        picture(&fixture, "a.png");
+        picture(&fixture, "b.png");
+        fixture.write("bad.jpg", "plain text");
+        File::create(fixture.0.join("oversized.png"))
+            .unwrap()
+            .set_len(ORDINARY_READ_LIMIT + 1)
+            .unwrap();
+        let (registry, scope, root) = fixture.register();
+        let a = entry(&registry, &scope, &root, "a.png");
+        let b = entry(&registry, &scope, &root, "b.png");
+        for name in ["bad.jpg", "oversized.png"] {
+            let invalid = entry(&registry, &scope, &root, name);
+            assert!(registry
+                .image_request(&scope, &a.id, &invalid.id)
+                .unwrap()
+                .read()
+                .is_err());
+        }
+        let stale_anchor = registry.image_request(&scope, &a.id, &b.id).unwrap();
+        let stale_target = registry.image_request(&scope, &b.id, &a.id).unwrap();
+        fs::rename(fixture.0.join("a.png"), fixture.0.join("old.png")).unwrap();
+        picture(&fixture, "a.png");
+        assert!(stale_anchor.read().is_err());
+        assert!(stale_target.read().is_err());
+        let revoked = registry.image_request(&scope, &b.id, &b.id).unwrap();
+        registry.revoke_root(&scope, &root.id).unwrap();
+        assert!(revoked.read().is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn gallery_never_follows_a_replaced_leaf_or_parent_symlink() {
+        use std::os::unix::fs::symlink;
+        let outside = Fixture::new();
+        picture(&outside, "a.png");
+        let fixture = Fixture::new();
+        picture(&fixture, "album/a.png");
+        let (registry, scope, root) = fixture.register();
+        let file = entry(&registry, &scope, &root, "album/a.png");
+        let request = || registry.image_request(&scope, &file.id, &file.id).unwrap();
+        fs::remove_file(fixture.0.join("album/a.png")).unwrap();
+        symlink(outside.0.join("a.png"), fixture.0.join("album/a.png")).unwrap();
+        assert!(request().read().is_err());
+        fs::rename(fixture.0.join("album"), fixture.0.join("old")).unwrap();
+        symlink(&outside.0, fixture.0.join("album")).unwrap();
+        assert!(request().read().is_err());
     }
     #[test]
     fn remembered_folder_restores_fresh_authority_after_restart_for_its_owner_only() {
