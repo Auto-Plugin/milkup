@@ -7,6 +7,7 @@ import {
 } from '@milkup/plugin'
 import type { OpenFileResult } from '@milkup/tauri-bridge'
 import type { DesktopLargeTextFileSnapshot } from './large-file-service'
+import { createWorkspaceImages, type WorkspaceImageOptions } from './workspace-image'
 
 export type WorkspaceInvoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>
 export interface WorkspaceOpenLease {
@@ -26,13 +27,16 @@ export interface WorkspaceOpenRequest {
 }
 
 /** Native scope and file-descriptor leases only. Navigation state belongs to the plugin. */
-export function createDesktopWorkspaceAdapter(options: {
-  invoke?: WorkspaceInvoke
-  /** Trusted manager identity, never obtained from plugin input. */
-  pluginId?: string
-  openDocument(request: WorkspaceOpenRequest): Promise<{ status: 'opened' | 'cancelled' }>
-}) {
+export function createDesktopWorkspaceAdapter(
+  options: WorkspaceImageOptions & {
+    invoke?: WorkspaceInvoke
+    /** Trusted manager identity, never obtained from plugin input. */
+    pluginId?: string
+    openDocument(request: WorkspaceOpenRequest): Promise<{ status: 'opened' | 'cancelled' }>
+  },
+) {
   const invoke = options.invoke ?? nativeWorkspaceInvoke
+  const images = createWorkspaceImages(invoke, options)
   const lifetime = new AbortController()
   let scope: Promise<string> | undefined
   const active = (signal?: AbortSignal) => {
@@ -117,6 +121,7 @@ export function createDesktopWorkspaceAdapter(options: {
             () => undefined,
           )
         active(signal)
+        images.remember(rootId, result.entries)
         return result
       }),
     resolveEntry: (rootId, relativePath, request) =>
@@ -128,6 +133,7 @@ export function createDesktopWorkspaceAdapter(options: {
           relativePath,
         })
         active(signal)
+        if (entry) images.remember(rootId, [entry])
         return entry
       }),
     refreshRoot: (rootId, request) =>
@@ -137,16 +143,20 @@ export function createDesktopWorkspaceAdapter(options: {
           scopeId,
           rootId,
         })
+        images.retire(rootId)
         await releaseLateRoot(scopeId, root, signal)
         return root
       }),
     releaseRoot: async (rootId) => {
+      images.retire(rootId)
       const scopeId = await getScope()
       await invoke('workspace_release_root', { scopeId, rootId })
     },
     requestOpen: (fileId, request) =>
       run(request?.signal, async (signal) => {
         const scopeId = await getScope(signal)
+        const preview = images.open(scopeId, fileId, signal)
+        if (preview) return preview
         let openId: string | undefined
         let accepted = false
         let finished = false
@@ -243,6 +253,7 @@ export function createDesktopWorkspaceAdapter(options: {
     dispose() {
       if (lifetime.signal.aborted) return
       lifetime.abort()
+      images.dispose()
       if (scope)
         void scope
           .then((scopeId) => invoke('workspace_release_scope', { scopeId }))

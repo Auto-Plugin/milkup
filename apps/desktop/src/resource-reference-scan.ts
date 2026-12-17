@@ -67,7 +67,7 @@ export function scanResourceReferences(source: string): readonly string[] {
   const accept = (url: string) => {
     if (++count > REFERENCE_LIMIT) fail('too-large')
     const decoded = unescape(url)
-    if (/^(?:https?:\/\/|\/\/)/i.test(decoded)) return
+    if (/^(?:https?:\/\/|\/\/|data:|file:\/\/\/)/i.test(decoded)) return
     // Entity decoding needs a complete HTML entity table. Never guess a different local filename.
     if (/&(?:#\d+|#x[\da-f]+|[a-z][a-z\d]+);/i.test(decoded)) fail('unsupported-syntax')
     if (decoded) references.add(decoded)

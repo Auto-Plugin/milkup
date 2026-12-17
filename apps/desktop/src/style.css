@@ -2607,6 +2607,70 @@ textarea {
   overflow-wrap: anywhere;
 }
 
+dialog.image-upload {
+  width: min(560px, 90vw);
+  max-height: 90vh;
+  box-sizing: border-box;
+  padding: 24px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--panel-bg);
+  color: var(--text);
+}
+.image-upload::backdrop {
+  background: rgb(0 0 0 / 36%);
+}
+.image-upload form,
+.image-upload label,
+.image-upload-row {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.image-upload form {
+  gap: 16px;
+}
+.image-upload h2,
+.image-upload p {
+  margin: 0;
+}
+.image-upload h2 {
+  font-size: 18px;
+}
+.image-upload p,
+.image-network-preference {
+  font-size: 13px;
+  line-height: 1.6;
+}
+.image-upload-row {
+  grid-template-columns: 1fr 2fr 1fr;
+}
+.image-upload .plugin-actions {
+  justify-content: flex-end;
+}
+.image-network-preference {
+  margin: 12px 0;
+}
+.image-network-preference summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.image-network-preference label {
+  display: block;
+  margin-block: 12px;
+}
+.image-network-preference .plugin-actions {
+  margin-block: 8px;
+}
+.image-network-preference input {
+  vertical-align: middle;
+  margin: 0 6px 0 0;
+}
+.image-network-preference small {
+  display: block;
+  margin-left: 20px;
+}
+
 /* Controlled fields are host-rendered; plugins supply only typed values and text. */
 .plugin-form {
   display: grid;

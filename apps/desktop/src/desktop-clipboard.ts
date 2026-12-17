@@ -1,6 +1,7 @@
 import { createMarkdownClipboardPayload } from '@milkup/export'
 import type { SourceRange } from '@milkup/markdown'
-import { EditorView, type SourceDocumentView } from '@milkup/view-dom'
+import { EditorView, getPreviewImageResource, type SourceDocumentView } from '@milkup/view-dom'
+import { inlineImageDataUrl } from './inline-image'
 
 export function desktopCopyPayload(
   editor: EditorView | SourceDocumentView,
@@ -33,7 +34,25 @@ export function desktopCopyPayload(
     if (range.from > block.from || range.to < contentEnd) return { text }
     tables.push({ from: block.from - range.from, to: Math.min(block.to, range.to) - range.from })
   }
-  return createMarkdownClipboardPayload(text, tables.length > 0, tables)
+  return createMarkdownClipboardPayload(text, true, tables, (url, image, remaining) => {
+    const resource = getPreviewImageResource(
+      editor.dom,
+      range.from + image.from,
+      range.from + image.to,
+      url,
+    )
+    const data = resource?.clipboardBytes?.()
+    if (!resource || !data) return
+    return inlineImageDataUrl(
+      {
+        mimeType: resource.mimeType,
+        width: resource.width,
+        height: resource.height,
+        data,
+      },
+      remaining,
+    )
+  })
 }
 
 /** Start the platform write in the menu gesture. Both blobs wait for the same

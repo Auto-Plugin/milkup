@@ -14,6 +14,19 @@ describe('bounded Save As image reference scan', () => {
       ),
     ).toEqual(['assets/a.png', 'note.assets/b.webp'])
   })
+  it('moves local images alongside links without copying inline or explicitly granted files', () => {
+    expect(
+      scanResourceReferences(
+        [
+          '[![封面](cover.jpg "封面图")](https://example.test/ "主页")',
+          '![](./图/节日.gif) ![](images/My%20File.bmp)',
+          '![](data:image/png;base64,iVBORw0KGgo=)',
+          '![](file:///home/test/Images/file.png)',
+          '![external](https://example.test/a.png?v=1)',
+        ].join('\n'),
+      ),
+    ).toEqual(['cover.jpg', './图/节日.gif', 'images/My%20File.bmp'])
+  })
   it('preserves handwritten local references for native authority rejection', () => {
     expect(scanResourceReferences('![](../private.png) ![](/tmp/x.png)')).toEqual([
       '../private.png',

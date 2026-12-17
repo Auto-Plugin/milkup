@@ -40,7 +40,6 @@ import { applyEditorSettings, applyPresentationToCurrentViews } from './apply-ed
 import { bundledPluginPaths, readBundledPlugin } from './bundled-plugin-catalog'
 import { createRecoveryController, type RecoveryRecord, type RecoveryStatus } from './recovery'
 import { createRecoveryUi } from './recovery-ui'
-import { createMarkdownClipboardPayload } from '@milkup/export'
 import { desktopCopyPayload, writeDesktopClipboardItem } from './desktop-clipboard'
 import { createDesktopReleaseAdapter, nativeReleaseTransport } from './plugin-release-service'
 import { createApplicationUpdatesController } from './application-updates'
@@ -116,7 +115,7 @@ import {
   prepareTableEdit,
   prepareTableInsertion,
 } from '@milkup/view-dom'
-import { SourceDocumentView } from '@milkup/view-dom'
+import { SourceDocumentView, openImagePreview } from '@milkup/view-dom'
 import type {
   EditorPresentation,
   ControlledRenderer,
@@ -160,7 +159,13 @@ import {
 } from './host-context-actions'
 import { normalizePluginContextMenuNodes, reconcilePluginContextMenu } from './context-menu-plugins'
 import { readEditorFloatingToolbarGeometry } from './editor-floating-toolbar-geometry'
-import { createDesktopResourceService } from './resource-service'
+import {
+  createDesktopResourceService,
+  isFileImageReference,
+  isManagedResourceReference,
+  isRemoteImageReference,
+} from './resource-service'
+import { createImageUploadPrompt, chooseDraftImageDestination } from './image-upload'
 import { saveWithResources } from './resource-save'
 import { scanResourceReferences, scanDocumentResourceReferences } from './resource-reference-scan'
 import {
@@ -413,8 +418,22 @@ app.innerHTML = `
               ${toolbarButton('reload-external', messages.buttons.reloadExternal, RotateCcw)}
               ${toolbarButton('reveal', messages.buttons.reveal, ExternalLink)}
               ${toolbarButton('close', messages.buttons.close, X)}
+              <button type="button" class="tool-button" data-open-images hidden>插入图片</button>
               <button type="button" class="tool-button" data-open-recovery ${isTauriRuntime() ? '' : 'hidden'}>恢复记录（含已归档）</button>
             </div>
+            <details class="image-network-preference" data-image-network-preference hidden>
+              <summary>图片访问设置</summary>
+              <label>
+              <input type="checkbox" data-image-network>本次使用期间允许加载 HTTPS 网络图片
+                <small>预览和导出会访问文档中的公开图片地址。只在信任文档时开启。</small>
+              </label>
+              <div class="plugin-actions">
+                <button type="button" class="dialog-button secondary" data-authorize-image-folder>授权图片文件夹…</button>
+                <button type="button" class="dialog-button secondary" data-forget-image-folders>撤销所有图片目录授权</button>
+              </div>
+              <small>文件夹授权仅用于此设备上的绝对路径图片。撤销授权会停止预览，不会删除图片。</small>
+              <p role="status" data-image-access-status></p>
+            </details>
             <details class="developer-panel">
               <summary>
                 ${iconSvg(Bug)}
@@ -793,6 +812,7 @@ function getDesktopEditingCurrent(): DesktopEditingCurrent | undefined {
       recoveryDialogOpen ||
       editor.isComposing,
     mode: sourceView ? 'windowed' : 'memory',
+    lineEnding: session.lineEnding === 'crlf' ? 'crlf' : 'lf',
   }
 }
 
@@ -1182,7 +1202,22 @@ appRoot.querySelector('[data-recovery-storage-details]')?.addEventListener('clic
   void recoveryUi.open(true)
 })
 
+let imagesEnabled = false
+let remoteImagesEnabled = false
+const allowRemoteImage = (url: string) =>
+  imagesEnabled && remoteImagesEnabled && isRemoteImageReference(url)
+function desktopImageSourceAllowed(url: string) {
+  return (
+    imagesEnabled &&
+    (isManagedResourceReference(url) || isFileImageReference(url) || allowRemoteImage(url))
+  )
+}
+
 const resourceService = createDesktopResourceService({
+  chooseDraftDestination: chooseDraftImageDestination,
+  confirmUpload: createImageUploadPrompt(),
+  allowFileImages: true,
+  allowRemoteImage,
   currentDocument: () => {
     const current = getDesktopEditingCurrent()
     return {
@@ -1287,6 +1322,7 @@ const desktopEditing = createDesktopEditingService({
     }
   },
   supportsAssets: true,
+  materializeAssets: resourceService.materialize,
   commit: async (batch, guard, signal) => {
     if (batch.assetIds?.length) await resourceService.assertAssets(batch.snapshot, batch.assetIds)
     guard()
@@ -1599,6 +1635,7 @@ const desktopKeymap = createKeymapService({
   },
 })
 const desktopOutput = createDesktopOutputService({
+  allowRemoteImage,
   webKitGtkPrint: platform === 'linux' && isTauriRuntime(),
   current: () => {
     const current = getDesktopEditingCurrent()
@@ -1644,6 +1681,8 @@ const desktopPluginManager: DesktopPluginManager = new DesktopPluginManager({
   },
   reservedPluginIds: ['milkup.updates'],
   bundledUpgradeSources: {
+    'milkup.images': ['bundled:milkup.images-1.0.0.milkup-plugin'],
+    'milkup.workspace': ['bundled:milkup.workspace-1.0.1.milkup-plugin'],
     'milkup.outline': [
       'bundled:milkup.outline-1.3.4.milkup-plugin',
       'bundled:milkup.outline-1.3.5.milkup-plugin',
@@ -1723,7 +1762,18 @@ const desktopPluginManager: DesktopPluginManager = new DesktopPluginManager({
   },
   settingsAdapter: (manifest) => desktopSettings.adapterForPlugin(manifest.id, manifest.settings),
   workspaceAdapter: (pluginId) =>
-    createDesktopWorkspaceAdapter({ pluginId, openDocument: openWorkspaceDocument }),
+    createDesktopWorkspaceAdapter({
+      pluginId,
+      openDocument: openWorkspaceDocument,
+      openImage: (request) => imagesEnabled && openImagePreview({ document, ...request }),
+      imageError: () => {
+        importantNotice = true
+        notice = imagesEnabled
+          ? '无法显示这张图片，请检查文件格式及大小。'
+          : '请先启用图片与资源插件。'
+        renderSession()
+      },
+    }),
   releasesAdapter: () =>
     createDesktopReleaseAdapter({
       transport: nativeReleaseTransport(),
@@ -2588,7 +2638,11 @@ globalThis.addEventListener(
       return
     }
     if (event.isComposing || event.keyCode === 229) return
-    if (event.target instanceof HTMLElement && event.target.closest('.plugin-ui-modal')) return
+    if (
+      event.target instanceof HTMLElement &&
+      event.target.closest('.plugin-ui-modal, dialog.image-upload')
+    )
+      return
     const activeEditor = sourceView ?? view
     if (activeEditor?.isComposing && event.target === activeEditor.inputDOM) {
       // Some platforms omit isComposing on the boundary key. Keep shortcuts
@@ -2935,13 +2989,85 @@ function bindEditorViewClipboard(editorView: EditorView): void {
   })
 }
 
+function refreshImageSources(): void {
+  view?.refreshResourceImages()
+  sourceView?.refreshResourceImages()
+}
+
+function syncImagePlugin(): void {
+  const active = desktopPluginManager
+    .state()
+    .contributions.ui.some(
+      (item) => item.pluginId === 'milkup.images' && item.id === 'images-panel',
+    )
+  appRoot.querySelector<HTMLButtonElement>('[data-open-images]')!.hidden = !active
+  appRoot.querySelector<HTMLElement>('[data-image-network-preference]')!.hidden = !active
+  if (active === imagesEnabled) return
+  imagesEnabled = active
+  if (!active) {
+    remoteImagesEnabled = false
+    appRoot.querySelector<HTMLInputElement>('[data-image-network]')!.checked = false
+  }
+  refreshImageSources()
+}
+
+appRoot.querySelector('[data-open-images]')!.addEventListener('click', (event) => {
+  if (!event.isTrusted || !imagesEnabled || !menuOpen) return
+  const documentId = session.documentId
+  void desktopPluginUi.open(
+    'milkup.images',
+    'images-panel',
+    () =>
+      imagesEnabled &&
+      menuOpen &&
+      session.documentId === documentId &&
+      !closeConfirmOpen &&
+      !recoveryDialogOpen,
+  )
+})
+appRoot.querySelector('[data-image-network]')!.addEventListener('change', (event) => {
+  if (!event.isTrusted || !imagesEnabled || !menuOpen) return
+  remoteImagesEnabled = (event.currentTarget as HTMLInputElement).checked
+  refreshImageSources()
+})
+for (const [selector, grant] of [
+  ['[data-authorize-image-folder]', true],
+  ['[data-forget-image-folders]', false],
+] as const) {
+  const button = appRoot.querySelector<HTMLButtonElement>(selector)!
+  button.addEventListener('click', async (event) => {
+    if (!event.isTrusted || !menuOpen || !imagesEnabled || !isTauriRuntime()) return
+    const status = appRoot.querySelector<HTMLElement>('[data-image-access-status]')!
+    button.disabled = true
+    try {
+      const updated = await recoveryInvoke(
+        grant ? 'resources_choose_image_folder' : 'resources_forget_image_folders',
+        {},
+      )
+      if (!updated) return
+      status.textContent = grant ? '已授权此文件夹。' : '已撤销所有图片目录授权。'
+      refreshImageSources()
+    } catch {
+      status.textContent = '未能更改文件夹授权。请检查文件夹权限后重试。'
+    } finally {
+      button.disabled = false
+    }
+  })
+}
+// Let the editor own image file drops, without navigating the WebView for other files.
+for (const eventName of ['dragover', 'drop']) {
+  window.addEventListener(eventName, (event) => {
+    if ((event as DragEvent).dataTransfer?.types.includes('Files')) event.preventDefault()
+  })
+}
+
 function desktopImagePaste(
   ...[files, context]: Parameters<import('@milkup/view-dom').ImagePasteHandler>
 ): void {
-  if (files.length !== 1) throw new Error('请一次粘贴一张 PNG、JPEG 或 WebP 图片。')
+  if (!files.length || files.length > 8) throw new Error('请一次选择 1 到 8 张图片。')
   const handler = desktopPluginManager.resolveImagePasteHandler()
   if (!handler) throw new Error('请先启用并授权图片插件。')
-  const pasteId = resourceService.grantPaste(files[0]!, context.event, handler.pluginId)
+  const pasteId = resourceService.grantPaste(files, context.event, handler.pluginId)
   context.signal.addEventListener(
     'abort',
     () => {
@@ -2990,6 +3116,7 @@ function desktopEmptyPaste(context: {
 function desktopImageResolver(
   ...[url, context]: Parameters<import('@milkup/view-dom').ImageResolver>
 ) {
+  if (!desktopImageSourceAllowed(url)) return Promise.resolve(undefined)
   return resourceService.resolveImage(session.documentId, url, context)
 }
 
@@ -3004,6 +3131,7 @@ function createEditorView(): EditorView {
     onImagePaste: desktopImagePaste,
     onEmptyPaste: desktopEmptyPaste,
     imageResolver: desktopImageResolver,
+    imageSourceAllowed: desktopImageSourceAllowed,
     ...desktopDocumentPresentationOptions(refreshScope),
     presentation: editorPresentation,
     state,
@@ -3084,6 +3212,7 @@ function recreateEditorView(): void {
 }
 
 function refreshPluginContributionsInViews(reason: 'changed' | 'catalog-ready' = 'changed'): void {
+  syncImagePlugin()
   if (reason === 'catalog-ready') catalogRefreshPending = false
   const installed = view && installedEditorBindings.get(view)
   const current = currentPresentationDocument()
@@ -3233,6 +3362,7 @@ function applyMemorySourceView(): void {
     onImagePaste: desktopImagePaste,
     onEmptyPaste: desktopEmptyPaste,
     imageResolver: desktopImageResolver,
+    imageSourceAllowed: desktopImageSourceAllowed,
     ...desktopDocumentPresentationOptions(),
     presentation: editorPresentation,
     source,
@@ -3295,6 +3425,7 @@ async function applyLargeSourceView(): Promise<void> {
     onImagePaste: desktopImagePaste,
     onEmptyPaste: desktopEmptyPaste,
     imageResolver: desktopImageResolver,
+    imageSourceAllowed: desktopImageSourceAllowed,
     ...desktopDocumentPresentationOptions(),
     presentation: editorPresentation,
     source: largeDocumentPreview.source,
@@ -4741,10 +4872,8 @@ function copySelectionToClipboard(event: ClipboardEvent): boolean {
     return false
   }
 
-  const payload = createMarkdownClipboardPayload(
-    state.doc.slice(range.from, range.to),
-    session.viewMode === 'live',
-  )
+  const payload = view && desktopCopyPayload(view, range, session.viewMode === 'live')
+  if (!payload) return false
   event.clipboardData.setData('text/plain', payload.text)
   if (payload.html) event.clipboardData.setData('text/html', payload.html)
   return true

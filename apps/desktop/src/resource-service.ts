@@ -2,12 +2,15 @@ import {
   PluginResourcesError,
   copyPluginResourcesAsset,
   copyPluginResourcesSource,
+  type PluginEditingApplyRequest,
   type PluginEditingSnapshot,
+  type PluginResourcesDestination,
   type PluginResourcesAsset,
   type PluginResourcesBrokerAdapter,
   type PluginResourcesOperationOptions,
   type PluginResourcesSource,
 } from '@milkup/plugin'
+import type { ImageUploadConfig, DraftImageChoice } from './image-upload'
 
 export interface DesktopResourceDocument {
   readonly documentId: string
@@ -32,6 +35,13 @@ export type DesktopResourceTransport = <T>(
 export interface DesktopResourceServiceConfig {
   readonly currentDocument: () => DesktopResourceDocument
   readonly ensureDocumentSaved: () => Promise<boolean>
+  readonly chooseDraftDestination?: (signal?: AbortSignal) => Promise<DraftImageChoice>
+  readonly confirmUpload?: (
+    count: number,
+    signal?: AbortSignal,
+  ) => Promise<ImageUploadConfig | undefined>
+  readonly allowRemoteImage?: (url: string) => boolean
+  readonly allowFileImages?: boolean
   readonly transport?: DesktopResourceTransport
   readonly onError?: (error: unknown) => void
 }
@@ -41,15 +51,22 @@ interface Pending {
   readonly created: number
 }
 interface Intent extends Pending {
-  readonly file?: File
+  readonly files?: readonly File[]
+  readonly destination?: PluginResourcesDestination
+  readonly draftChoice?: boolean
 }
 interface Source extends Pending {
   readonly source: PluginResourcesSource
+  readonly destination?: PluginResourcesDestination
+  readonly draftChoice?: boolean
+  readonly upload?: ImageUploadConfig
+  readonly folder?: string
 }
 interface Asset extends Pending {
   readonly asset: PluginResourcesAsset
-  readonly transactionId: string
+  readonly transactionId?: string
   readonly snapshotId: string
+  readonly destination?: string
 }
 interface NativePrepared {
   readonly id: string
@@ -64,14 +81,23 @@ interface NativePrepared {
 interface Paste {
   readonly owner: symbol
   readonly document: DesktopResourceDocument
-  readonly file?: File
-  readonly pending?: Promise<File | undefined>
+  readonly files?: readonly File[]
+  readonly pending?: Promise<readonly File[] | undefined>
   readonly cancel?: () => void
   readonly created: number
 }
 const maxBytes = 16 * 1024 * 1024
 const timeout = 120_000
-const allowedMimeTypes = new Set(['image/png', 'image/jpeg', 'image/webp'])
+const allowedMimeTypes = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/bmp',
+])
+const importMimeTypes = new Set([...allowedMimeTypes, 'image/svg+xml'])
+const maxInlineBytes = 1_500_000
+const maxBatchBytes = 64 * 1024 * 1024
 const usedPasteEvents = new WeakSet<Event>()
 
 function failure(code: ConstructorParameters<typeof PluginResourcesError>[0]): never {
@@ -92,7 +118,7 @@ function sameDocument(
     (!location || a.saveLocationGeneration === b.saveLocationGeneration)
   )
 }
-function nativePaste(event: Event, file?: File): boolean {
+function nativePaste(event: Event, files?: readonly File[]): boolean {
   try {
     const type = Object.getOwnPropertyDescriptor(Event.prototype, 'type')!.get!.call(event)
     const phase = Object.getOwnPropertyDescriptor(Event.prototype, 'eventPhase')!.get!.call(event)
@@ -100,21 +126,27 @@ function nativePaste(event: Event, file?: File): boolean {
       Object.getOwnPropertyDescriptor(Event.prototype, 'isTrusted')?.get ??
       Object.getOwnPropertyDescriptor(event, 'isTrusted')?.get
     )?.call(event)
-    if (
-      type !== 'paste' ||
-      !phase ||
-      !trusted ||
-      usedPasteEvents.has(event) ||
-      !(event instanceof ClipboardEvent)
-    )
-      return false
-    const transfer = Object.getOwnPropertyDescriptor(
-      ClipboardEvent.prototype,
-      'clipboardData',
-    )?.get?.call(event) as DataTransfer | null
+    if (!phase || !trusted || usedPasteEvents.has(event)) return false
+    let transfer: DataTransfer | null
+    if (type === 'paste' && event instanceof ClipboardEvent) {
+      transfer = Object.getOwnPropertyDescriptor(
+        ClipboardEvent.prototype,
+        'clipboardData',
+      )?.get?.call(event)
+    } else if (type === 'drop' && files && event instanceof DragEvent) {
+      transfer = Object.getOwnPropertyDescriptor(DragEvent.prototype, 'dataTransfer')?.get?.call(
+        event,
+      )
+    } else return false
     if (!transfer) return false
-    if (file) {
-      if (!Array.from(transfer.files).includes(file)) return false
+    if (files) {
+      const supplied = Array.from(transfer.files).filter((file) => importMimeTypes.has(file.type))
+      if (
+        !files.length ||
+        files.length !== supplied.length ||
+        files.some((file, index) => file !== supplied[index])
+      )
+        return false
     } else if (
       transfer.files.length ||
       transfer.items.length ||
@@ -132,11 +164,11 @@ function nativePaste(event: Event, file?: File): boolean {
 
 /** Start the browser read synchronously while user activation is still live.
  * This helper returns bytes only to its host caller; it never grants authority. */
-export async function readClipboardImageWithinLease(
+export async function readClipboardImagesWithinLease(
   read: () => Promise<readonly ClipboardItem[]>,
   verify: () => void,
   signal: AbortSignal,
-): Promise<File | undefined> {
+): Promise<readonly File[] | undefined> {
   verify()
   if (signal.aborted) failure('aborted')
   let rejectAbort!: (error: unknown) => void
@@ -153,18 +185,27 @@ export async function readClipboardImageWithinLease(
     verify()
     if (signal.aborted) failure('aborted')
     if (items.length > 8) failure('too-large')
-    const images = items.filter((item) => item.types.some((type) => allowedMimeTypes.has(type)))
+    const images = items.filter((item) => item.types.some((type) => importMimeTypes.has(type)))
     if (!images.length) return undefined
-    if (images.length !== 1) failure('invalid-input')
-    const item = images[0]!
-    const mime = [...allowedMimeTypes].find((type) => item.types.includes(type))!
-    const blob = await Promise.race([item.getType(mime), cancelled])
-    verify()
-    if (signal.aborted) failure('aborted')
-    if (blob.type !== mime) failure('invalid-input')
-    if (blob.size < 1 || blob.size > maxBytes) failure('too-large')
-    const extension = mime === 'image/jpeg' ? 'jpg' : mime.slice('image/'.length)
-    return new File([blob], `clipboard.${extension}`, { type: mime })
+    const files: File[] = []
+    let total = 0
+    for (const item of images) {
+      const mime = [...importMimeTypes].find((type) => item.types.includes(type))!
+      const blob = await Promise.race([item.getType(mime), cancelled])
+      verify()
+      if (signal.aborted) failure('aborted')
+      if (blob.type !== mime) failure('invalid-input')
+      total += blob.size
+      if (blob.size < 1 || blob.size > maxBytes || total > maxBatchBytes) failure('too-large')
+      const extension =
+        mime === 'image/jpeg'
+          ? 'jpg'
+          : mime === 'image/svg+xml'
+            ? 'svg'
+            : mime.slice('image/'.length)
+      files.push(new File([blob], 'clipboard.' + extension, { type: mime }))
+    }
+    return files
   } finally {
     clearTimeout(timer)
     signal.removeEventListener('abort', abort)
@@ -245,7 +286,8 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
       }
       deferredAborts.delete(id)
       assets.delete(id)
-      await transport('resources_abort', { transactionId: asset.transactionId })
+      if (asset.transactionId)
+        await transport('resources_abort', { transactionId: asset.transactionId })
       return
     }
     if (owner === undefined && relocations.delete(id))
@@ -265,7 +307,7 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
         active(options)
         const before = current()
         if (before.editable === false) failure('readonly')
-        let file: File | undefined
+        let files: readonly File[] | undefined
         if (request?.pasteId) {
           const paste = pastes.get(request.pasteId)
           if (paste && paste.owner !== owner) failure('invalid-token')
@@ -282,25 +324,42 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
           pendingPasteCancels.add(cancel)
           options?.signal?.addEventListener('abort', cancel, { once: true })
           try {
-            file = paste.file ?? (await paste.pending)
+            files = paste.files ?? (await paste.pending)
           } finally {
             options?.signal?.removeEventListener('abort', cancel)
             pendingPasteCancels.delete(cancel)
           }
           alive()
           check(paste.document, options)
-          if (!file) return { status: 'cancelled' }
+          if (!files?.length) return { status: 'cancelled' }
         }
-        const saved = await config.ensureDocumentSaved()
+        let destination = request?.destination
+        if (files && !before.path && !destination && config.chooseDraftDestination) {
+          const choice = await config.chooseDraftDestination(options?.signal)
+          alive()
+          check(before, options)
+          if (choice === 'cancelled') return { status: 'cancelled' }
+          if (choice !== 'save') destination = choice
+        }
+        const saved = destination || (await config.ensureDocumentSaved())
         alive()
         if (!saved) return { status: 'cancelled' }
         active(options)
         const document = current()
-        if (!document.path || !sameDocument(before, document, Boolean(before.path)))
+        if (
+          (!destination && !document.path) ||
+          !sameDocument(before, document, !!destination || Boolean(before.path))
+        )
           failure('stale')
         if (intents.size >= 16) failure('busy')
         const id = `image-intent-${crypto.randomUUID()}`
-        intents.set(id, { owner, document, created: Date.now(), ...(file ? { file } : {}) })
+        intents.set(id, {
+          owner,
+          document,
+          created: Date.now(),
+          ...(files ? { files } : {}),
+          ...(destination ? { destination, draftChoice: !request?.destination } : {}),
+        })
         return { status: 'ready', id }
       },
       async choose(id, options) {
@@ -309,29 +368,86 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
         if (!intent) failure('invalid-token')
         fresh(intent, owner, options)
         intents.delete(id)
-        let native: PluginResourcesSource | null = null
+        const native: PluginResourcesSource[] = []
+        const args = { documentId: intent.document.documentId, detached: !!intent.destination }
         try {
-          if (intent.file) {
-            const data = new Uint8Array(await intent.file.arrayBuffer())
-            check(intent.document, options)
-            native = await transport<PluginResourcesSource>('resources_grant_clipboard', {
-              documentId: intent.document.documentId,
-              name: intent.file.name,
-              data: Array.from(data),
-            })
-          } else
-            native = await transport<PluginResourcesSource | null>('resources_choose_image', {
-              documentId: intent.document.documentId,
-            })
+          if (intent.files) {
+            for (const file of intent.files) {
+              const data = new Uint8Array(await file.arrayBuffer())
+              alive()
+              check(intent.document, options)
+              native.push(
+                await transport<PluginResourcesSource>('resources_grant_clipboard', {
+                  ...args,
+                  name: file.name,
+                  data: Array.from(data),
+                }),
+              )
+              alive()
+              check(intent.document, options)
+            }
+          } else {
+            const chosen = await transport<PluginResourcesSource[]>('resources_choose_image', args)
+            if (!Array.isArray(chosen)) failure('invalid-input')
+            native.push(...chosen)
+          }
           alive()
           check(intent.document, options)
-          const source = copyPluginResourcesSource(native)
-          if (!source) return null
-          sources.set(source.id, { owner, document: intent.document, created: Date.now(), source })
-          return source
+          if (!native.length) return null
+          if (native.length > 8) failure('too-large')
+          const verified = native.map((item) => {
+            const source = copyPluginResourcesSource(item)
+            if (!source || source.additionalIds) failure('invalid-input')
+            return source
+          })
+          const bytes = verified.reduce((sum, item) => sum + item.sizeBytes, 0)
+          if (bytes > (intent.destination === 'base64' ? maxInlineBytes : maxBatchBytes))
+            failure('too-large')
+          const first = copyPluginResourcesSource({
+            ...verified[0]!,
+            ...(verified.length > 1
+              ? { additionalIds: verified.slice(1).map((item) => item.id) }
+              : {}),
+          })
+          const upload =
+            intent.destination === 'upload'
+              ? await config.confirmUpload?.(native.length, options?.signal)
+              : undefined
+          const folder =
+            intent.destination === 'folder'
+              ? await transport<string | null>('resources_choose_image_folder', {})
+              : undefined
+          alive()
+          check(intent.document, options)
+          if (
+            (intent.destination === 'upload' && !upload) ||
+            (intent.destination === 'folder' && !folder)
+          ) {
+            await Promise.all(
+              native.map((item) =>
+                transport('resources_release_source', { sourceId: item.id }).catch(report),
+              ),
+            )
+            return null
+          }
+          for (const source of verified) {
+            sources.set(source.id, {
+              owner,
+              document: intent.document,
+              created: Date.now(),
+              source,
+              ...(intent.destination
+                ? { destination: intent.destination, draftChoice: !!intent.draftChoice }
+                : {}),
+              ...(upload ? { upload } : {}),
+              ...(folder ? { folder } : {}),
+            })
+          }
+          return first
         } catch (error) {
-          if (native)
-            await transport('resources_release_source', { sourceId: native.id }).catch(report)
+          for (const source of native)
+            if (source?.id)
+              await transport('resources_release_source', { sourceId: source.id }).catch(report)
           throw error
         }
       },
@@ -342,21 +458,41 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
         fresh(source, owner, options)
         if (snapshot.id !== request.snapshotId || !sameDocument(source.document, snapshot))
           failure('stale')
+        const requested = request.strategy
+        const detached = requested === 'base64' || requested === 'upload' || requested === 'folder'
+        if (
+          (source.draftChoice ? undefined : source.destination) !==
+          (detached ? requested : undefined)
+        )
+          failure('invalid-token')
+        const strategy = source.destination ?? requested
         sources.delete(request.sourceId)
         let prepared: NativePrepared | undefined
         try {
-          prepared = await transport<NativePrepared>('resources_stage_image', {
-            documentId: source.document.documentId,
-            sourceId: source.source.id,
-            policy: request.strategy,
-          })
+          const args = { documentId: source.document.documentId, sourceId: source.source.id }
+          let native: NativePrepared['assets'][number]
+          if (strategy === 'base64' || strategy === 'upload') {
+            native = await transport<NativePrepared['assets'][number]>(
+              strategy === 'base64' ? 'resources_embed_image' : 'resources_upload_image',
+              { ...args, ...(source.upload ? { config: source.upload } : {}) },
+            )
+          } else {
+            const policy =
+              strategy === 'custom'
+                ? { custom: request.directory }
+                : strategy === 'folder'
+                  ? { folder: source.folder }
+                  : strategy
+            prepared = await transport<NativePrepared>('resources_stage_image', { ...args, policy })
+            if (prepared.assets.length !== 1) failure('invalid-input')
+            native = prepared.assets[0]!
+          }
           alive()
           check(source.document, options)
-          if (prepared.assets.length !== 1) failure('invalid-input')
-          const native = prepared.assets[0]!
+          if (!validStagedDestination(native.relativePath, strategy)) failure('invalid-input')
           const asset = copyPluginResourcesAsset({
             id: native.id,
-            reference: native.relativePath,
+            reference: source.destination ? 'milkup-asset:' + native.id : native.relativePath,
             mimeType: native.mimeType,
             width: native.width,
             height: native.height,
@@ -367,7 +503,8 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
             document: source.document,
             created: Date.now(),
             asset,
-            transactionId: prepared.id,
+            ...(prepared ? { transactionId: prepared.id } : {}),
+            ...(source.destination ? { destination: native.relativePath } : {}),
             snapshotId: snapshot.id,
           })
           return asset
@@ -406,11 +543,15 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
   }
   return Object.freeze({
     adapterForPlugin,
-    grantPaste(file: File, event: Event, pluginId: string): string {
-      if (!nativePaste(event, file)) failure('gesture-required')
+    grantPaste(files: readonly File[], event: Event, pluginId: string): string {
+      if (!nativePaste(event, files)) failure('gesture-required')
       const owner = pasteOwner(pluginId)
-      if (!allowedMimeTypes.has(file.type)) failure('unsupported')
-      if (file.size < 1 || file.size > maxBytes) failure('too-large')
+      if (files.length > 8 || files.reduce((size, file) => size + file.size, 0) > maxBatchBytes)
+        failure('too-large')
+      for (const file of files) {
+        if (!importMimeTypes.has(file.type)) failure('unsupported')
+        if (file.size < 1 || file.size > maxBytes) failure('too-large')
+      }
       for (const [id, paste] of pastes)
         if (Date.now() - paste.created > timeout) {
           pastes.delete(id)
@@ -418,7 +559,7 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
         }
       if (pastes.size >= 8) failure('busy')
       const id = `image-paste-${crypto.randomUUID()}`
-      pastes.set(id, { owner, file, document: current(), created: Date.now() })
+      pastes.set(id, { owner, files: [...files], document: current(), created: Date.now() })
       return id
     },
     grantClipboardPaste(
@@ -439,7 +580,7 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
       const controller = new AbortController()
       const cancel = () => controller.abort()
       options.signal.addEventListener('abort', cancel, { once: true })
-      const pending = readClipboardImageWithinLease(
+      const pending = readClipboardImagesWithinLease(
         () => navigator.clipboard.read(),
         () => check(document, options),
         controller.signal,
@@ -451,17 +592,63 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
       pastes.set(id, { owner, document, pending, cancel, created: Date.now() })
       return id
     },
+    /** The worker edits a small opaque reference. Expand only a staged token in its
+     * original Markdown destination, once, and adjust the committed selection. */
+    materialize(
+      snapshot: PluginEditingSnapshot,
+      request: PluginEditingApplyRequest,
+    ): PluginEditingApplyRequest {
+      const substitutions = new Map<string, string>()
+      for (const id of request.assetIds ?? []) {
+        const staged = assets.get(id)
+        if (
+          !staged ||
+          staged.snapshotId !== snapshot.id ||
+          !sameDocument(staged.document, snapshot)
+        )
+          failure('invalid-token')
+        if (staged.destination) substitutions.set(staged.asset.reference, staged.destination)
+      }
+      if (!substitutions.size) return request
+      const change = request.changes[0]
+      if (
+        !change ||
+        request.changes.length !== 1 ||
+        !request.selection ||
+        request.selection.anchor !== change.from + change.insert.length ||
+        request.selection.head !== request.selection.anchor
+      )
+        failure('invalid-input')
+      const insert = change.insert.replace(
+        /\]\((milkup-asset:[A-Za-z0-9_-]{1,128})(?=[ )])/g,
+        (_match, key: string) => {
+          const value = substitutions.get(key)
+          if (!value) failure('invalid-token')
+          substitutions.delete(key)
+          return '](' + value
+        },
+      )
+      if (substitutions.size) failure('invalid-input')
+      if (insert.length > 2 * 1024 * 1024) failure('too-large')
+      const cursor = change.from + insert.length
+      return {
+        ...request,
+        changes: [{ ...change, insert }],
+        selection: { anchor: cursor, head: cursor },
+      }
+    },
     async assertAssets(snapshot: PluginEditingSnapshot, ids: readonly string[]): Promise<void> {
       check(snapshot)
       for (const id of ids) {
         const asset = assets.get(id)
         if (!asset || asset.snapshotId !== snapshot.id || !sameDocument(asset.document, snapshot))
           failure('invalid-token')
-        await transport('resources_validate_assets', {
-          transactionId: asset.transactionId,
-          documentId: snapshot.documentId,
-          assetIds: [id],
-        })
+        if (asset.transactionId)
+          await transport('resources_validate_assets', {
+            transactionId: asset.transactionId,
+            documentId: snapshot.documentId,
+            assetIds: [id],
+          })
         check(snapshot)
         if (assets.get(id) !== asset) failure('invalid-token')
       }
@@ -489,6 +676,7 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
         assets.delete(id)
         pinned.delete(id)
         deferredAborts.delete(id)
+        if (!asset.transactionId) continue
         void Promise.resolve()
           .then(() =>
             transport('resources_accept', { transactionId: asset.transactionId, assetIds: [id] }),
@@ -545,18 +733,37 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
       relativeURL: string,
       options?: { readonly signal?: AbortSignal },
     ) {
-      if (options?.signal?.aborted || !isManagedResourceReference(relativeURL)) return undefined
+      if (options?.signal?.aborted) return undefined
+      const remote =
+        isRemoteImageReference(relativeURL) && config.allowRemoteImage?.(relativeURL) === true
+      if (
+        !remote &&
+        !isManagedResourceReference(relativeURL) &&
+        !(config.allowFileImages && isFileImageReference(relativeURL))
+      )
+        return undefined
       const result = await transport<{
         data: number[]
         mimeType: string
         width: number
         height: number
-      }>('resources_resolve_image', { documentId, relativeUrl: relativeURL })
-      if (options?.signal?.aborted) return undefined
+      }>(
+        remote ? 'resources_fetch_image' : 'resources_resolve_image',
+        remote ? { url: relativeURL } : { documentId, relativeUrl: relativeURL },
+      )
+      if (options?.signal?.aborted || (remote && !config.allowRemoteImage?.(relativeURL)))
+        return undefined
       if (
         !allowedMimeTypes.has(result.mimeType) ||
         result.data.length < 1 ||
-        result.data.length > maxBytes
+        result.data.length > maxBytes ||
+        !Number.isSafeInteger(result.width) ||
+        !Number.isSafeInteger(result.height) ||
+        result.width < 1 ||
+        result.height < 1 ||
+        result.width > 16384 ||
+        result.height > 16384 ||
+        result.width * result.height > 40_000_000
       )
         failure('invalid-input')
       const bytes = Uint8Array.from(result.data)
@@ -574,12 +781,19 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
         mimeType: result.mimeType,
         width: result.width,
         height: result.height,
+        clipboardBytes: () =>
+          !disposed && (!remote || config.allowRemoteImage?.(relativeURL) === true)
+            ? bytes
+            : undefined,
         dispose,
       })
     },
     async releaseDocument(documentId: string): Promise<void> {
       for (const [id, paste] of pastes)
-        if (paste.document.documentId === documentId) pastes.delete(id)
+        if (paste.document.documentId === documentId) {
+          pastes.delete(id)
+          paste.cancel?.()
+        }
       const cleanup = await Promise.allSettled(
         [...intents, ...sources, ...assets]
           .filter(([, record]) => record.document.documentId === documentId)
@@ -592,22 +806,52 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
   })
 }
 
-export function isManagedResourceReference(url: string): boolean {
+export function isRemoteImageReference(url: string): boolean {
+  if (url.length > 4096 || !/^https:\/\//iu.test(url) || /[\\\s<>\x00-\x1f\x7f]/u.test(url))
+    return false
   try {
-    if (url.length > 2048 || /[?:#\\]/u.test(url)) return false
+    const parsed = new URL(url)
+    return !parsed.username && !parsed.password && !!parsed.host
+  } catch {
+    return false
+  }
+}
+
+export function isFileImageReference(url: string): boolean {
+  return (
+    url.length <= 4096 &&
+    /^file:\/\/\/[^/]/u.test(url) &&
+    !/[\\?#\x00-\x1f\x7f]|%2f|%5c/iu.test(url) &&
+    /\.(?:png|jpe?g|webp|gif|bmp|svg)$/iu.test(url)
+  )
+}
+
+function inlineImage(url: string) {
+  return (
+    url.length <= Math.ceil(maxBytes / 3) * 4 + 32 &&
+    /^data:image\/(?:png|jpeg|webp|gif|bmp|svg\+xml);base64,[a-z0-9+/]+={0,2}$/iu.test(url)
+  )
+}
+
+function validStagedDestination(url: string, strategy: string) {
+  if (strategy === 'base64') return inlineImage(url)
+  if (strategy === 'upload') return isRemoteImageReference(url) && !/[()]/u.test(url)
+  if (strategy === 'folder') return isFileImageReference(url) && !/[()]/u.test(url)
+  return !url.startsWith('data:') && isManagedResourceReference(url)
+}
+
+export function isManagedResourceReference(url: string): boolean {
+  if (/^data:/iu.test(url)) return inlineImage(url)
+  try {
+    if (url.length > 2048 || /[?:#\\]|%2f|%5c/iu.test(url)) return false
     const decoded = decodeURIComponent(url).replace(/^\.\//u, '')
     const parts = decoded.split('/')
     return (
-      parts.length === 2 &&
+      parts.length <= 13 &&
+      /\.(?:png|jpe?g|webp|gif|bmp|svg)$/iu.test(decoded) &&
       parts.every(
-        (part) =>
-          part.length > 0 &&
-          part !== '.' &&
-          part !== '..' &&
-          !/[\\:\x00-\x1f\x7f]/u.test(part) &&
-          !/[. ]$/u.test(part),
-      ) &&
-      (parts[0] === 'assets' || (parts[0]!.endsWith('.assets') && parts[0]!.length > 7))
+        (part) => part.length > 0 && !/[\\:\x00-\x1f\x7f]/u.test(part) && !/[. ]$/u.test(part),
+      )
     )
   } catch {
     return false

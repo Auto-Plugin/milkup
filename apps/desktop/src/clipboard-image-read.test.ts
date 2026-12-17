@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createDesktopResourceService, readClipboardImageWithinLease } from './resource-service'
+import { createDesktopResourceService, readClipboardImagesWithinLease } from './resource-service'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -18,14 +18,21 @@ afterEach(() => {
 
 describe('host async clipboard image lease', () => {
   it('starts read in the original call stack and accepts each supported image MIME', async () => {
-    for (const mime of ['image/png', 'image/jpeg', 'image/webp']) {
+    for (const mime of [
+      'image/png',
+      'image/jpeg',
+      'image/webp',
+      'image/gif',
+      'image/bmp',
+      'image/svg+xml',
+    ]) {
       const reading = deferred<readonly ClipboardItem[]>()
       const read = vi.fn(() => reading.promise)
       const verify = vi.fn()
-      const result = readClipboardImageWithinLease(read, verify, new AbortController().signal)
+      const result = readClipboardImagesWithinLease(read, verify, new AbortController().signal)
       expect(read).toHaveBeenCalledOnce()
       reading.resolve([item(mime)])
-      const file = await result
+      const file = (await result)?.[0]
       expect(file?.type).toBe(mime)
       expect(file?.size).toBe(5)
       expect(verify).toHaveBeenCalledTimes(3)
@@ -35,7 +42,7 @@ describe('host async clipboard image lease', () => {
     for (const reason of ['document', 'selection', 'save-location', 'readonly', 'disabled']) {
       let active = true
       const reading = deferred<readonly ClipboardItem[]>()
-      const pending = readClipboardImageWithinLease(
+      const pending = readClipboardImagesWithinLease(
         () => reading.promise,
         () => {
           if (!active) throw Error(reason)
@@ -51,7 +58,7 @@ describe('host async clipboard image lease', () => {
     let active = true
     const blob = deferred<Blob>()
     const getType = vi.fn(() => blob.promise)
-    const pending = readClipboardImageWithinLease(
+    const pending = readClipboardImagesWithinLease(
       async () => [{ types: ['image/png'], getType } as unknown as ClipboardItem],
       () => {
         if (!active) throw Error('selection changed')
@@ -66,7 +73,7 @@ describe('host async clipboard image lease', () => {
   it('abort ends a pending read immediately and ignores its late image', async () => {
     const controller = new AbortController()
     const reading = deferred<readonly ClipboardItem[]>()
-    const pending = readClipboardImageWithinLease(
+    const pending = readClipboardImagesWithinLease(
       () => reading.promise,
       () => {},
       controller.signal,
@@ -78,25 +85,31 @@ describe('host async clipboard image lease', () => {
     await Promise.resolve()
     expect(image.getType).not.toHaveBeenCalled()
   })
-  it('does not request unsupported clipboard payloads and rejects multiple images', async () => {
+  it('ignores unsupported clipboard payloads and preserves image order', async () => {
     const text = item('text/plain')
-    const svg = item('image/svg+xml')
+    const unsupported = item('image/tiff')
     expect(
-      await readClipboardImageWithinLease(
-        async () => [text, svg],
+      await readClipboardImagesWithinLease(
+        async () => [text, unsupported],
         () => {},
         new AbortController().signal,
       ),
     ).toBeUndefined()
     expect(text.getType).not.toHaveBeenCalled()
-    expect(svg.getType).not.toHaveBeenCalled()
+    expect(unsupported.getType).not.toHaveBeenCalled()
+    const files = await readClipboardImagesWithinLease(
+      async () => [item('image/webp'), text, item('image/png'), item('image/gif')],
+      () => {},
+      new AbortController().signal,
+    )
+    expect(files?.map((file) => file.type)).toEqual(['image/webp', 'image/png', 'image/gif'])
     await expect(
-      readClipboardImageWithinLease(
-        async () => [item(), item()],
+      readClipboardImagesWithinLease(
+        async () => Array.from({ length: 9 }, () => item()),
         () => {},
         new AbortController().signal,
       ),
-    ).rejects.toMatchObject({ code: 'invalid-input' })
+    ).rejects.toMatchObject({ code: 'too-large' })
   })
   it('rejects empty, excessive and mismatched blobs before producing a File', async () => {
     for (const blob of [
@@ -104,7 +117,7 @@ describe('host async clipboard image lease', () => {
       new Blob([new Uint8Array(16 * 1024 * 1024 + 1)], { type: 'image/png' }),
     ]) {
       await expect(
-        readClipboardImageWithinLease(
+        readClipboardImagesWithinLease(
           async () => [item('image/png', blob)],
           () => {},
           new AbortController().signal,
@@ -112,7 +125,7 @@ describe('host async clipboard image lease', () => {
       ).rejects.toMatchObject({ code: 'too-large' })
     }
     await expect(
-      readClipboardImageWithinLease(
+      readClipboardImagesWithinLease(
         async () => [item('image/png', new Blob(['x'], { type: 'text/plain' }))],
         () => {},
         new AbortController().signal,
@@ -121,7 +134,7 @@ describe('host async clipboard image lease', () => {
   })
   it('bounds a browser clipboard read that never completes', async () => {
     vi.useFakeTimers()
-    const pending = readClipboardImageWithinLease(
+    const pending = readClipboardImagesWithinLease(
       () => new Promise(() => {}),
       () => {},
       new AbortController().signal,
@@ -377,4 +390,65 @@ describe('claimed paste lifecycle through the resource adapter', () => {
       expect(reader).not.toHaveBeenCalled()
     }
   })
+})
+
+describe('unnamed document image choice', () => {
+  it.each(['cancelled', 'save', 'base64', 'upload'] as const)(
+    'handles %s once before staging any draft image',
+    async (choice) => {
+      const event = platformPaste(async () => [item()])
+      const draft: { path?: string } = {}
+      const save = vi.fn(async () => {
+        draft.path = '/tmp/draft.md'
+        return true
+      })
+      const choose = vi.fn(async () => choice)
+      const upload = vi.fn(async () => undefined)
+      const transport = vi.fn(async (name: string) =>
+        name === 'resources_grant_clipboard'
+          ? { id: 'png', name: 'clipboard.png', mimeType: 'image/png', sizeBytes: 5 }
+          : true,
+      )
+      const service = createDesktopResourceService({
+        currentDocument: () => ({
+          documentId: 'draft',
+          version: 1,
+          selectionRevision: 0,
+          saveLocationGeneration: 0,
+          ...draft,
+        }),
+        ensureDocumentSaved: save,
+        chooseDraftDestination: choose,
+        confirmUpload: upload,
+        transport: transport as import('./resource-service').DesktopResourceTransport,
+      })
+      const owner = service.adapterForPlugin('test.images')
+      const pasteId = service.grantClipboardPaste(event, {
+        signal: new AbortController().signal,
+        pluginId: 'test.images',
+      })
+      const prepared = await owner.adapter.prepareDocument({ pasteId })
+      expect(choose).toHaveBeenCalledOnce()
+      expect(save).toHaveBeenCalledTimes(choice === 'save' ? 1 : 0)
+      expect(transport).not.toHaveBeenCalled()
+      expect(prepared.status).toBe(choice === 'cancelled' ? 'cancelled' : 'ready')
+      if (prepared.status === 'ready') {
+        const source = await owner.adapter.choose(prepared.id)
+        expect(transport).toHaveBeenCalledWith(
+          'resources_grant_clipboard',
+          expect.objectContaining({ detached: choice !== 'save' }),
+        )
+        if (choice === 'upload') {
+          expect(upload).toHaveBeenCalledOnce()
+          expect(source).toBeNull()
+          expect(transport).toHaveBeenCalledWith('resources_release_source', { sourceId: 'png' })
+        } else expect(source?.id).toBe('png')
+      }
+      await expect(owner.adapter.prepareDocument({ pasteId })).rejects.toMatchObject({
+        code: 'invalid-token',
+      })
+      expect(choose).toHaveBeenCalledOnce()
+      owner.dispose()
+    },
+  )
 })

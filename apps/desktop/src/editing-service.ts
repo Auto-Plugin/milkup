@@ -88,6 +88,11 @@ export interface DesktopEditingServiceOptions {
     signal: AbortSignal,
   ): Promise<Omit<PluginEditingApplyRequest, 'snapshotId' | 'assetIds'>>
   readonly supportsAssets?: boolean
+  /** Expand bounded host-owned resource references after validating the untrusted edit. */
+  materializeAssets?(
+    snapshot: PluginEditingSnapshot,
+    request: PluginEditingApplyRequest,
+  ): PluginEditingApplyRequest
 }
 
 const MAX_TEXT = 65_536
@@ -180,7 +185,7 @@ export function createDesktopEditingService(options: DesktopEditingServiceOption
       // current document becomes editable again.
       if (lease.expected.readonly) fail('readonly')
       guard(lease.expected, signal)
-      const batch = prepareBatch(lease, request, pluginId, options.supportsAssets === true)
+      const batch = prepareBatch(lease, request, pluginId, options)
       const result = await options.commit(batch, () => guard(lease.expected, signal), signal)
       // The adapter's successful return is the commit point. Never report a
       // committed operation as aborted because disposal happened during paint.
@@ -275,16 +280,55 @@ async function capture(
   options: DesktopEditingServiceOptions,
   guard: () => void,
 ): Promise<PluginEditingSnapshot> {
-  if (!request || !['lines', 'selection'].includes(request.extent)) fail('invalid-input')
+  if (!request || !['lines', 'selection', 'insertion'].includes(request.extent))
+    fail('invalid-input')
   const before = request.beforeLines ?? 0,
     after = request.afterLines ?? 0
   if (![before, after].every((n) => Number.isInteger(n) && n >= 0 && n <= 128))
     fail('invalid-input')
-  if (request.extent === 'selection' && (before || after)) fail('invalid-input')
+  if (request.extent !== 'lines' && (before || after)) fail('invalid-input')
   if (expected.selection.ranges.length !== 1) fail('unsupported')
   const selected = expected.selection.main
   if (selected.to - selected.from > MAX_TEXT) fail('too-large')
   const source = expected.source
+  if (request.extent === 'insertion') {
+    // A prior inline image may occupy a multi-megabyte line. Never read or forward
+    // the rest of that line or a surrounding syntax window to insert at a caret.
+    const first = await source.lineAtPosition(selected.from)
+    guard()
+    let selectedText = ''
+    let count = 1
+    if (!selected.empty) {
+      const last = selected.to <= first.to ? first : await source.lineAtPosition(selected.to)
+      guard()
+      count = last.number - first.number + 1
+      if (count > MAX_LINES) fail('too-large')
+      if (first.number === last.number) {
+        selectedText = first.text.slice(selected.from - first.from, selected.to - first.from)
+      } else {
+        const range = await source.readLineWindow(first.number, last.number, MAX_TEXT)
+        guard()
+        selectedText = range.text.slice(selected.from - range.from, selected.to - range.from)
+      }
+    }
+    if (selectedText.length !== selected.to - selected.from) fail('invalid-snapshot')
+    return copyPluginEditingSnapshot({
+      id,
+      documentId: expected.documentId,
+      version: expected.version,
+      selectionRevision: expected.selectionRevision,
+      saveLocationGeneration: expected.saveLocationGeneration,
+      from: selected.from,
+      to: selected.to,
+      text: selectedText,
+      selection: { anchor: selected.anchor - selected.from, head: selected.head - selected.from },
+      startLine: first.number,
+      lineCount: count,
+      lineEnding: expected.lineEnding ?? (selectedText.includes('\r\n') ? 'crlf' : 'lf'),
+      mode: expected.mode,
+      context: { kind: 'unknown', complete: false },
+    })
+  }
   let remaining = MAX_TEXT,
     reads = 0
   const cache = new Map<string, DocumentLineWindow>()
@@ -485,7 +529,7 @@ function prepareBatch(
   lease: Lease,
   request: PluginEditingApplyRequest,
   pluginId: string,
-  supportsAssets: boolean,
+  options: DesktopEditingServiceOptions,
 ): DesktopEditingBatch {
   request = copyPluginEditingApplyRequest(request, lease.snapshot)
   if (!Array.isArray(request.changes) || request.changes.length > MAX_CHANGES) fail('invalid-input')
@@ -510,7 +554,10 @@ function prepareBatch(
     if (inserted > MAX_TEXT) fail('too-large')
     previous = change.to
   }
-  if (request.assetIds?.length && !supportsAssets) fail('unsupported')
+  if (request.assetIds?.length) {
+    if (!options.supportsAssets) fail('unsupported')
+    if (options.materializeAssets) request = options.materializeAssets(snapshot, request)
+  }
   const local = ChangeSet.of(request.changes)
   let next = '',
     offset = 0

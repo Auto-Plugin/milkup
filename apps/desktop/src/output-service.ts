@@ -1,4 +1,9 @@
-import { DocumentPresentationError, type EditorDocumentSource, type Line } from '@milkup/core'
+import {
+  DocumentPresentationError,
+  MemoryDocumentSource,
+  type EditorDocumentSource,
+  type Line,
+} from '@milkup/core'
 import {
   collectMarkdownImageResources,
   renderStaticMarkdownDocument,
@@ -14,7 +19,14 @@ import {
   type PluginOutputOperationOptions,
 } from '@milkup/plugin'
 import type { DesktopDocumentPresentationOptions } from './document-presentation-service'
+import { inlineImageDataUrl, type InlineImage } from './inline-image'
+import { LargeDocumentSource } from './large-document-source'
 import { collectOutputPresentations, type OutputPresentationOptions } from './output-presentations'
+import {
+  isFileImageReference,
+  isManagedResourceReference,
+  isRemoteImageReference,
+} from './resource-service'
 
 export interface DesktopOutputCurrent {
   readonly source: EditorDocumentSource
@@ -27,6 +39,7 @@ export interface DesktopOutputCurrent {
 }
 export interface DesktopOutputServiceOptions {
   readonly webKitGtkPrint?: boolean
+  readonly allowRemoteImage?: (url: string) => boolean
   readonly current: () => DesktopOutputCurrent | undefined
   readonly invoke: (command: string, args: Record<string, unknown>) => Promise<unknown>
   readonly renderers: DesktopDocumentPresentationOptions['renderers']
@@ -48,6 +61,102 @@ const fail = (code: ConstructorParameters<typeof PluginOutputError>[0]): never =
 }
 const clean = (value: string, max = 256) => value.replace(/[\x00-\x1f]/g, ' ').slice(0, max)
 const token = () => crypto.randomUUID().replaceAll('-', '')
+
+/** Network access is opt-in. Local paths and raster data still require native validation. */
+async function resolveOutputImage(
+  options: DesktopOutputServiceOptions,
+  documentId: string,
+  url: string,
+): Promise<InlineImage | undefined> {
+  if (isRemoteImageReference(url)) {
+    if (/^https:\/\/\//i.test(url) || options.allowRemoteImage?.(url) !== true) return
+    const result = await options.invoke('resources_fetch_image', { url })
+    return options.allowRemoteImage(url) === true ? (result as InlineImage) : undefined
+  }
+  if (!isManagedResourceReference(url) && !isFileImageReference(url)) return
+  return (await options.invoke('resources_resolve_image', {
+    documentId,
+    relativeUrl: url,
+  })) as InlineImage
+}
+
+async function collectOutputImages(
+  options: DesktopOutputServiceOptions,
+  documentId: string,
+  text: string,
+  assertCurrent: () => void,
+): Promise<Map<string, string>> {
+  const images = new Map<string, string>()
+  let encodedBytes = 0
+  for (const { url } of collectMarkdownImageResources(text)) {
+    assertCurrent()
+    const cached = images.get(url)
+    if (cached !== undefined) {
+      // A repeated URL only requires one decode, but is embedded at every use.
+      encodedBytes += cached.length
+      if (encodedBytes > STATIC_EXPORT_LIMITS.imageBytes) fail('too-large')
+      continue
+    }
+    images.set(url, '')
+    let image: InlineImage | undefined
+    try {
+      image = await resolveOutputImage(options, documentId, url)
+    } catch (error) {
+      assertCurrent()
+      if (error instanceof PluginOutputError) throw error
+      continue
+    }
+    assertCurrent()
+    if (!image) continue
+    const encoded = inlineImageDataUrl(image, STATIC_EXPORT_LIMITS.imageBytes - encodedBytes)
+    if (!encoded) continue
+    encodedBytes += encoded.length
+    images.set(url, encoded)
+  }
+  return images
+}
+
+/** An inline image can occupy one line longer than the native line-window limit.
+ * Assemble only bounded snapshots from the versioned, UTF-8 aligned chunk API. */
+async function readOutputChunks(
+  source: LargeDocumentSource,
+  length: number,
+  invoke: DesktopOutputServiceOptions['invoke'],
+  assertCurrent: () => void,
+): Promise<MemoryDocumentSource> {
+  if (length > STATIC_EXPORT_LIMITS.sourceUtf16 || source.lineCount > 200_000) fail('too-large')
+  const { documentId, version, sizeBytes } = source
+  const encoder = new TextEncoder()
+  let text = ''
+  for (let fromByte = 0; fromByte < sizeBytes;) {
+    assertCurrent()
+    const chunk = (await invoke('resources_read_document_chunk', {
+      documentId,
+      expectedVersion: version,
+      fromByte,
+    })) as { text: string; nextByte: number; totalBytes: number }
+    assertCurrent()
+    if (
+      !chunk ||
+      typeof chunk.text !== 'string' ||
+      chunk.text.length > 65536 ||
+      chunk.totalBytes !== sizeBytes ||
+      !Number.isSafeInteger(chunk.nextByte) ||
+      chunk.nextByte <= fromByte ||
+      chunk.nextByte > sizeBytes ||
+      chunk.nextByte - fromByte > 65536 ||
+      encoder.encode(chunk.text).byteLength !== chunk.nextByte - fromByte ||
+      text.length + chunk.text.length > length
+    )
+      fail('unavailable')
+    text += chunk.text
+    fromByte = chunk.nextByte
+  }
+  if (text.length !== length) fail('unavailable')
+  const snapshot = new MemoryDocumentSource({ documentId, version, text })
+  if (snapshot.lineCount !== source.lineCount) fail('unavailable')
+  return snapshot
+}
 
 /** Host-owned immutable HTML, resources and native leases. Plugins only receive metadata. */
 export function createDesktopOutputService(options: DesktopOutputServiceOptions) {
@@ -165,13 +274,35 @@ export function createDesktopOutputService(options: DesktopOutputServiceOptions)
               const budgetError = (error: unknown) =>
                 (error instanceof RangeError && /text budget/i.test(error.message)) ||
                 (typeof error === 'string' && /Line window exceeds text budget/i.test(error))
+              let memory = source instanceof MemoryDocumentSource ? source : undefined
+              const readWindow = async (first: number, last: number) => {
+                try {
+                  const window = await (memory ?? source).readLineWindow(first, last, 131072)
+                  assertCurrent()
+                  if (window.text.length > 131072) fail('unavailable')
+                  return window
+                } catch (error) {
+                  assertCurrent()
+                  if (first !== last || !budgetError(error)) throw error
+                  if (!memory && source instanceof LargeDocumentSource)
+                    memory = await readOutputChunks(source, length!, options.invoke, assertCurrent)
+                  if (!memory) throw error
+                  const window = await memory.readLineWindow(
+                    first,
+                    last,
+                    STATIC_EXPORT_LIMITS.sourceUtf16,
+                  )
+                  assertCurrent()
+                  if (window.text.length > STATIC_EXPORT_LIMITS.sourceUtf16) fail('too-large')
+                  return window
+                }
+              }
               const readLine = async (number: number) => {
                 try {
-                  const window = await source.readLineWindow(number, number, 131072)
+                  const window = await readWindow(number, number)
                   assertCurrent()
                   const line = window.lines[0]
-                  if (!line || line.number !== number || window.text.length > 131072)
-                    return fail('unavailable')
+                  if (!line || line.number !== number) return fail('unavailable')
                   return line
                 } catch (error) {
                   assertCurrent()
@@ -208,7 +339,7 @@ export function createDesktopOutputService(options: DesktopOutputServiceOptions)
                   window
                 for (;;) {
                   try {
-                    window = await source.readLineWindow(line, toLine, 131072)
+                    window = await readWindow(line, toLine)
                     break
                   } catch (error) {
                     assertCurrent()
@@ -221,7 +352,6 @@ export function createDesktopOutputService(options: DesktopOutputServiceOptions)
                 if (
                   window.fromLine !== line ||
                   window.toLine !== toLine ||
-                  window.text.length > 131072 ||
                   window.to - window.from !== window.text.length
                 )
                   fail('unavailable')
@@ -268,38 +398,11 @@ export function createDesktopOutputService(options: DesktopOutputServiceOptions)
                 completeEnd: !selected,
               })
               assertCurrent()
-              const images = new Map<string, string>()
-              let imageBytes = 0
-              if (request.resources === 'embed')
-                for (const image of collectMarkdownImageResources(text)) {
-                  if (images.has(image.url)) continue
-                  images.set(image.url, '')
-                  if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|\/)/i.test(image.url)) continue
-                  try {
-                    const value = (await options.invoke('resources_resolve_image', {
-                      documentId,
-                      relativeUrl: image.url,
-                    })) as { data: number[]; mimeType: string }
-                    assertCurrent()
-                    if (
-                      !['image/png', 'image/jpeg', 'image/webp'].includes(value.mimeType) ||
-                      !Array.isArray(value.data) ||
-                      !value.data.length ||
-                      value.data.length > 16 * 1024 * 1024 ||
-                      value.data.some((byte) => !Number.isInteger(byte) || byte < 0 || byte > 255)
-                    )
-                      continue
-                    imageBytes += value.data.length
-                    if (imageBytes > STATIC_EXPORT_LIMITS.imageBytes) fail('too-large')
-                    let binary = ''
-                    for (let offset = 0; offset < value.data.length; offset += 8192)
-                      binary += String.fromCharCode(...value.data.slice(offset, offset + 8192))
-                    images.set(image.url, `data:${value.mimeType};base64,${btoa(binary)}`)
-                  } catch (error) {
-                    assertCurrent()
-                    if (error instanceof PluginOutputError) throw error
-                  }
-                }
+              const images =
+                request.resources === 'embed'
+                  ? await collectOutputImages(options, documentId, text, assertCurrent)
+                  : new Map<string, string>()
+              assertCurrent()
               const title = clean(initial.title)
               const result = renderStaticMarkdownDocument(text, {
                 documentId,

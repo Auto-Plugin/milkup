@@ -17,7 +17,7 @@ function fixture() {
   }
   const calls = vi.fn(async (command: string) => {
     if (command === 'resources_choose_image')
-      return { id: 'source-1', name: 'photo.png', mimeType: 'image/png', sizeBytes: 100 }
+      return [{ id: 'source-1', name: 'photo.png', mimeType: 'image/png', sizeBytes: 100 }]
     if (command === 'resources_stage_image')
       return {
         id: 'transaction-1',
@@ -148,7 +148,7 @@ describe('desktop host-owned resource transactions', () => {
     const choice = f.choose()
     await vi.waitFor(() => expect(f.calls).toHaveBeenCalledOnce())
     f.owner.dispose()
-    pending.resolve({ id: 'source-1', name: 'photo.png', mimeType: 'image/png', sizeBytes: 100 })
+    pending.resolve([{ id: 'source-1', name: 'photo.png', mimeType: 'image/png', sizeBytes: 100 }])
     await expect(choice).rejects.toMatchObject({ code: 'aborted' })
     expect(f.calls).toHaveBeenCalledWith('resources_release_source', { sourceId: 'source-1' })
   })
@@ -261,7 +261,7 @@ describe('desktop host-owned resource transactions', () => {
     const f = fixture()
     expect(() =>
       f.service.grantPaste(
-        new File(['x'], 'x.png', { type: 'image/png' }),
+        [new File(['x'], 'x.png', { type: 'image/png' })],
         new Event('paste'),
         'test.images',
       ),
