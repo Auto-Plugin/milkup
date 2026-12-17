@@ -266,10 +266,65 @@ describe('controlled static HTML document', () => {
     expect(result.html).toContain('<img src="data:image/png;base64,AQID" alt="中文">')
     expect(result.warnings).toEqual([])
   })
+  it('exports nested images with separate escaped titles, alt text and link URLs', () => {
+    const image = String.raw`![图\] & <A>](<目录/图 (1).png> "图 \"标题\"")`
+    const source = `[${image}](https://example.invalid/view?a=1&b=2 '打开 <图>')`
+    expect(collectMarkdownImageResources(source)).toEqual([
+      { url: '目录/图 (1).png', from: 1, to: 1 + image.length },
+    ])
+    const resolveUrl = (url: string, kind: string) =>
+      kind === 'image' && url === '目录/图 (1).png' ? 'data:image/bmp;base64,AQID' : url
+    const result = render(source, { ...options, resolveUrl })
+    expect(result.warnings).toEqual([])
+    for (const html of [result.html, api.renderMarkdownDocumentHtml(source, { resolveUrl })]) {
+      expect(html).toContain('href="https://example.invalid/view?a=1&amp;b=2"')
+      expect(html).toContain('title="打开 &lt;图&gt;"')
+      expect(html).toContain(
+        '<img src="data:image/bmp;base64,AQID" alt="图] &amp; &lt;A&gt;" title="图 &quot;标题&quot;"></a>',
+      )
+    }
+  })
+  it('keeps the authorized image without navigating an unsafe wrapping link', () => {
+    const source = '[![图](data:image/gif;base64,AQID)](javascript:alert(1))'
+    const result = render(source, options)
+    expect(result.html).toContain('<img src="data:image/gif;base64,AQID" alt="图">')
+    expect(result.html).not.toContain('javascript:')
+    expect(result.warnings[0]?.code).toBe('unsafe-or-unresolved-link')
+  })
+  it('treats image alt text and titles as plain attributes beside rendered math', () => {
+    const image = '![价格 $5$ [^note]](<assets/a (1).png> "图 $title$")'
+    const source = `[${image}](https://example.invalid) $real$`
+    const result = render(source, {
+      ...options,
+      presentations: [batch(source, [fragment(source.indexOf('$real$'), source.length, math())])],
+      resolveUrl: (url, kind) => (kind === 'image' ? 'data:image/png;base64,AQID' : url),
+    })
+    expect(result.html).toContain('alt="价格 $5$ [^note]" title="图 $title$"')
+    expect(result.html).toContain('<math')
+    expect(result.warnings).toEqual([])
+  })
+  it('avoids fetching incomplete images or retaining omitted Base64 payloads in placeholders', () => {
+    expect(collectMarkdownImageResources('[![x](hidden.png)](')).toEqual([])
+    expect(collectMarkdownImageResources('![x](')).toEqual([])
+    const source = '![示例](data:image/webp;base64,AQID)'
+    for (const result of [
+      render(source, { ...options, imageMode: 'omit' }),
+      render(source, { ...options, resolveUrl: () => '' }),
+    ]) {
+      expect(result.html).toContain('<span class="image-placeholder">示例</span>')
+      expect(result.html).not.toContain('base64,AQID')
+    }
+  })
+  it('bounds resource enumeration before performing any image reads', () => {
+    const source = '![](a.png) '.repeat(STATIC_EXPORT_LIMITS.imageReferences + 1)
+    expect(() => collectMarkdownImageResources(source)).toThrow('image reference limit')
+  })
   it.each([
     '',
     'https://example.com/x.png',
     'data:image/svg+xml;base64,PHN2Zz4=',
+    'data:image/png;base64,AAA',
+    'data:image/bmp;base64,AA"A',
     'data:text/html;base64,eA==',
   ])('reports missing/remote/unsafe images: %s', (url) => {
     const result = render('![image](relative.png)', { ...options, resolveUrl: () => url })

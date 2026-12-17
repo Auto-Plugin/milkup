@@ -1,5 +1,6 @@
 import { parseInline, parseMarkdown } from '@milkup/markdown'
 import type { SourceRange, SyntaxNode } from '@milkup/markdown'
+import { embeddedImage, imageAlt, inlineTitle } from './inline-attributes'
 
 export type ExportUrlKind = 'link' | 'image'
 export type ExportUrlResolver = (url: string, kind: ExportUrlKind) => string
@@ -252,7 +253,7 @@ function renderLink(source: string, node: SyntaxNode, context: RenderContext): s
   const href = safeLegacyUrl(context.resolveUrl?.(destination, 'link') ?? destination, 'link')
   const label = renderInlineNodes(source, node.children ?? [], context)
 
-  return `<a href="${escapeHtmlAttribute(href)}">${label}</a>`
+  return `<a href="${escapeHtmlAttribute(href)}"${inlineTitle(node, escapeHtmlAttribute)}>${label}</a>`
 }
 
 function renderImage(source: string, node: SyntaxNode, context: RenderContext): string {
@@ -266,7 +267,7 @@ function renderImage(source: string, node: SyntaxNode, context: RenderContext): 
       : joinRanges(source, [node.contentRanges?.[0]].filter(isRange))
   const src = safeLegacyUrl(context.resolveUrl?.(destination, 'image') ?? destination, 'image')
 
-  return `<img src="${escapeHtmlAttribute(src)}" alt="${escapeHtmlAttribute(alt)}">`
+  return `<img src="${escapeHtmlAttribute(src)}" alt="${escapeHtmlAttribute(imageAlt(alt))}"${inlineTitle(node, escapeHtmlAttribute)}>`
 }
 
 function renderAutolink(node: SyntaxNode, context: RenderContext): string {
@@ -308,10 +309,6 @@ function clamp(value: number, min: number, max: number): number {
 function safeLegacyUrl(url: string, kind: ExportUrlKind): string {
   const compact = url.replace(/[\u0000-\u0020\u007f]/g, '')
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(compact)?.[1]?.toLowerCase()
-  if (scheme === 'data')
-    return kind === 'image' &&
-      /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+=*$/i.test(url)
-      ? url
-      : ''
+  if (scheme === 'data') return kind === 'image' && embeddedImage(url) ? url : ''
   return scheme && !['http', 'https', 'mailto', 'tel', 'file'].includes(scheme) ? '' : url
 }

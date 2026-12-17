@@ -9,6 +9,7 @@ import {
   type DocumentRendererDeclaration,
 } from '@milkup/core'
 import { parseMarkdown, parseInline, type SourceRange, type SyntaxNode } from '@milkup/markdown'
+import { embeddedImage, imageAlt, inlineTitle } from './inline-attributes'
 import type { ExportUrlResolver } from './markdown-html'
 
 export interface ExportPresentationBatch {
@@ -46,6 +47,7 @@ export const STATIC_EXPORT_LIMITS = Object.freeze({
   sourceUtf16: 2 * 1024 * 1024,
   htmlBytes: 32 * 1024 * 1024,
   imageBytes: 32 * 1024 * 1024,
+  imageReferences: 4096,
   outputBytes: 64 * 1024 * 1024,
 })
 const escape = (value: string): string =>
@@ -55,14 +57,20 @@ const escape = (value: string): string =>
   )
 const bytes = (value: string): number => new TextEncoder().encode(value).byteLength
 const destination = (node: SyntaxNode): string => String(node.data?.destination ?? '')
+const hasImage = (node: SyntaxNode): boolean =>
+  node.type === 'image' || !!node.children?.some(hasImage)
 
 /** Enumerates only parser-recognized image uses, excluding code and raw HTML. */
 export function collectMarkdownImageResources(source: string): readonly MarkdownImageResource[] {
   assertSource(source)
   const resources: MarkdownImageResource[] = []
   const visitInline = (node: SyntaxNode): void => {
-    if (node.type === 'image')
+    if (node.status !== 'valid') return
+    if (node.type === 'image' && destination(node)) {
+      if (resources.length >= STATIC_EXPORT_LIMITS.imageReferences)
+        throw new RangeError('Static export image reference limit exceeded')
       resources.push({ url: destination(node), from: node.from, to: node.to })
+    }
     for (const child of node.children ?? []) visitInline(child)
   }
   const visitBlock = (node: SyntaxNode): void => {
@@ -226,7 +234,9 @@ class StaticRenderer {
     // Keep search ranges continuous across optional Latin ligatures in WebKitGTK.
     // A literal ligature stays in the source. Its CJK subset can have a shallow
     // descent, while WebView2 needs more clearance below the same characters.
-    const printText = this.options.webKitGtkPrint ? ';font-variant-ligatures:no-common-ligatures' : ''
+    const printText = this.options.webKitGtkPrint
+      ? ';font-variant-ligatures:no-common-ligatures'
+      : ''
     const underlineOffset = this.options.webKitGtkPrint ? '0.12em' : '0.18em'
     const css = `:root{color-scheme:light}*{box-sizing:border-box}body{margin:0 auto;padding:24px;max-width:1000px;color:#202124;background:#fff;font-family:"Noto Sans CJK SC","Microsoft YaHei","PingFang SC",sans-serif;line-height:1.65;overflow-wrap:anywhere;word-break:normal}h1,h2,h3,h4,h5,h6{line-height:1.3;break-after:avoid}p{orphans:3;widows:3}table{border-collapse:collapse;width:100%;table-layout:auto;margin:1em 0}th,td{border:1px solid #999;padding:.4em .6em;overflow-wrap:anywhere}thead{display:table-header-group}tfoot{display:table-footer-group}tr{break-inside:avoid}pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-all;padding:1em;background:#f4f4f4;break-inside:auto}code{font-family:"Noto Sans Mono CJK SC",monospace}blockquote{margin-left:0;padding-left:1em;border-left:3px solid #aaa}img,svg{max-width:100%;height:auto}math[display=block]{display:block;margin:1em 0;overflow-wrap:anywhere}.heading-lead{display:contents}.presentation-block{text-align:center;break-inside:avoid}.source-fallback{white-space:pre-wrap}.export-warning{color:#6b3a00;background:#fff4db;padding:.3em .6em;font-size:.9em}.image-placeholder{border:1px dashed #888;padding:.4em}a{color:#164c96} @page{size:${size}${orientation};margin:16mm}@media print{.heading-lead{display:block;break-inside:avoid;page-break-inside:avoid}aside.export-warning{break-inside:avoid;page-break-inside:avoid}body{max-width:none;margin:0;padding:0${printText}}a{color:inherit;text-decoration:underline;text-underline-offset:${underlineOffset}}.presentation-block,img,svg{break-inside:avoid}pre{break-inside:auto}table{break-inside:auto}thead{display:table-header-group}}`
     const csp =
@@ -446,17 +456,22 @@ class StaticRenderer {
     // Fallback detection only: ordinary escaping must not consume extension source.
     const opaque: SourceRange[] = []
     const protect = (node: SyntaxNode): void => {
-      if (node.type === 'inlineCode' || node.type === 'escape') opaque.push(node)
-      if (node.type === 'link' || node.type === 'image') {
+      if (node.type === 'inlineCode' || node.type === 'escape' || node.type === 'image')
+        opaque.push(node)
+      for (const child of node.children ?? []) protect(child)
+      if (node.type === 'link') {
         const target = node.contentRanges?.[1]
         if (target) opaque.push(target)
       }
-      for (const child of node.children ?? []) protect(child)
     }
     for (const node of nodes) protect(node)
-    for (let index = from; index < to; index++) {
+    for (let index = from, next = 0; index < to; index++) {
+      while (next < opaque.length && opaque[next]!.to <= index) next++
+      if (opaque[next]?.from === index) {
+        index = opaque[next]!.to - 1
+        continue
+      }
       if (this.source[index] !== '$' && this.source.slice(index, index + 2) !== '[^') continue
-      if (opaque.some((r) => index >= r.from && index < r.to)) continue
       if (this.fragments.some((f) => index >= f.from && index < f.to)) continue
       return this.raw(
         from,
@@ -476,6 +491,7 @@ class StaticRenderer {
       }
       const fragment = this.fragments.find(
         (f) =>
+          node.type !== 'image' &&
           !this.used.has(f) &&
           f.layout === 'inline' &&
           f.from >= node.from &&
@@ -559,6 +575,10 @@ class StaticRenderer {
       /[\u0000-\u0020\u007f\\]/.test(resolved) ||
       !/^(?:https?:\/\/|mailto:|tel:|#)/i.test(resolved)
     ) {
+      if (hasImage(node)) {
+        this.warn('unsafe-or-unresolved-link', node.from, node.to, '图片外链不可用，保留图片内容。')
+        return `<span>${label}</span>`
+      }
       this.warn(
         'unsafe-or-unresolved-link',
         node.from,
@@ -567,36 +587,33 @@ class StaticRenderer {
       )
       return `<span>${escape(this.source.slice(node.from, node.to))}</span>`
     }
-    return `<a href="${escape(resolved)}" rel="noreferrer">${label}</a>`
+    return `<a href="${escape(resolved)}" rel="noreferrer"${inlineTitle(node, escape)}>${label}</a>`
   }
   private image(node: SyntaxNode): string {
     const url = destination(node)
+    const alt = imageAlt(String(node.data?.label ?? ''))
+    const placeholder = () => {
+      const label = /^data:/i.test(url) ? alt || '内嵌图片' : this.source.slice(node.from, node.to)
+      return `<span class="image-placeholder">${escape(label)}</span>`
+    }
     if (this.options.imageMode === 'omit') {
-      this.warn('image-omitted', node.from, node.to, '按导出选项省略图片；保留占位与原始地址。')
-      return `<span class="image-placeholder">${escape(this.source.slice(node.from, node.to))}</span>`
+      this.warn('image-omitted', node.from, node.to, '按导出选项省略图片，保留占位。')
+      return placeholder()
     }
     const resolved = this.options.resolveUrl?.(url, 'image') ?? url
     if (resolved.length + this.imageBytes > STATIC_EXPORT_LIMITS.imageBytes)
       throw new RangeError('Static export embedded image byte limit exceeded')
-    const comma = resolved.indexOf(',')
-    const payload = resolved.slice(comma + 1)
-    if (
-      !/^data:image\/(?:png|jpeg|gif|webp);base64$/i.test(resolved.slice(0, comma)) ||
-      !payload.length ||
-      payload.length % 4 !== 0 ||
-      !/^[A-Za-z0-9+/]*={0,2}$/.test(payload)
-    ) {
+    if (!embeddedImage(resolved)) {
       this.warn(
         'image-unavailable',
         node.from,
         node.to,
-        '图片未获授权、缺失或无法离线内嵌；保留占位与原始地址。',
+        '图片未获授权、缺失或无法离线内嵌，保留占位。',
       )
-      return `<span class="image-placeholder">${escape(this.source.slice(node.from, node.to))}</span>`
+      return placeholder()
     }
-    this.imageBytes += bytes(resolved)
-    if (this.imageBytes > STATIC_EXPORT_LIMITS.imageBytes)
-      throw new RangeError('Static export embedded image byte limit exceeded')
-    return `<img src="${escape(resolved)}" alt="${escape(String(node.data?.label ?? ''))}">`
+    // The validated data URL is ASCII, so its encoded byte count equals its length.
+    this.imageBytes += resolved.length
+    return `<img src="${resolved}" alt="${escape(alt)}"${inlineTitle(node, escape)}>`
   }
 }
