@@ -62,11 +62,14 @@ export type {
 } from './editing-context'
 
 export type { EditorPresentation } from './presentation'
+export { getPreviewImageResource } from './image-presentation'
+export { openImagePreview, type ImagePreviewOptions } from './image-preview-dialog'
+export type { ResolvedImageResource } from './image-resource'
 export type {
   EmptyPasteHandler,
   ImagePasteHandler,
+  ImagePresentationConfig,
   ImageResolver,
-  ResolvedImageResource,
 } from './image-presentation'
 
 export { createDocumentPresentationNode } from './document-presentation'

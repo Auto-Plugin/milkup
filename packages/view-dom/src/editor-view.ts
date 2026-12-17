@@ -17,7 +17,12 @@ import {
   typedListMarker,
 } from './list-presentation'
 import { createControlledRendererNodes } from './controlled-renderer'
-import { ImagePasteSession, ImagePresentation } from './image-presentation'
+import {
+  ImagePasteSession,
+  ImagePresentation,
+  dataAddressSegments,
+  markInlineImage,
+} from './image-presentation'
 import {
   editingContextFromState,
   type EditingSelection,
@@ -337,8 +342,31 @@ export class EditorView {
       },
       config.onEmptyPaste,
     )
-    this.images = new ImagePresentation(this.contentDOM, config.imageResolver, () => {
-      if (!this.destroyed) this.renderSelectionAndCursor()
+    this.imagePaste.bindDrop(
+      this.dom,
+      () => this.editable && !this.isComposing,
+      (event) => {
+        const position = this.positionFromLineEvent(event)
+        if (position === undefined) return
+        this.dispatch({ selection: Selection.cursor(position), addToHistory: false })
+        this.inputDOM.focus({ preventScroll: true })
+        return this.currentState.selection.main
+      },
+    )
+    this.images = new ImagePresentation(this.contentDOM, config, {
+      layout: () => {
+        if (!this.destroyed) this.renderSelectionAndCursor()
+      },
+      canInteract: () => !this.destroyed && !this.isComposing && this.mode !== 'source',
+      select: (from, to) => {
+        if (!this.editable || this.mode !== 'live') return
+        this.dispatch({
+          selection: Selection.range(from, to),
+          origin: { type: 'command', id: 'view.pointer.imageSelection' },
+          addToHistory: false,
+        })
+        this.inputDOM.focus({ preventScroll: true })
+      },
     })
     this.documentPresentation = new DocumentPresentation(
       this.dom,
@@ -560,6 +588,12 @@ export class EditorView {
       this.selectionGeneration++
     this.currentState = state
     const documentChanged = transactions.some(transactionChangesDocument)
+    if (
+      !documentChanged &&
+      previousState.doc !== state.doc &&
+      previousState.doc.text === state.doc.text
+    )
+      this.images.refresh()
 
     if (documentChanged || previousState.doc.text !== state.doc.text) {
       const previousRoot = this.markdownParseState.cache.root
@@ -709,7 +743,7 @@ export class EditorView {
   }
 
   destroy(): void {
-    this.imagePaste.abort()
+    this.imagePaste.destroy()
     this.images.destroy()
     this.documentPresentation.destroy()
     this.destroyed = true
@@ -880,6 +914,7 @@ export class EditorView {
         { controlledRenderers: this.controlledRenderers, typedListMarkers: this.typedListMarkers },
       )
       const scrollLeft = previousLineDOM.scrollLeft
+      this.images.retainForRender([nextLineDOM])
       previousLineDOM.replaceWith(nextLineDOM)
       nextLineDOM.scrollLeft = scrollLeft
     }
@@ -2866,14 +2901,7 @@ function renderInlineNode(
   span.dataset.status = node.status
   span.dataset.syntaxVisible = String(shouldShowInlineSyntax(node, selection))
   span.replaceChildren(...renderInlineNodePieces(document, source, selection, node))
-  if (
-    node.type === 'image' &&
-    node.status === 'valid' &&
-    typeof node.data?.destination === 'string'
-  ) {
-    span.dataset.imageUrl = node.data.destination
-    span.dataset.imageAlt = typeof node.data.label === 'string' ? node.data.label : ''
-  }
+  if (node.type === 'image') markInlineImage(span, node, selection)
   if (node.type === 'strikethrough') span.style.textDecoration = 'line-through'
   if (node.type === 'hardBreak' && node.data?.kind === 'html')
     span.append(document.createElement('br'))
@@ -3145,7 +3173,16 @@ export function buildLineProjection(
         appendSegment(nodePos, piece.from, 'text', false)
       }
 
-      if (piece.kind === 'content' && node.children?.some((child) => child.type !== 'text')) {
+      const address =
+        node.type === 'image' && node.contentRanges?.[1]?.from === piece.from
+          ? dataAddressSegments(source.slice(piece.from, piece.to), piece.from, selection)
+          : undefined
+      if (address) {
+        for (const part of address) appendSegment(part.from, part.to, piece.kind, part.hidden)
+      } else if (
+        piece.kind === 'content' &&
+        node.children?.some((child) => child.type !== 'text')
+      ) {
         for (const segment of buildLineProjection(source, selection, piece.from, piece.to)
           .segments) {
           appendSegment(segment.sourceFrom, segment.sourceTo, segment.kind, segment.hidden)

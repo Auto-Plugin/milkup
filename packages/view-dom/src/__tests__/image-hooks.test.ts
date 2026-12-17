@@ -229,6 +229,7 @@ for (const windowed of [false, true]) {
       ? new SourceDocumentView({
           parent: document.createElement('main'),
           source: new MemoryDocumentSource({ documentId: 'revision', document: doc }),
+          editable: true,
         })
       : new EditorView({ parent: document.createElement('main'), state: new EditorState({ doc }) })
     views.push(view)

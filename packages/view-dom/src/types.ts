@@ -2,7 +2,11 @@ import type { DocumentPresentationConfig } from './document-presentation'
 import type { EditorState, Line, TextRange, Transaction } from '@milkup/core'
 import type { EditorPresentation } from './presentation'
 import type { AssetProvider } from '@milkup/assets'
-import type { EmptyPasteHandler, ImagePasteHandler, ImageResolver } from './image-presentation'
+import type {
+  EmptyPasteHandler,
+  ImagePasteHandler,
+  ImagePresentationConfig,
+} from './image-presentation'
 
 export type ViewMode = 'source' | 'live' | 'preview'
 
@@ -119,11 +123,10 @@ export interface VirtualViewportConfig {
   readonly viewportHeight?: number
 }
 
-export interface EditorViewConfig {
+export interface EditorViewConfig extends ImagePresentationConfig {
   readonly documentPresentation?: DocumentPresentationConfig
   readonly onImagePaste?: ImagePasteHandler
   readonly onEmptyPaste?: EmptyPasteHandler
-  readonly imageResolver?: ImageResolver
   readonly presentation?: EditorPresentation
   readonly parent: HTMLElement
   readonly state: EditorState

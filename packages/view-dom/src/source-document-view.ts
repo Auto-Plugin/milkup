@@ -36,9 +36,10 @@ import { MeasuredLineHeights } from './measured-line-heights'
 import {
   ImagePasteSession,
   ImagePresentation,
+  markInlineImage,
   type ImagePasteHandler,
   type EmptyPasteHandler,
-  type ImageResolver,
+  type ImagePresentationConfig,
 } from './image-presentation'
 import {
   editingContextFromState,
@@ -89,11 +90,10 @@ import {
 } from './source-position-mapping'
 import type { SearchHighlight, ViewMode, VirtualViewportConfig } from './types'
 
-export interface SourceDocumentViewConfig {
+export interface SourceDocumentViewConfig extends ImagePresentationConfig {
   readonly documentPresentation?: DocumentPresentationConfig
   readonly onImagePaste?: ImagePasteHandler
   readonly onEmptyPaste?: EmptyPasteHandler
-  readonly imageResolver?: ImageResolver
   readonly presentation?: EditorPresentation
   readonly parent: HTMLElement
   readonly source: EditorDocumentSource
@@ -635,12 +635,40 @@ export class SourceDocumentView {
       },
       config.onEmptyPaste,
     )
-    this.images = new ImagePresentation(this.contentDOM, config.imageResolver, () => {
-      if (!this.destroyed) {
+    this.imagePaste.bindDrop(
+      this.dom,
+      () =>
+        this.editable &&
+        !this.hasPendingComposition &&
+        !!this.renderedSourceWindow &&
+        this.renderedDocumentVersion === this.currentSource.version,
+      (event) => {
+        const position = this.positionFromLineEvent(event)
+        if (position === undefined) return
+        this.setSelection(Selection.cursor(position))
+        this.inputDOM.focus({ preventScroll: true })
+        return this.currentSelection().main
+      },
+    )
+    this.images = new ImagePresentation(this.contentDOM, config, {
+      layout: () => {
+        if (this.destroyed) return
         this.measureTableRows()
         this.renderSelection()
         this.renderCursor()
-      }
+        this.renderSearchHighlights()
+      },
+      canInteract: () =>
+        !this.destroyed &&
+        !this.hasPendingComposition &&
+        this.mode !== 'source' &&
+        !!this.renderedSourceWindow &&
+        this.renderedDocumentVersion === this.currentSource.version,
+      select: (from, to) => {
+        if (!this.editable || this.mode !== 'live') return
+        this.setSelection(Selection.range(from, to))
+        this.inputDOM.focus({ preventScroll: true })
+      },
     })
     this.documentPresentationEnabled = config.documentPresentation !== undefined
     this.documentPresentation = new DocumentPresentation(
@@ -871,6 +899,7 @@ export class SourceDocumentView {
     this.imagePaste.abort()
     this.navigationRevision += 1
     const documentChanged = source.documentId !== this.currentSource.documentId
+    if (documentChanged) this.images.retireDocument()
     // A whole-source replacement has no change map. Only keep local markers
     // across our own committed edits or a refresh of the same source revision.
     if (
@@ -945,6 +974,7 @@ export class SourceDocumentView {
     this.presentationReadRevision += 1
     this.presentationFenceReads.clear()
     this.mode = mode
+    if (mode === 'source') this.images.retireDocument()
     if (mode === 'preview') this.imagePaste.abort()
     this.dom.dataset.editable = String(this.editable)
     this.inputDOM.readOnly = !this.editable
@@ -1235,6 +1265,10 @@ export class SourceDocumentView {
     this.latestAppliedRequestId = request.id
     // A model snapshot becomes reusable only after its rows and overlays commit.
     this.completedSourceEditRevision = undefined
+    const retainImages =
+      !!this.renderedSourceWindow &&
+      this.renderedDocumentVersion === renderVersion &&
+      this.contentDOM.dataset.renderMode === renderMode
     this.renderedSourceWindow = rendered.sourceWindow
     this.renderedDocumentVersion = renderVersion
     this.tableStarts = rendered.tableStarts ?? []
@@ -1253,6 +1287,7 @@ export class SourceDocumentView {
       ]),
     )
     const presentationMeasured = this.documentPresentation.updateContent(() => {
+      if (retainImages) this.images.retainForRender(rendered.lines)
       this.contentDOM.replaceChildren(
         renderSpacer(
           this.ownerDocument,
@@ -1366,7 +1401,7 @@ export class SourceDocumentView {
   destroy(): void {
     this.presentationReadRevision += 1
     this.presentationFenceReads.clear()
-    this.imagePaste.abort()
+    this.imagePaste.destroy()
     this.images.destroy()
     this.documentPresentation.destroy()
     this.destroyed = true
@@ -3889,8 +3924,10 @@ export class SourceDocumentView {
         active.classList.contains('milkup-task-marker')
           ? active.dataset.from
           : undefined
+      this.images.retainForRender([replacement])
       current.replaceWith(replacement)
       replacement.scrollLeft = scrollLeft
+      if (replacement.querySelector('.milkup-image-preview')) this.measureTableRows()
       syncTaskAvailability(replacement, this.editable && !!this.onEdit && !this.taskTogglePending)
       if (focusedTask !== undefined)
         replacement
@@ -4561,14 +4598,7 @@ function renderInlineNode(
   span.dataset.status = node.status
   span.dataset.syntaxVisible = String(shouldShowInlineSyntax(line, node, selection))
   span.replaceChildren(...renderInlineNodePieces(document, line, selection, node))
-  if (
-    node.type === 'image' &&
-    node.status === 'valid' &&
-    typeof node.data?.destination === 'string'
-  ) {
-    span.dataset.imageUrl = node.data.destination
-    span.dataset.imageAlt = typeof node.data.label === 'string' ? node.data.label : ''
-  }
+  if (node.type === 'image') markInlineImage(span, node, selection)
   if (node.type === 'strikethrough') span.style.textDecoration = 'line-through'
   if (node.type === 'hardBreak' && node.data?.kind === 'html')
     span.append(document.createElement('br'))
