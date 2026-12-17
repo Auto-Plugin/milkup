@@ -12,6 +12,12 @@ const state = (patch: Partial<State> = {}): State => ({
   initializing: false,
   policy: 'assets',
   alt: '',
+  directory: 'images',
+  title: '',
+  link: '',
+  linkTitle: '',
+  url: '',
+  details: false,
   ...patch,
 })
 function flatten(node: SdkRendererOutput): Exclude<SdkRendererOutput, string>[] {
@@ -25,14 +31,14 @@ describe('controlled image UI and command lifecycle', () => {
     expect(
       nodes.filter((node) => node.type === 'field').map((node) => [node.key, node.label]),
     ).toEqual([
-      ['policy', '资源目录'],
+      ['policy', '保存方式'],
       ['alt', '替代文本'],
     ])
     expect(
       nodes
         .find((node) => node.type === 'field' && node.key === 'policy')
         ?.options?.map((option) => option.value),
-    ).toEqual(['assets', 'document-assets'])
+    ).toEqual(['document', 'assets', 'document-assets', 'custom', 'folder', 'base64', 'upload'])
   })
   it('keeps malicious filename and error text as text, never HTML', () => {
     const nodes = flatten(

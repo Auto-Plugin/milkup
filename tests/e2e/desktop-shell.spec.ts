@@ -807,7 +807,7 @@ async function openImagesPanel(page: Page): Promise<void> {
       '[data-plugin-action="open-ui"][data-plugin-id="milkup.images"][data-plugin-ui-id="images-panel"]',
     )
     .click()
-  await expect(imagesPanel(page).getByLabel('资源目录', { exact: true })).toBeEnabled()
+  await expect(imagesPanel(page).getByLabel('保存方式', { exact: true })).toBeEnabled()
 }
 async function closeImagesPanel(page: Page): Promise<void> {
   await page.keyboard.press('Escape')

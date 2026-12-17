@@ -258,7 +258,7 @@ describe('independent image import workflow', () => {
     }
     const controller = createController(storage, vi.fn())
     await controller.ready
-    expect(controller.state.policy).toBe('assets')
+    expect(controller.state.policy).toBe('document')
     expect(controller.state.warning).toBeTruthy()
     expect(controller.state.warning).not.toContain('/secret')
   })
@@ -310,7 +310,7 @@ describe('independent image import workflow', () => {
     const gate = deferred<string | null>()
     const controller = createController({ ...f.storage, getItem: () => gate.promise }, vi.fn())
     const work = controller.paste(f.host, { grantId: 'paste-1' })
-    await vi.waitFor(() => expect(f.host.resources.choose).toHaveBeenCalled())
+    expect(f.host.resources.prepareDocument).not.toHaveBeenCalled()
     expect(f.host.resources.stage).not.toHaveBeenCalled()
     gate.resolve('document-assets')
     await work
@@ -337,5 +337,95 @@ describe('independent image import workflow', () => {
     await f.controller.paste(f.host, { grantId: 'rejected-grant' })
     expect(f.host.resources.prepareDocument).not.toHaveBeenCalled()
     expect(f.host.resources.abort).toHaveBeenCalledWith('rejected-grant')
+  })
+})
+
+describe('image destinations and batch edits', () => {
+  it('inserts a titled linked image with all user text escaped', async () => {
+    const f = fixture()
+    await f.controller.ready
+    f.controller.change('alt', '图 [1]')
+    f.controller.change('link', 'https://example.test/page(1)')
+    f.controller.change('title', '插图 "一"')
+    f.controller.change('linkTitle', '原文')
+    f.controller.change('url', 'https://example.test/image(a).png')
+    await f.controller.insertUrl(f.host)
+    expect(f.host.resources.prepareDocument).not.toHaveBeenCalled()
+    expect(f.host.editing.apply.mock.calls[0][0].changes[0].insert).toBe(
+      '[![图 \\[1\\]](https://example.test/image%28a%29.png "插图 \\"一\\"")](https://example.test/page%281%29 "原文")',
+    )
+    expect(f.host.editing.apply.mock.calls[0][0]).not.toHaveProperty('assetIds')
+  })
+  it('preserves chosen order and creates one undoable edit for the whole batch', async () => {
+    const f = fixture()
+    await f.controller.ready
+    f.controller.change('policy', 'base64')
+    f.host.resources.choose.mockResolvedValue({
+      id: 's1',
+      name: 'x.png',
+      mimeType: 'image/png',
+      sizeBytes: 64,
+      additionalIds: ['s2', 's3'],
+    })
+    f.host.resources.stage.mockImplementation(async ({ sourceId }) => ({
+      ...asset,
+      id: sourceId + 'a',
+      reference: 'milkup-asset:' + sourceId + 'a',
+    }))
+    await f.controller.paste(f.host, { grantId: 'grant' })
+    expect(f.host.resources.prepareDocument).toHaveBeenCalledWith(
+      { destination: 'base64', pasteId: 'grant' },
+      expect.anything(),
+    )
+    expect(f.host.editing.capture).toHaveBeenCalledWith({ extent: 'insertion' }, expect.anything())
+    expect(f.host.editing.apply).toHaveBeenCalledOnce()
+    const request = f.host.editing.apply.mock.calls[0][0]
+    expect(request.assetIds).toEqual(['s1a', 's2a', 's3a'])
+    expect(request.changes[0].insert).toBe(
+      '![](milkup-asset:s1a)\n![](milkup-asset:s2a)\n![](milkup-asset:s3a)',
+    )
+    expect(f.host.resources.abort).not.toHaveBeenCalledWith('s1a')
+  })
+  it('releases every grant and earlier file on a later import error', async () => {
+    const f = fixture()
+    await f.controller.ready
+    f.host.resources.choose.mockResolvedValue({
+      id: 's1',
+      name: 'x.png',
+      mimeType: 'image/png',
+      sizeBytes: 64,
+      additionalIds: ['s2', 's3'],
+    })
+    f.host.resources.stage
+      .mockResolvedValueOnce(asset)
+      .mockRejectedValueOnce({ code: 'unavailable' })
+    await f.controller.choose(f.host)
+    expect(f.controller.state.phase).toBe('error')
+    expect(f.host.editing.apply).not.toHaveBeenCalled()
+    for (const id of ['s1', 's2', 's3', 'asset-1'])
+      expect(f.host.resources.abort).toHaveBeenCalledWith(id)
+    expect(f.host.editing.release).toHaveBeenCalledWith('snapshot-1')
+  })
+  it('normalizes a relative directory and rejects unsafe paths or URLs before invoking the host', async () => {
+    const f = fixture()
+    await f.controller.ready
+    f.controller.change('policy', 'custom')
+    for (const directory of ['/folder', 'C:\\private', '../escape', 'icons//folder', '']) {
+      f.controller.change('directory', directory)
+      await f.controller.choose(f.host)
+      expect(f.controller.state.invalidOptions).toBeTruthy()
+      expect(f.host.resources.prepareDocument).not.toHaveBeenCalled()
+    }
+    f.controller.change('directory', './images/插图/')
+    await f.controller.choose(f.host)
+    expect(f.host.resources.stage).toHaveBeenCalledWith(
+      expect.objectContaining({ strategy: 'custom', directory: 'images/插图' }),
+      expect.anything(),
+    )
+    f.controller.change('url', 'javascript:alert(1)')
+    await f.controller.insertUrl(f.host)
+    expect(f.host.editing.apply).toHaveBeenCalledOnce()
+    await f.controller.close()
+    expect(f.controller.state.invalidOptions).toBeUndefined()
   })
 })

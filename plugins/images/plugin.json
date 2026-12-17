@@ -1,13 +1,13 @@
 {
   "id": "milkup.images",
   "name": "图片与资源",
-  "version": "1.0.0",
-  "description": "选择或粘贴本地图片，先安全保存资源，再插入 Markdown 引用；支持资源目录策略与取消。",
+  "version": "1.1.0",
+  "description": "选择、粘贴或拖入图片，保存到本地、嵌入文档或上传到自选图床。单击编辑，双击查看大图。",
   "host": "worker",
   "main": "./dist/plugin.js",
   "engines": {
     "milkup": "^2.0.0-0",
-    "pluginSdk": "^0.3.2"
+    "pluginSdk": "^0.3.9"
   },
   "permissions": ["document:read", "document:write", "images:import"],
   "icon": "assets/images.png",
@@ -20,6 +20,16 @@
         "action": "images.choose"
       },
       {
+        "id": "images.details",
+        "title": "切换标题、链接和网络图片选项",
+        "action": "images.details"
+      },
+      {
+        "id": "images.insertUrl",
+        "title": "插入图片网址",
+        "action": "images.insertUrl"
+      },
+      {
         "id": "images.paste",
         "title": "粘贴图片",
         "action": "images.paste",
@@ -27,10 +37,10 @@
           "type": "object",
           "properties": {
             "grantId": {
-              "type": "string"
+              "type": "string",
+              "required": true
             }
-          },
-          "required": ["grantId"]
+          }
         }
       },
       {
@@ -41,13 +51,14 @@
           "type": "object",
           "properties": {
             "field": {
-              "type": "string"
+              "type": "string",
+              "required": true
             },
             "value": {
-              "type": "string"
+              "type": "string",
+              "required": true
             }
-          },
-          "required": ["field", "value"]
+          }
         }
       },
       {

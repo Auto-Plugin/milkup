@@ -33,10 +33,28 @@ describe('image text and policy boundaries', () => {
   it('limits alt text before it enters an editing request', () => {
     expect(() => markdownImage('a'.repeat(513), 'assets/image.png')).toThrow()
   })
-  it('only restores the two public policies', () => {
+  it('restores only supported policies', () => {
     expect(parsePolicy('document-assets')).toBe('document-assets')
     expect(parsePolicy('assets')).toBe('assets')
-    expect(parsePolicy('/etc')).toBe('assets')
-    expect(parsePolicy({ policy: 'document-assets' })).toBe('assets')
+    expect(parsePolicy('/etc')).toBe('document')
+    expect(parsePolicy({ policy: 'document-assets' })).toBe('document')
   })
+})
+
+it.each([
+  'screenshot.jpg',
+  '图/照片.gif',
+  'foo/bar/map.BMP',
+  'icons/archive/icon.svg',
+  '图/符号%23.png',
+])('accepts bounded host path %s', (value) => {
+  expect(markdownImage('', value)).toBe('![](' + value + ')')
+})
+it.each([
+  'javascript:alert(1)',
+  'file:///etc/passwd',
+  'https://user:pwd@example.com',
+  'data:image/svg+xml,example',
+])('rejects unsafe URL input %s', (value) => {
+  expect(() => markdownImage('', value, {}, true)).toThrow()
 })
