@@ -120,9 +120,32 @@ function classify(
 }
 function inlineProtected(text: string, from: number, state: State): SourceRange[] {
   const ranges: SourceRange[] = []
+  // Visit children first so a linked image precedes the parent URL in source order.
+  // Image labels are plain alt text. Their punctuation must not open an extension
+  // or a code span that masks the surrounding paragraph.
+  const attributes: SourceRange[] = []
+  const visit = (node: SyntaxNode): void => {
+    if (node.type === 'inlineCode') ranges.push({ from: from + node.from, to: from + node.to })
+    if (node.type === 'image' && node.status === 'valid') {
+      attributes.push(node)
+      return
+    }
+    for (const child of node.children ?? []) visit(child)
+    if (node.type === 'link' || node.type === 'image') {
+      const target = node.contentRanges?.[1]
+      if (target) attributes.push(target)
+    }
+  }
+  for (const node of parseInline(text)) visit(node)
+  for (const range of attributes) ranges.push({ from: from + range.from, to: from + range.to })
   // Carry code runs through soft line breaks. An unfinished span stays source.
   let start = state.inlineTicks ? 0 : -1
-  for (let i = 0; i < text.length;) {
+  for (let i = 0, next = 0; i < text.length;) {
+    while (next < attributes.length && attributes[next]!.to <= i) next++
+    if (!state.inlineTicks && attributes[next]?.from === i) {
+      i = attributes[next]!.to
+      continue
+    }
     if (text[i] === '\\' && !state.inlineTicks) {
       i += 2
       continue
@@ -145,17 +168,17 @@ function inlineProtected(text: string, from: number, state: State): SourceRange[
     i = end
   }
   if (state.inlineTicks) ranges.push({ from: from + Math.max(0, start), to: from + text.length })
-  const visit = (node: SyntaxNode): void => {
-    if (node.type === 'inlineCode') ranges.push({ from: from + node.from, to: from + node.to })
-    if (node.type === 'link' || node.type === 'image') {
-      const target = node.contentRanges?.[1]
-      if (target) ranges.push({ from: from + target.from, to: from + target.to })
+  // Inline HTML is conservatively opaque for this entire line. Angle-delimited
+  // destinations and image labels can contain '<' without introducing HTML.
+  if (text.includes('<')) {
+    const html = /<\/?[A-Za-z!][^>]*>/
+    let offset = 0
+    for (const range of attributes) {
+      if (html.test(text.slice(offset, range.from))) return [{ from, to: from + text.length }]
+      offset = range.to
     }
-    for (const child of node.children ?? []) visit(child)
+    if (html.test(text.slice(offset))) return [{ from, to: from + text.length }]
   }
-  for (const node of parseInline(text)) visit(node)
-  // Inline HTML is conservatively opaque for this entire line.
-  if (/<\/?[A-Za-z!][^>]*>/.test(text)) ranges.push({ from, to: from + text.length })
   return ranges
 }
 function linesOf(window: MarkdownContextWindow): MarkdownContextLine[] {
