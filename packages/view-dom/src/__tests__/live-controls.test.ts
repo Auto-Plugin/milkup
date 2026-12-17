@@ -188,6 +188,9 @@ for (const kind of ['ordinary', 'windowed'] as const) {
     await s.flush()
     const task = s.view.contentDOM.querySelector<HTMLButtonElement>('.milkup-task-marker')!
     task.focus()
+    // jsdom loses document focus when the focused checkbox is replaced.
+    // Model an active application window independently of that DOM removal.
+    if (kind === 'windowed') vi.spyOn(document, 'hasFocus').mockReturnValue(true)
     task.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }))
     await s.flush()
     expect(s.current().doc.text).toBe('- [x] ab')
@@ -311,6 +314,18 @@ for (const kind of ['ordinary', 'windowed'] as const)
       expect(s.current().undo().doc.text).toBe(text)
       expect(s.current().undo().redo().doc.text).toBe(text.replace('[ ]', '[x]'))
     })
+
+it('windowed finishes a checkbox change without reclaiming focus from another window', async () => {
+  const s = await setup('windowed', '- [ ] a')
+  const task = s.view.contentDOM.querySelector<HTMLButtonElement>('.milkup-task-marker')!
+  task.focus()
+  expect(document.activeElement).toBe(task)
+  task.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }))
+  vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+  await s.flush()
+  expect(s.current().doc.text).toBe('- [x] a')
+  expect(document.activeElement).toBe(document.body)
+})
 
 it('windowed cancels checkbox preparation when editing is locked before its queue runs', async () => {
   const s = await setup('windowed', '- [ ] a')
