@@ -24,8 +24,10 @@ import {
   ReservedPluginMigrationError,
   createDesktopPluginActions,
   renderDesktopPluginManager,
+  type DesktopPluginManagerOptions,
   type DesktopPluginModuleCapabilities,
 } from './desktop-plugin-manager'
+import { reviewedEditorPackage } from './reviewed-editor-packages'
 import { readFileSync } from 'node:fs'
 import { webcrypto } from 'node:crypto'
 import type {
@@ -63,6 +65,7 @@ const manualReplacement = (entry: PluginCatalogEntry) => ({
   fingerprint: entry.pending!.generation.capabilityFingerprint,
 })
 class Catalog implements DesktopPluginCatalog {
+  readonly seals = new Map<string, { manifestSha256: string; contentSha256: string }>()
   snapshot: PluginCatalogSnapshot = {
     version: 1,
     revision: 0,
@@ -113,6 +116,7 @@ class Catalog implements DesktopPluginCatalog {
           manifest: pkg.manifest,
           manifestSha256: 'a'.repeat(64),
           contentSha256: String(n).repeat(64),
+          ...this.seals.get(pkg.manifest.id),
           capabilityFingerprint: 'b'.repeat(64),
           approvedFingerprint: null,
           verified: false,
@@ -218,6 +222,202 @@ class Catalog implements DesktopPluginCatalog {
     return this.read()
   }
 }
+
+describe('reviewed desktop editor packages on first install', () => {
+  const images = 'milkup.images'
+  const outline = 'milkup.outline'
+  function fixture() {
+    const catalog = new Catalog()
+    const packages = new Map<string, PluginPackageArchive>()
+    function add(name: string) {
+      const root = new URL(`../../../plugins/${name}/`, import.meta.url)
+      const manifest = JSON.parse(readFileSync(new URL('plugin.json', root), 'utf8'))
+      const path = `bundled:${manifest.id}-${manifest.version}.milkup-plugin`
+      const pkg = parsePluginPackageArchive({
+        ...archive(),
+        manifest,
+        files: [
+          ...archive().files,
+          ...(manifest.resources ?? []).map((file: string) => ({
+            path: file,
+            encoding: 'base64',
+            content: readFileSync(new URL(file, root), 'base64'),
+          })),
+        ],
+      })
+      // Native receives the parsed manifest. Dropping a schema field here would
+      // make the native seal differ from the reviewed distribution archive.
+      expect(pkg.manifest).toEqual(manifest)
+      const { manifestSha256, contentSha256 } = reviewedEditorPackage(manifest.id)!
+      catalog.seals.set(manifest.id, { manifestSha256, contentSha256 })
+      packages.set(path, pkg)
+      return path
+    }
+    const imagePath = add('images')
+    add('outline')
+    async function start(options: Partial<DesktopPluginManagerOptions> = {}) {
+      const actions = new ActionRegistry()
+      const loaded: string[] = []
+      const manager = new DesktopPluginManager({
+        catalog,
+        actionRegistry: actions,
+        permissions: ['document:read', 'document:write', 'images:import'],
+        milkupVersion: '2.0.0-beta.10',
+        pluginSdkVersion: '0.3.9',
+        bundledPackagePaths: async () => [...packages.keys()],
+        manifestHost: {
+          selectManifestPath: async () => undefined,
+          readManifestText: async (path) => JSON.stringify(packages.get(path)),
+        },
+        loadModule: async (manifest) => {
+          loaded.push(manifest.id)
+          return {
+            module: { runtimeHost: 'isolated', activate: () => ({}) },
+            dispose: () => {},
+          }
+        },
+        ...options,
+      })
+      await manager.ready
+      return { manager, actions, loaded }
+    }
+    return { catalog, packages, imagePath, start }
+  }
+
+  it('publishes the two reviewed Workers and their contributions once per launch', async () => {
+    const { catalog, packages, start } = fixture()
+    packages.set('bundled:test.lifecycle-1.0.0.milkup-plugin', archive('1.0.0', ['document:read']))
+    for (let launch = 0; launch < 2; launch++) {
+      const { manager, actions, loaded } = await start()
+      expect(loaded).toEqual([images, outline])
+      const { records, contributions } = manager.state()
+      expect(records.filter((r) => r.enabled).map((r) => r.manifest.id)).toEqual([images, outline])
+      expect(records.find((r) => r.manifest.id === images)?.approvals.permissions).toEqual([
+        'document:read',
+        'document:write',
+        'images:import',
+      ])
+      expect(actions.get('images.choose')).toBeDefined()
+      expect(actions.get('images.insertUrl')).toBeDefined()
+      expect(actions.get('outline.gotoHeading')).toBeDefined()
+      expect(contributions.pasteHandlers).toEqual([
+        { pluginId: images, kind: 'image', command: 'images.paste', status: 'active' },
+      ])
+      expect(contributions.ui.map((view) => view.id).sort()).toEqual([
+        'images-panel',
+        'outline-panel',
+      ])
+      expect(catalog.events.filter((event) => event === 'approve')).toHaveLength(2)
+      expect(catalog.events.filter((event) => event === 'commit')).toHaveLength(2)
+    }
+  })
+
+  it('preserves a disabled image plugin and a removed outline across startup', async () => {
+    const { start, catalog } = fixture()
+    const first = await start()
+    await first.manager.disable(images)
+    await first.manager.remove(outline)
+    const before = await catalog.read()
+    const next = await start()
+    expect(next.loaded).toEqual([])
+    expect(next.manager.state().contributions.pasteHandlers).toEqual([])
+    expect(catalog.snapshot).toEqual(before)
+  })
+
+  it('leaves a matching manual import awaiting a user decision', async () => {
+    const { start, packages, catalog, imagePath } = fixture()
+    const first = await start({ bundledPackagePaths: async () => [] })
+    const manual = '/downloads/images.milkup-plugin'
+    packages.set(manual, packages.get(imagePath)!)
+    await first.manager.installManifestPath(manual)
+    packages.delete(manual)
+    const before = catalog.snapshot.entries[0]
+    const next = await start()
+    expect(next.loaded).toEqual([outline])
+    expect(catalog.snapshot.entries.find((entry) => entry.id === images)).toEqual(before)
+  })
+
+  it('preserves an installation failure that occurred before a native receipt was saved', async () => {
+    const { start, imagePath, catalog } = fixture()
+    const failure = { sourcePath: imagePath, message: 'disk unavailable', at: 123 }
+    const storage: Storage = {
+      getItem: (key) =>
+        key === 'milkup.desktop.plugins.failures.v1' ? JSON.stringify([failure]) : null,
+      setItem: () => {},
+      clear: () => {},
+      removeItem: () => {},
+      key: () => null,
+      length: 1,
+    }
+    const { manager, loaded } = await start({ storage })
+    expect(loaded).toEqual([outline])
+    expect(catalog.snapshot.entries.map((entry) => entry.id)).toEqual([outline])
+    expect(manager.state().installFailures).toEqual([failure])
+  })
+
+  it('does not trial a package whose native code seal changed during approval', async () => {
+    const { start, catalog } = fixture()
+    const transition = catalog.transition.bind(catalog)
+    vi.spyOn(catalog, 'transition').mockImplementation(async (id, revision, action) => {
+      const result = await transition(id, revision, action)
+      if (id === images && action.type === 'approve') {
+        const entry = result.entries.find((item) => item.id === images)!
+        Object.assign(entry.pending!.generation, { contentSha256: '0'.repeat(64) })
+      }
+      return result
+    })
+    const { manager, loaded } = await start()
+    expect(loaded).toEqual([outline])
+    expect(manager.state().diagnostics?.join(' ')).toContain('changed during approval')
+  })
+
+  it.each(['source', 'manifest', 'content', 'permissions', 'duplicate', 'denied'])(
+    'does not approve a package with mismatched %s',
+    async (reason) => {
+      const { catalog, start, packages, imagePath } = fixture()
+      const pkg = packages.get(imagePath)!
+      const seals = catalog.seals.get(images)!
+      if (reason === 'manifest') seals.manifestSha256 = '0'.repeat(64)
+      if (reason === 'content') seals.contentSha256 = '0'.repeat(64)
+      if (reason === 'source' || reason === 'duplicate')
+        packages.set('bundled:other.milkup-plugin', pkg)
+      if (reason === 'source') packages.delete(imagePath)
+      if (reason === 'permissions')
+        packages.set(imagePath, {
+          ...pkg,
+          manifest: { ...pkg.manifest, permissions: [...pkg.manifest.permissions!, 'file:read'] },
+        })
+      const { loaded } = await start({
+        permissions:
+          reason === 'denied'
+            ? ['document:read']
+            : ['document:read', 'document:write', 'images:import', 'file:read'],
+      })
+      expect(loaded).toEqual([outline])
+      const entry = catalog.snapshot.entries.find((item) => item.id === images)!
+      expect(entry.pending?.generation.approvedFingerprint).toBeNull()
+      expect(entry.enabled).toBe(false)
+    },
+  )
+
+  it('isolates activation failure and waits for an explicit retry on restart', async () => {
+    const { catalog, start } = fixture()
+    const failed = await start({
+      loadModule: async ({ id }) => {
+        if (id === images) throw Error('image worker failed')
+        return { module: { runtimeHost: 'isolated', activate: () => ({}) }, dispose: () => {} }
+      },
+    })
+    expect(failed.actions.get('outline.gotoHeading')).toBeDefined()
+    const previous = catalog.snapshot.entries.find((item) => item.id === images)!
+    expect(previous.diagnostics.join(' ')).toContain('image worker failed')
+    const next = await start()
+    expect(next.loaded).toEqual([outline])
+    expect(catalog.snapshot.entries.find((item) => item.id === images)).toEqual(previous)
+    await next.manager.enableFromUserIntent(images)
+    expect(next.actions.get('images.paste')).toBeDefined()
+  })
+})
 
 describe('private fixed Mermaid package authorization', () => {
   async function renderer(

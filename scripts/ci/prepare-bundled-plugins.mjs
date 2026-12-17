@@ -3,8 +3,7 @@ import { createHash } from 'node:crypto'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { REVIEWED_MERMAID_PACKAGE } from '../../apps/desktop/src/reviewed-mermaid-package.ts'
-import { assertReviewedMermaidPackage } from '../../plugins/diagrams-worker/scripts/package-seals.mjs'
+import { reviewedBundledPackageSeals } from './reviewed-bundled-package.mjs'
 import {
   readPublicPluginBuildInputs,
   publicBuildFile,
@@ -82,12 +81,8 @@ for (const item of plugins) {
       ...resources,
     ],
   }
-  // A build never grants access to the private engine. Only the exact reviewed
-  // Worker package may be staged for that dispatch; retain the Darwin DOM path.
-  const reviewedSeals =
-    item.directory === 'plugins/diagrams-worker'
-      ? assertReviewedMermaidPackage(packageValue, REVIEWED_MERMAID_PACKAGE)
-      : undefined
+  // A build may check the reviewed packages but cannot grant new approvals.
+  const reviewedSeals = reviewedBundledPackageSeals(item, packageValue)
   const archive = JSON.stringify(packageValue, null, 2) + '\n'
   prepared.push({
     name: item.name,

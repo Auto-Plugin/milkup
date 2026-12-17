@@ -14,6 +14,7 @@ import { iconSvg } from './icons'
 import { disposeDocumentPngImages } from '@milkup/core/internal/document-png-image'
 import { DocumentPresentationError } from '@milkup/core'
 import { privateMermaidFailureMessage } from './private-mermaid-service'
+import { matchesReviewedEditorPackage, reviewedEditorPackage } from './reviewed-editor-packages'
 import type { FrontendMermaidOwner } from './frontend-mermaid-service'
 import type {
   ActionContext,
@@ -94,6 +95,7 @@ import {
 import { catalogEntryToRegistryRecord, catalogToRegistrySnapshot } from './desktop-plugin-catalog'
 import type {
   DesktopPluginCatalog,
+  PluginCatalogCandidate,
   PluginCatalogEntry,
   PluginCatalogGeneration,
   PluginCatalogSnapshot,
@@ -704,6 +706,7 @@ export class DesktopPluginManager {
         }
       }
       // Native entries/tombstones are the durable receipt, not a localStorage list.
+      const freshEditorPackages: PluginCatalogEntry[] = []
       for (const path of (await listPaths?.()) ?? []) {
         try {
           const archive = parsePluginPackageArchive(
@@ -741,7 +744,12 @@ export class DesktopPluginManager {
             }
             continue
           }
+          const editorDefault = reviewedEditorPackage(archive.manifest.id)
+          if (editorDefault && this.installFailures.some((failure) => failure.sourcePath === path))
+            continue
           await this.installManifestPath(path)
+          if (!existing && editorDefault)
+            freshEditorPackages.push(this.requireCatalogEntry(archive.manifest.id))
           if (!existing && archive.manifest.id === this.privateMermaid?.reviewed.pluginId)
             await this.runPluginLifecycle(archive.manifest.id, () =>
               this.activateReviewedBundledMermaid(archive.manifest.id),
@@ -750,10 +758,40 @@ export class DesktopPluginManager {
           this.recordInstallFailure(path, error)
         }
       }
+      // Wait for the complete inventory so a second package claiming the same ID
+      // cannot win first-install approval by appearing earlier in the directory.
+      for (const entry of freshEditorPackages) {
+        try {
+          await this.runPluginLifecycle(entry.id, () => this.activateReviewedEditorPackage(entry))
+        } catch (error) {
+          this.managerDiagnostics.push(String(error))
+        }
+      }
     } catch (error) {
       this.managerDiagnostics.push('Native plugin catalog unavailable: ' + String(error))
       if (!reservedMigrationComplete) throw new ReservedPluginMigrationError(error)
     }
+  }
+  private async activateReviewedEditorPackage(fresh: PluginCatalogEntry): Promise<void> {
+    const entry = this.requireCatalogEntry(fresh.id)
+    const pending = entry.pending
+    if (
+      entry.revision !== 1 ||
+      entry.tombstone ||
+      entry.active ||
+      entry.previous ||
+      entry.startAttempt ||
+      !pending ||
+      pending.transactionId !== fresh.pending?.transactionId ||
+      pending.phase !== 'prepared' ||
+      pending.generation.verified ||
+      pending.generation.approvedFingerprint !== null ||
+      this.bundledUpgradeIndex.get(entry.id)?.path !== pending.generation.sourcePath ||
+      !matchesReviewedEditorPackage(pending.generation)
+    )
+      throw new Error(`随应用插件 ${entry.id} 身份不匹配，未自动启用。请在插件详情中检查。`)
+    this.assertUserExecutionSupported(pending.generation.manifest)
+    await this.activateReviewedCandidate(entry, pending)
   }
   private async activateReviewedBundledMermaid(pluginId: string): Promise<void> {
     const reviewed = this.privateMermaid?.reviewed
@@ -773,13 +811,32 @@ export class DesktopPluginManager {
       JSON.stringify(generation.manifest.permissions) !== JSON.stringify(['document:read'])
     )
       throw new Error('随应用图表插件身份不匹配，未自动启用；请在插件详情中检查或更新。')
-    await this.catalogTransition(pluginId, {
+    await this.activateReviewedCandidate(entry, pending)
+    this.invalidatePresentation?.()
+  }
+  private async activateReviewedCandidate(
+    entry: PluginCatalogEntry,
+    pending: PluginCatalogCandidate,
+  ): Promise<void> {
+    const { generation, transactionId } = pending
+    const approved = await this.catalogTransition(entry.id, {
       type: 'approve',
-      transactionId: pending.transactionId,
+      transactionId,
       fingerprint: generation.capabilityFingerprint,
     })
-    await this.enableCatalogInstance(pluginId)
-    this.invalidatePresentation?.()
+    if (
+      approved.revision !== entry.revision + 1 ||
+      approved.tombstone ||
+      approved.pending?.transactionId !== transactionId ||
+      approved.pending.phase !== 'prepared' ||
+      approved.pending.generation.id !== generation.id ||
+      approved.pending.generation.sourcePath !== generation.sourcePath ||
+      approved.pending.generation.manifestSha256 !== generation.manifestSha256 ||
+      approved.pending.generation.contentSha256 !== generation.contentSha256 ||
+      approved.pending.generation.capabilityFingerprint !== generation.capabilityFingerprint
+    )
+      throw new Error('Bundled plugin changed during approval')
+    await this.enableCatalogInstance(entry.id)
   }
   private publishCatalogInstance(
     pluginId: string,

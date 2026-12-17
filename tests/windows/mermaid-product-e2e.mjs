@@ -779,6 +779,11 @@ export function parseExpectedPluginInventory(raw) {
   return validateExpectedPluginInventory(JSON.parse(raw))
 }
 
+// Keep the expected first-run choices independent of the host approval policy.
+export function bundledPluginEnabledByDefault(id) {
+  return id === PLUGIN || id === 'milkup.images' || id === 'milkup.outline'
+}
+
 // Read only public card text. Missing versions/layouts and busy cards are still
 // pending; explicit identity, version or enabled-state mismatches cannot pass.
 export function inspectBundledPluginInventory(cards, inventory, diagramsEnabled = true) {
@@ -790,9 +795,9 @@ export function inspectBundledPluginInventory(cards, inventory, diagramsEnabled 
   const observed = cards.map((card) => {
     assert(expected.has(card.id), 'Unexpected bundled plugin: ' + card.id)
     assert(['true', 'false'].includes(card.checked), 'Observed bundled switch state')
-    if (card.id === PLUGIN && card.checked !== String(diagramsEnabled)) pending = true
-    if (card.id !== PLUGIN)
-      assert.equal(card.checked, 'false', 'Other bundled plugins remain disabled')
+    if (bundledPluginEnabledByDefault(card.id)) {
+      if (card.checked !== String(card.id === PLUGIN ? diagramsEnabled : true)) pending = true
+    } else assert.equal(card.checked, 'false', 'Other bundled plugins remain disabled')
     assert([null, 'false', 'true'].includes(card.busy), 'Observed plugin busy state required')
     const versionText = card.availableVersionText
     assert(
@@ -845,7 +850,7 @@ export async function waitForBundledPluginInventory(
     if (remaining > 0) await delay(Math.min(pollIntervalMs, remaining))
   }
   throw Error(
-    'Timed out waiting for complete disabled bundled plugin inventory: ' +
+    'Timed out waiting for complete bundled plugin inventory: ' +
       JSON.stringify({
         expected: inventory,
         cards: last?.cards

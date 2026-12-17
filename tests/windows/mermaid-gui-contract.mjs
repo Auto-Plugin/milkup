@@ -2,7 +2,11 @@ import { frontendLedgerClass } from './mermaid-frontend-contract.mjs'
 import assert from 'node:assert/strict'
 import { gzipSync, gunzipSync } from 'node:zlib'
 import { createHash } from 'node:crypto'
-import { AuditLedger, validateContext } from './mermaid-product-e2e.mjs'
+import {
+  AuditLedger,
+  bundledPluginEnabledByDefault,
+  validateContext,
+} from './mermaid-product-e2e.mjs'
 
 // Lossless evidence container. Stored-file budgets stay unchanged; decoded work
 // has an independent hard bound before decompression and before JSON parsing.
@@ -324,8 +328,9 @@ export function validateGuiPluginState(record, phase) {
   for (const before of record.initialInventory) {
     const after = record.finalInventory.find((item) => item.id === before.id)
     const diagrams = before.id === 'milkup.diagrams'
-    assert.equal(before.checked, diagrams ? 'true' : 'false')
-    assert.equal(after.checked, diagrams ? 'true' : 'false')
+    const expected = String(bundledPluginEnabledByDefault(before.id))
+    assert.equal(before.checked, expected)
+    assert.equal(after.checked, expected)
     assert.notEqual(before.busy, 'true')
     assert.notEqual(after.busy, 'true')
     if (!diagrams)

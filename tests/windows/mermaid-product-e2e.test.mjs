@@ -63,21 +63,22 @@ test('frontend workflow refs reach the same exact hosted-wrapper allowlist', asy
     new URL('../../scripts/ci/run-windows-mermaid-product-e2e.ps1', import.meta.url),
     'utf8',
   )
-  const pushBlock = workflow.match(/push:\s+branches:\s+\[([^\]]+)\]/)?.[1]
-  assert(pushBlock, 'Explicit push branch list required')
-  const pushRefs = pushBlock
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .map((s) => `refs/heads/${s}`)
-    .sort()
+  const triggers = workflow.replace(/\r\n/g, '\n').match(/^on:\n((?:[ \t]+[^\n]*\n)+)/m)?.[1]
+  assert.equal(triggers?.trim(), 'workflow_dispatch:', 'Native checks require manual dispatch')
+  const expectedRefs = [
+    'refs/heads/dot/mermaid-rebuild-20261103',
+    'refs/heads/dot/mermaid-stability-20261104',
+    'refs/heads/dot/mermaid-plugin-modes-20261109',
+    'refs/heads/dot/release-quality-integration-20261112',
+    'refs/heads/dot/startup-empty-anchor-20261112',
+  ].sort()
   const jobRefs = [...workflow.matchAll(/github\.ref == '(refs\/heads\/[^']+)'/g)]
     .map((m) => m[1])
     .sort()
   const wrapperList = wrapper.match(/\$env:GITHUB_REF -cnotin @\(([^)]+)\)/)?.[1]
   assert(wrapperList, 'Case-sensitive exact-ref wrapper gate required')
   const wrapperRefs = [...wrapperList.matchAll(/'(refs\/heads\/[^']+)'/g)].map((m) => m[1]).sort()
-  assert.deepEqual(jobRefs, pushRefs, 'Push and job gates disagree')
+  assert.deepEqual(jobRefs, expectedRefs, 'Review hosted branch changes explicitly')
   assert.deepEqual(
     wrapperRefs,
     jobRefs,
@@ -1415,6 +1416,29 @@ test('bundled inventory waits for late cards, DOM versions, layout and settled b
   )
 })
 
+test('bundled inventory waits for both Images and Outline to activate on first install', () => {
+  const defaults = [
+    { id: 'milkup.images', version: '1.1.0' },
+    { id: 'milkup.outline', version: '1.3.11' },
+  ]
+  const inventory = [...pluginInventory, ...defaults]
+  const cards = [
+    ...bundledCards(),
+    ...defaults.map(({ id, version }) =>
+      pluginCard({ id, checked: 'true', availableVersionText: `${version} · 插件版本` }),
+    ),
+  ]
+  for (const { id } of defaults)
+    assert.equal(
+      inspectBundledPluginInventory(
+        cards.map((card) => (card.id === id ? { ...card, checked: 'false' } : card)),
+        inventory,
+      ),
+      null,
+    )
+  assert.equal(inspectBundledPluginInventory(cards, inventory).length, inventory.length)
+})
+
 test('bundled inventory rejects extra, duplicate, enabled and mismatched public versions', () => {
   const cards = bundledCards()
   assert.throws(
@@ -1474,7 +1498,7 @@ test('missing bundled cards or DOM versions time out without manifest-supplied o
         timeoutMs: 15,
         pollIntervalMs: 1,
       }),
-      /Timed out waiting for complete disabled bundled plugin inventory/,
+      /Timed out waiting for complete bundled plugin inventory/,
     )
   }
   await assert.rejects(
