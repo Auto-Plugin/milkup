@@ -102,7 +102,7 @@ function button(
   }
 }
 const statuses = {
-  idle: 'Markdown 文件 · 按需展开目录，不扫描整个文件夹。',
+  idle: '单击打开 Markdown 或预览图片，用左右方向键切换同目录中已列出的图片。',
   choosing: '请选择要授权的文件夹…',
   loading: '正在加载目录…',
   opening: '正在请求宿主打开文件…',
@@ -190,7 +190,7 @@ export function render(state?: State): SdkRendererOutput {
     })
     if (!items.length && !busy)
       children.push(
-        span('此目录没有可显示的 Markdown 文件。', {
+        span('此目录没有可显示的 Markdown 文件或图片。', {
           class: 'plugin-list-summary',
         }),
       )

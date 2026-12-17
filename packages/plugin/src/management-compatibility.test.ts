@@ -11,7 +11,22 @@ function manifest(name: string) {
     ),
   )
 }
-it.each(['outline', 'footnotes', 'diagrams'])(
+it.each([
+  ['outline', '0.3.8', '0.3.7'],
+  ['images', '0.3.9', '0.3.8'],
+] as const)('requires the actual minimum SDK of the bundled %s plugin', (name, minimum, older) => {
+  const input = manifest(name)
+  expect(
+    validatePluginCompatibility(input, { ...compatibility, pluginSdkVersion: older }),
+  ).not.toEqual([])
+  expect(
+    validatePluginCompatibility(input, { ...compatibility, pluginSdkVersion: minimum }),
+  ).toEqual([])
+  expect(
+    validatePluginCompatibility(input, { ...compatibility, pluginSdkVersion: '0.3.9' }),
+  ).toEqual([])
+})
+it.each(['footnotes', 'diagrams'])(
   'keeps existing %s manifest compatible with SDK 0.3.7 without changing its declared range',
   (name) => {
     expect(validatePluginCompatibility(manifest(name), compatibility)).toEqual([])
