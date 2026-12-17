@@ -60,6 +60,17 @@ it('protects a window inside an earlier fence and excludes inline code/link dest
     ),
   ).toEqual(expect.arrayContaining(['`[^code]`', 'x$y']))
 })
+it('protects the raw URL and title of a linked image and its parent link', async () => {
+  const image = 'assets/a(1).png "图 $x$"'
+  const link = 'https://example.invalid/ "链接 $y$"'
+  const text = `中文😀\r\n[![alt](${image})](${link}) $real$`
+  const f = setup(text)
+  const reader = createMarkdownWindowContextReader({ source: () => f.source })
+  const result = await reader.read(f.window(2, 2))
+  const protectedText = result.protectedRanges.map(({ from, to }) => text.slice(from, to))
+  expect(protectedText).toEqual(expect.arrayContaining([image, link]))
+  expect(protectedText.join('')).not.toContain('$real$')
+})
 it('returns whole valid fence ranges and preserves absolute CRLF Unicode positions', async () => {
   const f = setup('😀\r\n```mermaid\r\ngraph LR\r\n```\r\nend')
   const r = await createMarkdownWindowContextReader({ source: () => f.source }).read(f.window(2, 4))

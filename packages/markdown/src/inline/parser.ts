@@ -1,4 +1,4 @@
-import { createNode, type SyntaxNode } from '../cst/node'
+import { createNode, type SourceRange, type SyntaxNode } from '../cst/node'
 
 export function parseInline(source: string, from = 0, to = source.length): readonly SyntaxNode[] {
   if (to <= from) {
@@ -156,7 +156,7 @@ function parseCodeSpan(source: string, pos: number, to: number): InlineParseResu
 }
 
 function parseImage(source: string, pos: number, to: number): InlineParseResult | undefined {
-  if (source.slice(pos, pos + 2) !== '![') {
+  if (pos + 1 >= to || source[pos] !== '!' || source[pos + 1] !== '[') {
     return undefined
   }
 
@@ -171,6 +171,117 @@ function parseLink(source: string, pos: number, to: number): InlineParseResult |
   return parseLinkLike(source, pos, to, false)
 }
 
+function skipLinkWhitespace(source: string, pos: number, to: number): number {
+  while (pos < to && /[ \t\r\n]/.test(source[pos]!)) pos++
+  return pos
+}
+
+/** Return the closing delimiter, keeping escape pairs and nested parentheses intact. */
+function linkDelimiterEnd(source: string, open: number, to: number): number {
+  const opener = source[open]!
+  const closer = opener === '<' ? '>' : opener === '(' ? ')' : opener
+  let depth = 1
+  for (let i = open + 1; i < to; i++) {
+    if (source[i] === '\\') i++
+    else if (source[i] === closer && --depth === 0) return i
+    else if (opener === '(' && source[i] === '(') depth++
+    else if (opener === '<' && /[<\r\n]/.test(source[i]!)) return -1
+  }
+  return -1
+}
+
+interface LinkTarget extends SourceRange {
+  readonly close: number
+  readonly title?: SourceRange
+}
+
+/** Keep raw content ranges separate from the URL and title used by consumers. */
+function scanLinkTarget(source: string, from: number, to: number): LinkTarget | undefined {
+  const start = skipLinkWhitespace(source, from, to)
+  if (start >= to) return undefined
+  const angled = source[start] === '<'
+  const urlStart = angled ? start + 1 : start
+  const angleEnd = angled ? linkDelimiterEnd(source, start, to) : -1
+  if (angled && angleEnd < 0) return undefined
+  let i = angled ? angleEnd + 1 : start
+
+  while (i < to) {
+    const end = i
+    i = skipLinkWhitespace(source, i, to)
+    if (i >= to) return undefined
+    const char = source[i]
+    if (char === ')') return { from: urlStart, to: angled ? angleEnd : end, close: i }
+    if (i > end && (char === '"' || char === "'" || char === '(')) {
+      const titleEnd = linkDelimiterEnd(source, i, to)
+      if (titleEnd < 0) return undefined
+      const close = skipLinkWhitespace(source, titleEnd + 1, to)
+      if (close < to && source[close] === ')')
+        return {
+          from: urlStart,
+          to: angled ? angleEnd : end,
+          title: { from: i + 1, to: titleEnd },
+          close,
+        }
+      // A parenthesized portion of a filename may follow a space, e.g. a (1).png.
+      if (angled || char !== '(') return undefined
+      i = titleEnd + 1
+      continue
+    }
+    if (angled) return undefined
+    if (char === '(') {
+      const close = linkDelimiterEnd(source, i, to)
+      if (close < 0) return undefined
+      i = close + 1
+    } else if (char === '\\') i += 2
+    else {
+      // Skip the ordinary URL bytes in one bounded search, including long data URLs.
+      const offset = source.slice(i, to).search(/[()\\ \t\r\n]/)
+      if (offset < 0) return undefined
+      i += offset
+    }
+  }
+  return undefined
+}
+
+function linkValue(source: string, range: SourceRange): string {
+  return source
+    .slice(range.from, range.to)
+    .replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\]\\^_`{|}~])/g, '$1')
+}
+
+/** Bound work on runs of unmatched brackets. Links may contain images but not other links. */
+function findLabelEnd(
+  source: string,
+  from: number,
+  to: number,
+  image: boolean,
+): number | undefined {
+  const nestedImages: boolean[] = []
+  for (let i = from; i < to; i++) {
+    if (source[i] === '\\') i++
+    else if (source[i] === '`') {
+      const end = consumeRun(source, i, to, '`')
+      const closing = findClosingRun(source, end, to, '`', end - i)
+      i = closing < 0 ? end - 1 : closing + (end - i) - 1
+    } else if (source[i] === '[' || (source[i] === '!' && i + 1 < to && source[i + 1] === '[')) {
+      if (nestedImages.length >= 32) return undefined
+      const nestedImage = source[i] === '!'
+      nestedImages.push(nestedImage)
+      if (nestedImage) i++
+    } else if (source[i] === ']') {
+      if (!nestedImages.length) return i
+      const nestedImage = nestedImages.pop()
+      if (i + 1 < to && source[i + 1] === '(') {
+        if (!image && !nestedImage) return undefined
+        const target = scanLinkTarget(source, i + 2, to)
+        if (!target) return -1
+        i = target.close
+      }
+    }
+  }
+  return -1
+}
+
 function parseLinkLike(
   source: string,
   pos: number,
@@ -179,16 +290,8 @@ function parseLinkLike(
 ): InlineParseResult | undefined {
   const labelOpen = image ? pos + 1 : pos
   const labelStart = labelOpen + 1
-  // Escape pairs are opaque in labels. Consuming each pair also handles even
-  // backslash runs: their following bracket remains a real closing delimiter.
-  let labelClose = -1
-  for (let index = labelStart; index < to; index++) {
-    if (source[index] === '\\') index++
-    else if (source[index] === ']') {
-      labelClose = index
-      break
-    }
-  }
+  const labelClose = findLabelEnd(source, labelStart, to, image)
+  if (labelClose === undefined) return undefined
   const initialMarkerRanges = image
     ? [
         { from: pos, to: pos + 1 },
@@ -217,14 +320,14 @@ function parseLinkLike(
   }
 
   const destinationStart = destinationOpen + 1
-  const destinationClose = source.indexOf(')', destinationStart)
+  const target = scanLinkTarget(source, destinationStart, to)
   const markerRanges = [
     ...initialMarkerRanges,
     { from: labelClose, to: labelClose + 1 },
     { from: destinationOpen, to: destinationOpen + 1 },
   ]
 
-  if (destinationClose === -1 || destinationClose >= to) {
+  if (!target) {
     return {
       node: createNode({
         type: image ? 'image' : 'link',
@@ -242,6 +345,7 @@ function parseLinkLike(
     }
   }
 
+  const destinationClose = target.close
   return {
     node: createNode({
       type: image ? 'image' : 'link',
@@ -256,7 +360,8 @@ function parseLinkLike(
       children: image ? [] : parseInline(source, labelStart, labelClose),
       data: {
         label: source.slice(labelStart, labelClose),
-        destination: source.slice(destinationStart, destinationClose),
+        destination: linkValue(source, target),
+        ...(target.title ? { title: linkValue(source, target.title) } : {}),
       },
     }),
     next: destinationClose + 1,

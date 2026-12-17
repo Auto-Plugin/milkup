@@ -462,6 +462,96 @@ describe('parseInline', () => {
     ])
   })
 
+  it('keeps linked images, titles and full source ranges at UTF-16 offsets', () => {
+    const prefix = '前文😀 '
+    const alt = String.raw`图[一] \]`
+    const imageTarget = String.raw` <assets/样张 (1).png> "图 ] \"引号\" )" `
+    const image = `![${alt}](${imageTarget})`
+    const linkTarget = "https://example.invalid/a(b(c)) '链接标题'"
+    const source = `${prefix}[${image}](${linkTarget}) 后文`
+    const [, link, tail] = parseInline(source)
+    const inner = link!.children![0]!
+    expect(link).toMatchObject({
+      type: 'link',
+      status: 'valid',
+      from: prefix.length,
+      to: source.indexOf(' 后文'),
+      data: { label: image, destination: 'https://example.invalid/a(b(c))', title: '链接标题' },
+    })
+    expect(link!.children).toHaveLength(1)
+    expect(inner).toMatchObject({
+      type: 'image',
+      status: 'valid',
+      from: prefix.length + 1,
+      to: prefix.length + 1 + image.length,
+      data: { label: alt, destination: 'assets/样张 (1).png', title: '图 ] "引号" )' },
+    })
+    expect(tail!.data?.value).toBe(' 后文')
+    for (const node of [link!, inner]) {
+      const raw = node.contentRanges!.map(({ from, to }) => source.slice(from, to))
+      expect(raw).toEqual(node === inner ? [alt, imageTarget] : [image, linkTarget])
+      const ranges = [...node.markerRanges!, ...node.contentRanges!].sort((a, b) => a.from - b.from)
+      let pos = node.from
+      for (const range of ranges) {
+        expect(range.from).toBe(pos)
+        pos = range.to
+      }
+      expect(pos).toBe(node.to)
+    }
+  })
+
+  it.each([
+    ['<子目录/a b.png> "标题"', '子目录/a b.png', '标题'],
+    ['./子目录/a%20b.png', './子目录/a%20b.png', undefined],
+    ['assets/a (1).png', 'assets/a (1).png', undefined],
+    ['assets/a(b(c)).png (图一)', 'assets/a(b(c)).png', '图一'],
+    [String.raw`assets/a\(1\).png '图\'片'`, 'assets/a(1).png', "图'片"],
+    [String.raw`<assets/a\>b).png> ""`, 'assets/a>b).png', ''],
+    ['data:image/png;base64,AA+/ZA==', 'data:image/png;base64,AA+/ZA==', undefined],
+    ['', '', undefined],
+  ])('separates the target and optional title in %s', (raw, destination, title) => {
+    for (const prefix of ['!', '']) {
+      const source = `${prefix}[a](${raw}) tail`
+      const [node, tail] = parseInline(source)
+      expect(node!.data).toEqual({
+        label: 'a',
+        destination,
+        ...(title === undefined ? {} : { title }),
+      })
+      expect(source.slice(node!.contentRanges![1]!.from, node!.contentRanges![1]!.to)).toBe(raw)
+      expect(tail!.data?.value).toBe(' tail')
+    }
+  })
+
+  it('keeps incomplete targets bounded, including escaped closers and quoted parentheses', () => {
+    for (const incomplete of [String.raw`![](a\)`, '![](a(b)', '![](<b)', '![](a "b)']) {
+      const [node] = parseInline(incomplete + '>)")', 0, incomplete.length)
+      expect(node).toMatchObject({ type: 'image', status: 'incomplete', to: incomplete.length })
+      expect(node!.contentRanges![1]).toEqual({ from: 4, to: incomplete.length })
+      expect(node!.data).toBeUndefined()
+    }
+    expect(parseInline('![a](b)', 0, 1)[0]).toMatchObject({ type: 'text', to: 1 })
+  })
+
+  it('keeps code spans opaque and avoids nesting ordinary links', () => {
+    const [link] = parseInline('[`]` **bold**](https://example.invalid/x) suffix')
+    expect(link!.children!.map((node) => node.type)).toEqual(['inlineCode', 'text', 'strong'])
+    const links = parseInline('[outer [inner](one)](two)').filter((node) => node.type === 'link')
+    expect(links).toHaveLength(1)
+    expect(links[0]!.data).toEqual({ label: 'inner', destination: 'one' })
+    expect(parseInline('`![alt](a)`')[0]!.type).toBe('inlineCode')
+  })
+
+  it('handles long data targets and deeply nested input without recursive bracket parsing', () => {
+    const data = 'data:image/png;base64,' + 'A'.repeat(1024 * 1024)
+    const source = `[![](${data})](url) next`
+    const [link, tail] = parseInline(source)
+    expect(link!.children![0]!.data?.destination).toBe(data)
+    expect(tail!.data?.value).toBe(' next')
+    const nested = '['.repeat(4096) + 'x' + '](url)'.repeat(4096)
+    expect(parseInline(nested).at(-1)!.to).toBe(nested.length)
+  })
+
   it('represents unclosed links as incomplete nodes', () => {
     expect(parseInline('[title](')).toEqual([
       {
