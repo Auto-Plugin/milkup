@@ -128,17 +128,30 @@ for (const mode of ['source', 'live'] as const) {
         const blocked = new Promise<void>((resolve) => {
           release = resolve
         })
+        let entered!: () => void
+        const running = new Promise<void>((resolve) => {
+          entered = resolve
+        })
         try {
           await view.renderVisibleWindow()
           view.inputDOM.focus()
-          const barrier = view.runAfterPendingEdits(() => blocked)
-          view.inputDOM.dispatchEvent(
-            new KeyboardEvent('keydown', {
-              key: 'Tab',
-              bubbles: true,
-              cancelable: true,
-            }),
-          )
+          expect(document.activeElement).toBe(view.inputDOM)
+          // Only an already running action can hold Tab across retirement.
+          // An action still waiting to start must abort on a switch or teardown.
+          const barrier = view.runAfterPendingEdits(() => {
+            entered()
+            return blocked
+          })
+          await running
+          const tab = new KeyboardEvent('keydown', {
+            key: 'Tab',
+            bubbles: true,
+            cancelable: true,
+          })
+          view.inputDOM.dispatchEvent(tab)
+          expect(tab.defaultPrevented).toBe(true)
+          const followUp = vi.fn()
+          const afterTab = view.runAfterPendingEdits(followUp)
           if (change === 'focus') other.focus()
           if (change === 'selection') await view.revealSelection(1, Selection.cursor(2))
           if (change === 'document-roundtrip') {
@@ -152,10 +165,19 @@ for (const mode of ['source', 'live'] as const) {
           if (change === 'destroy') view.destroy()
           release()
           await barrier
+          if (change === 'document-roundtrip' || change === 'destroy') {
+            await expect(afterTab).rejects.toMatchObject({ name: 'AbortError' })
+            expect(followUp).not.toHaveBeenCalled()
+          } else {
+            await afterTab
+            expect(followUp).toHaveBeenCalledOnce()
+          }
           await view.flushPendingEdits()
           expect(onFocusNavigation).not.toHaveBeenCalled()
           expect(onEdit).not.toHaveBeenCalled()
           if (change === 'focus') expect(document.activeElement).toBe(other)
+          if (change === 'document-roundtrip') expect(document.activeElement).toBe(view.inputDOM)
+          if (change === 'destroy') expect(document.activeElement).toBe(document.body)
         } finally {
           release()
           if (change !== 'destroy') view.destroy()
