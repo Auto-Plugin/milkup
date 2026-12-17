@@ -12,6 +12,28 @@ const treeListeners = new WeakMap<HTMLElement, AbortController>()
 // therefore won't go through the wrapper discovery pass a second time.
 const retainedFolds = new WeakMap<HTMLButtonElement, HTMLButtonElement>()
 
+/** Toolbar controls are republished with the panel shell. Its focused button
+ * can be restored by label without detaching any retained tree row. */
+export function focusedSiblingToolbarCommand(
+  body: HTMLElement,
+  tree: HTMLElement,
+  focused: Element | null,
+): boolean {
+  const toolbar = focused?.parentElement
+  const panel = tree.parentElement
+  return !!(
+    focused instanceof HTMLButtonElement &&
+    focused.dataset.pluginCommand &&
+    focused.getAttribute('aria-label')?.trim() &&
+    !focused.disabled &&
+    toolbar?.classList.contains('plugin-tree-toolbar') &&
+    toolbar !== tree &&
+    toolbar.parentElement === panel &&
+    panel?.parentElement === body &&
+    !toolbar.closest('[data-plugin-field], [role="tree"]')
+  )
+}
+
 export function decorateControlledTrees(
   root: HTMLElement,
   focus: Map<string, ControlledTreeFocus>,

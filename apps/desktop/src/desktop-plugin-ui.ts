@@ -25,7 +25,11 @@ import { ControlledFormState, revealModalFocus } from './controlled-form-ui'
 
 import type { DesktopPluginUiPhase } from './desktop-plugin-manager'
 import { iconSvg } from './icons'
-import { decorateControlledTrees, type ControlledTreeFocus } from './controlled-tree-ui'
+import {
+  decorateControlledTrees,
+  focusedSiblingToolbarCommand,
+  type ControlledTreeFocus,
+} from './controlled-tree-ui'
 import {
   FloatingDocumentToolbar,
   type FloatingDocumentToolbarHost,
@@ -916,16 +920,18 @@ export class DesktopPluginUiController {
         previous &&
         treeWindow &&
         requestedScroll === mount.virtualScrollRequest &&
-        !mount.virtualPointerActive &&
-        !mount.body.contains(focused)
+        !mount.virtualPointerActive
       ) {
+        const outsidePanel = !mount.body.contains(focused)
         if (
           requestedScroll?.requested?.viewport.userInitiated &&
-          previous.selectionRevision === renderState.selectionRevision
+          previous.selectionRevision === renderState.selectionRevision &&
+          (outsidePanel || focusedSiblingToolbarCommand(mount.body, previous.list, focused))
         ) {
           plan = planTreeWindow(previous, treeWindow, 'scroll')
         } else if (
           !requestedScroll &&
+          outsidePanel &&
           treeWindow.tree.attributes?.['data-virtual-follow-active'] === 'true' &&
           Number.isSafeInteger(renderState.selectionRevision) &&
           renderState.selectionRevision === this.renderState().selectionRevision

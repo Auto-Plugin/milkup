@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
 
 import { describe, expect, it, vi } from 'vitest'
-import { decorateControlledTrees, type ControlledTreeFocus } from './controlled-tree-ui'
+import {
+  decorateControlledTrees,
+  focusedSiblingToolbarCommand,
+  type ControlledTreeFocus,
+} from './controlled-tree-ui'
 
 function setup() {
   document.body.innerHTML = `<div role="tree" aria-label="Files">
@@ -156,5 +160,56 @@ describe('controlled tree keyboard', () => {
     decorateControlledTrees(document.body, new Map(), activate)
     expect(document.querySelector('[data-controlled-tree-key]')).toBeNull()
     expect(document.querySelector('[tabindex]')).toBeNull()
+  })
+})
+
+describe('retaining rows during scroll with panel focus', () => {
+  function mount() {
+    document.body.innerHTML =
+      '<div class="plugin-ui-panel-body"><span class="plugin-list-panel">' +
+      '<span class="plugin-tree-toolbar"><button data-plugin-command="tree.expand" aria-label="全部展开">全部展开</button></span>' +
+      '<span role="tree" data-virtual-list="headings"><button role="treeitem" data-plugin-command="tree.jump" aria-label="Heading">Heading</button></span>' +
+      '</span></div>'
+    const body = document.body.firstElementChild as HTMLElement
+    const tree = body.querySelector<HTMLElement>('[role="tree"]')!
+    const button = body.querySelector('button')!
+    button.focus()
+    return {
+      body,
+      tree,
+      button,
+      canRetain: () => focusedSiblingToolbarCommand(body, tree, document.activeElement),
+    }
+  }
+  it('allows a labelled command next to the virtual list without moving focus', () => {
+    const { button, canRetain } = mount()
+    expect(canRetain()).toBe(true)
+    expect(document.activeElement).toBe(button)
+  })
+  it('excludes tree focus even inside a nested toolbar and rejects unrelated panels', () => {
+    const { tree, button, canRetain } = mount()
+    tree.querySelector('button')!.focus()
+    expect(canRetain()).toBe(false)
+    const bar = button.parentElement!
+    tree.append(bar)
+    button.focus()
+    expect(canRetain()).toBe(false)
+    document.body.append(bar)
+    button.focus()
+    expect(canRetain()).toBe(false)
+  })
+  it('requires an enabled command with a usable focus label, outside controlled forms', () => {
+    const { button, canRetain } = mount()
+    button.setAttribute('aria-label', ' ')
+    expect(canRetain()).toBe(false)
+    button.setAttribute('aria-label', 'Expand')
+    delete button.dataset.pluginCommand
+    expect(canRetain()).toBe(false)
+    button.dataset.pluginCommand = 'tree.expand'
+    button.parentElement!.setAttribute('data-plugin-field', 'filter')
+    expect(canRetain()).toBe(false)
+    button.parentElement!.removeAttribute('data-plugin-field')
+    button.disabled = true
+    expect(canRetain()).toBe(false)
   })
 })
