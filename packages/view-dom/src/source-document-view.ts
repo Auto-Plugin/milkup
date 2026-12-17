@@ -84,6 +84,8 @@ import {
   scrollSourcePositionIntoView,
   isCodePositionClipped,
   isEditorScrollbarDragStart,
+  imageDropPoint,
+  type SourcePoint,
   lineElementFromEvent,
   sourcePositionFromPoint,
   sourcePositionToVisualOffsetInLine,
@@ -637,18 +639,8 @@ export class SourceDocumentView {
     )
     this.imagePaste.bindDrop(
       this.dom,
-      () =>
-        this.editable &&
-        !this.hasPendingComposition &&
-        !!this.renderedSourceWindow &&
-        this.renderedDocumentVersion === this.currentSource.version,
-      (event) => {
-        const position = this.positionFromLineEvent(event)
-        if (position === undefined) return
-        this.setSelection(Selection.cursor(position))
-        this.inputDOM.focus({ preventScroll: true })
-        return this.currentSelection().main
-      },
+      () => this.canDropImage,
+      (event) => this.commitImageDrop(this.positionFromLinePoint(event, this.inputDOM)),
     )
     this.images = new ImagePresentation(this.contentDOM, config, {
       layout: () => {
@@ -751,6 +743,47 @@ export class SourceDocumentView {
 
   refreshResourceImages(): void {
     this.images.refresh()
+  }
+
+  private get canDropImage(): boolean {
+    return (
+      !this.destroyed &&
+      this.editable &&
+      !this.hasPendingComposition &&
+      !this.pendingVisibleEdit &&
+      !this.committingInput &&
+      !this.activeVisibleEditTasks.size &&
+      !!this.renderedSourceWindow &&
+      this.renderedDocumentVersion === this.currentSource.version &&
+      this.contentDOM.dataset.renderMode === this.mode
+    )
+  }
+
+  /** Read only the committed, visible rows. Coordinates are viewport CSS pixels. */
+  imageDropPositionAt(clientX: number, clientY: number): number | undefined {
+    if (!this.canDropImage) return
+    const point = imageDropPoint(this.dom, this.contentDOM, clientX, clientY)
+    return point && this.positionFromLinePoint(point)
+  }
+
+  placeImageDrop(clientX: number, clientY: number): EditingSelection | undefined {
+    return this.commitImageDrop(this.imageDropPositionAt(clientX, clientY))
+  }
+
+  private commitImageDrop(position: number | undefined): EditingSelection | undefined {
+    if (position === undefined || !this.canDropImage) return
+    const source = this.currentSource
+    const version = source.version
+    const current = () =>
+      this.canDropImage &&
+      this.currentSource === source &&
+      source.version === version &&
+      this.selectionAnchor === position &&
+      this.cursorPosition === position
+    this.setSelection(Selection.cursor(position))
+    if (!current()) return
+    this.inputDOM.focus({ preventScroll: true })
+    if (current()) return Object.freeze({ anchor: position, head: position })
   }
 
   get selectionRevision(): number {
@@ -3165,7 +3198,7 @@ export class SourceDocumentView {
       return
     }
 
-    const position = this.positionFromLineEvent(event)
+    const position = this.positionFromLinePoint(event, this.inputDOM)
 
     if (position === undefined) {
       return
@@ -3202,7 +3235,7 @@ export class SourceDocumentView {
       return
     }
 
-    const position = this.positionFromLineEvent(event)
+    const position = this.positionFromLinePoint(event, this.inputDOM)
 
     if (position === undefined) {
       return
@@ -3242,17 +3275,17 @@ export class SourceDocumentView {
     this.dragAnchor = undefined
   }
 
-  private positionFromLineEvent(event: MouseEvent): number | undefined {
+  private positionFromLinePoint(event: SourcePoint, overlay?: HTMLElement): number | undefined {
     if (
       event.target instanceof Element &&
       event.target.closest('input, textarea, select, button')
     ) {
       return undefined
     }
-    const target = lineElementFromEvent(event, this.contentDOM, this.inputDOM)
+    const target = lineElementFromEvent(event, this.contentDOM, overlay)
 
     if (!target) {
-      return this.positionFromRenderedWindowEvent(event)
+      return this.positionFromRenderedWindowPoint(event, overlay)
     }
 
     const from = Number(target.dataset.from)
@@ -3263,13 +3296,13 @@ export class SourceDocumentView {
     }
 
     const position =
-      sourcePositionFromPoint(target, event, this.inputDOM, { allowGeometryFallback: true }) ?? from
+      sourcePositionFromPoint(target, event, overlay, { allowGeometryFallback: true }) ?? from
 
     return this.normalizeRenderedClickPosition(clamp(position, from, to))
   }
 
   private async moveCursorFromPointer(event: MouseEvent): Promise<void> {
-    const position = this.positionFromLineEvent(event)
+    const position = this.positionFromLinePoint(event, this.inputDOM)
 
     if (position === undefined) {
       return
@@ -3290,7 +3323,10 @@ export class SourceDocumentView {
     event.preventDefault()
   }
 
-  private positionFromRenderedWindowEvent(event: MouseEvent): number | undefined {
+  private positionFromRenderedWindowPoint(
+    event: SourcePoint,
+    overlay?: HTMLElement,
+  ): number | undefined {
     const target = event.target
 
     if (!(target instanceof Node) || !this.dom.contains(target)) {
@@ -3314,7 +3350,7 @@ export class SourceDocumentView {
       const rect = line.getBoundingClientRect()
 
       if (event.clientY >= rect.top && event.clientY <= rect.bottom) {
-        return this.normalizePositionFromLine(line, event)
+        return this.normalizePositionFromLine(line, event, overlay)
       }
 
       const distance =
@@ -3325,10 +3361,14 @@ export class SourceDocumentView {
       }
     }
 
-    return nearest ? this.normalizePositionFromLine(nearest.line, event) : undefined
+    return nearest ? this.normalizePositionFromLine(nearest.line, event, overlay) : undefined
   }
 
-  private normalizePositionFromLine(line: HTMLElement, event: MouseEvent): number | undefined {
+  private normalizePositionFromLine(
+    line: HTMLElement,
+    event: SourcePoint,
+    overlay?: HTMLElement,
+  ): number | undefined {
     const from = Number(line.dataset.from)
     const to = Number(line.dataset.to)
 
@@ -3344,8 +3384,7 @@ export class SourceDocumentView {
         ? from
         : rect.width > 0 && event.clientX >= rect.right
           ? to
-          : (sourcePositionFromPoint(line, event, this.inputDOM, { allowGeometryFallback: true }) ??
-            to)
+          : (sourcePositionFromPoint(line, event, overlay, { allowGeometryFallback: true }) ?? to)
 
     return this.normalizeRenderedClickPosition(clamp(position, from, to))
   }

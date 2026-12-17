@@ -10,8 +10,45 @@ export interface SourcePositionFromPointOptions {
   readonly allowGeometryFallback?: boolean
 }
 
+export type SourcePoint = Pick<MouseEvent, 'target' | 'clientX' | 'clientY'>
+
+/** Host drops arrive in viewport CSS pixels. Check the topmost hit before
+ * looking for the source line, so a covered editor cannot accept the drop. */
+export function imageDropPoint(
+  editor: HTMLElement,
+  content: HTMLElement,
+  clientX: number,
+  clientY: number,
+): SourcePoint | undefined {
+  const document = editor.ownerDocument
+  if (
+    !editor.isConnected ||
+    !Number.isFinite(clientX) ||
+    !Number.isFinite(clientY) ||
+    clientX < 0 ||
+    clientY < 0 ||
+    typeof document.elementFromPoint !== 'function'
+  )
+    return
+  const target = document.elementFromPoint(clientX, clientY)
+  if (
+    !target ||
+    (target !== editor && !content.contains(target)) ||
+    target.closest('.milkup-editor') !== editor ||
+    target.closest(
+      '[hidden], [inert], [data-spacer], dialog, [role="dialog"], [role="menu"], [role="button"], button, input, textarea, select, a[href], [contenteditable="true"]',
+    )
+  )
+    return
+  for (const modal of Array.from(document.querySelectorAll('dialog[open], [aria-modal="true"]')))
+    if (!modal.closest('[hidden], [aria-hidden="true"]')) return
+  const point = { target, clientX, clientY }
+  if (isEditorScrollbarDragStart(point, editor) || isHorizontalScrollbarDragStart(point)) return
+  return point
+}
+
 /** Preserve the browser's native drag behavior for code-block scrollbars. */
-export function isHorizontalScrollbarDragStart(event: MouseEvent): boolean {
+export function isHorizontalScrollbarDragStart(event: SourcePoint): boolean {
   const target = event.target
 
   if (!(target instanceof HTMLElement)) {
@@ -36,7 +73,7 @@ export function isHorizontalScrollbarDragStart(event: MouseEvent): boolean {
 
 /** Overlay scrollbars still occupy the themed gutter even when clientWidth
  * equals offsetWidth. Do not turn their native drag into a text selection. */
-export function isEditorScrollbarDragStart(event: MouseEvent, editor: HTMLElement): boolean {
+export function isEditorScrollbarDragStart(event: SourcePoint, editor: HTMLElement): boolean {
   const rect = editor.getBoundingClientRect()
   const vertical = Math.max(editor.offsetWidth - editor.clientWidth, 10)
   const horizontal = Math.max(editor.offsetHeight - editor.clientHeight, 10)
@@ -55,7 +92,7 @@ export function isEditorScrollbarDragStart(event: MouseEvent, editor: HTMLElemen
 }
 
 export function lineElementFromEvent(
-  event: MouseEvent,
+  event: SourcePoint,
   contentDOM: HTMLElement,
   overlayDOM?: HTMLElement,
 ): HTMLElement | null {
@@ -99,7 +136,7 @@ export function lineElementFromEvent(
 
 export function sourcePositionFromPoint(
   lineDOM: HTMLElement,
-  event: MouseEvent,
+  event: SourcePoint,
   overlayDOM?: HTMLElement,
   options: SourcePositionFromPointOptions = {},
 ): number | undefined {
@@ -187,7 +224,7 @@ export function sourcePositionFromPoint(
   return clamp(from + estimateElementOffsetFromPointer(lineDOM, event), from, to)
 }
 
-function tableCellFromPointer(lineDOM: HTMLElement, event: MouseEvent): HTMLElement | undefined {
+function tableCellFromPointer(lineDOM: HTMLElement, event: SourcePoint): HTMLElement | undefined {
   const target = event.target
   const targetElement =
     target instanceof HTMLElement ? target : target instanceof Node ? target.parentElement : null
@@ -210,7 +247,7 @@ function tableCellFromPointer(lineDOM: HTMLElement, event: MouseEvent): HTMLElem
 
 function mappedElementInTableCellFromPointer(
   tableCell: HTMLElement,
-  event: MouseEvent,
+  event: SourcePoint,
 ): HTMLElement {
   const target = event.target
   const targetElement =
@@ -1047,7 +1084,7 @@ function isUsableMeasuredRect(rect: DOMRect, fallbackLineRect: DOMRect): boolean
   )
 }
 
-function estimateElementOffsetFromPointer(element: HTMLElement, event: MouseEvent): number {
+function estimateElementOffsetFromPointer(element: HTMLElement, event: SourcePoint): number {
   const from = Number(element.dataset.from)
   const to = Number(element.dataset.to)
   const length =
@@ -1180,7 +1217,7 @@ function pointToRectDistance(clientX: number, clientY: number, rect: DOMRect): n
 
 function estimateVisibleMappedPositionFromPointer(
   lineDOM: HTMLElement,
-  event: MouseEvent,
+  event: SourcePoint,
 ): number | undefined {
   const mappedElements = Array.from(lineDOM.querySelectorAll<HTMLElement>('[data-from][data-to]'))
     .filter((element) => !element.classList.contains('milkup-marker-hidden'))

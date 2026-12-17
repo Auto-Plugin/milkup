@@ -96,6 +96,8 @@ import {
   domRectsForLineVisualRange,
   isHorizontalScrollbarDragStart,
   isEditorScrollbarDragStart,
+  imageDropPoint,
+  type SourcePoint,
   scrollCodePositionIntoView,
   scrollSourcePositionIntoView,
   isCodePositionClipped,
@@ -344,14 +346,8 @@ export class EditorView {
     )
     this.imagePaste.bindDrop(
       this.dom,
-      () => this.editable && !this.isComposing,
-      (event) => {
-        const position = this.positionFromLineEvent(event)
-        if (position === undefined) return
-        this.dispatch({ selection: Selection.cursor(position), addToHistory: false })
-        this.inputDOM.focus({ preventScroll: true })
-        return this.currentState.selection.main
-      },
+      () => this.canDropImage,
+      (event) => this.commitImageDrop(this.positionFromLinePoint(event, this.inputDOM)),
     )
     this.images = new ImagePresentation(this.contentDOM, config, {
       layout: () => {
@@ -437,6 +433,41 @@ export class EditorView {
 
   refreshResourceImages(): void {
     this.images.refresh()
+  }
+
+  private get canDropImage(): boolean {
+    return !this.destroyed && this.editable && !this.isComposing
+  }
+
+  /** Passively map a host drop in CSS pixels to a UTF-16 document offset. */
+  imageDropPositionAt(clientX: number, clientY: number): number | undefined {
+    if (!this.canDropImage) return
+    const point = imageDropPoint(this.dom, this.contentDOM, clientX, clientY)
+    return point && this.positionFromLinePoint(point)
+  }
+
+  placeImageDrop(clientX: number, clientY: number): EditingSelection | undefined {
+    return this.commitImageDrop(this.imageDropPositionAt(clientX, clientY))
+  }
+
+  private commitImageDrop(position: number | undefined): EditingSelection | undefined {
+    if (position === undefined || !this.canDropImage) return
+    const doc = this.currentState.doc
+    const current = () =>
+      this.canDropImage &&
+      this.currentState.doc === doc &&
+      this.currentState.selection.ranges.length === 1 &&
+      this.currentState.selection.main.anchor === position &&
+      this.currentState.selection.main.head === position
+    this.dispatch({
+      selection: Selection.cursor(position),
+      origin: { type: 'command', id: 'view.pointer.imageDrop' },
+      addToHistory: false,
+    })
+    // A host can reject the selection or replace the active document synchronously.
+    if (!current()) return
+    this.inputDOM.focus({ preventScroll: true })
+    if (current()) return Object.freeze({ anchor: position, head: position })
   }
 
   get selectionRevision(): number {
@@ -1697,7 +1728,7 @@ export class EditorView {
       return
     }
 
-    const pos = this.positionFromLineEvent(event)
+    const pos = this.positionFromLinePoint(event, this.inputDOM)
 
     if (pos === undefined) {
       return
@@ -1724,7 +1755,7 @@ export class EditorView {
       return
     }
 
-    const pos = this.positionFromLineEvent(event)
+    const pos = this.positionFromLinePoint(event, this.inputDOM)
 
     if (pos === undefined) {
       return
@@ -1752,7 +1783,7 @@ export class EditorView {
       return
     }
 
-    const pos = this.positionFromLineEvent(event)
+    const pos = this.positionFromLinePoint(event, this.inputDOM)
 
     if (pos === undefined) {
       return
@@ -1793,7 +1824,7 @@ export class EditorView {
     this.dragAnchor = undefined
   }
 
-  private positionFromLineEvent(event: MouseEvent): number | undefined {
+  private positionFromLinePoint(event: SourcePoint, overlay?: HTMLElement): number | undefined {
     // The editor owns its blank gutters, while embedded controls keep their own
     // focus and pointer behavior (task markers are handled before this method).
     if (
@@ -1802,10 +1833,10 @@ export class EditorView {
     ) {
       return undefined
     }
-    const target = lineElementFromEvent(event, this.contentDOM, this.inputDOM)
+    const target = lineElementFromEvent(event, this.contentDOM, overlay)
 
     if (!target) {
-      return this.positionFromEditorEvent(event)
+      return this.positionFromEditorPoint(event, overlay)
     }
 
     const from = Number(target.dataset.from)
@@ -1815,7 +1846,7 @@ export class EditorView {
       return undefined
     }
 
-    const caretPosition = sourcePositionFromPoint(target, event, this.inputDOM, {
+    const caretPosition = sourcePositionFromPoint(target, event, overlay, {
       allowGeometryFallback: true,
     })
 
@@ -1823,10 +1854,10 @@ export class EditorView {
       return this.normalizeRenderedClickPosition(clamp(caretPosition, from, to))
     }
 
-    return from === to ? from : this.positionFromEditorEvent(event)
+    return from === to ? from : this.positionFromEditorPoint(event, overlay)
   }
 
-  private positionFromEditorEvent(event: MouseEvent): number | undefined {
+  private positionFromEditorPoint(event: SourcePoint, overlay?: HTMLElement): number | undefined {
     const target = event.target
 
     if (!(target instanceof Node) || !this.dom.contains(target)) {
@@ -1853,7 +1884,7 @@ export class EditorView {
           ? from
           : event.clientX >= rect.right
             ? to
-            : sourcePositionFromPoint(line, event, this.inputDOM, { allowGeometryFallback: true })
+            : sourcePositionFromPoint(line, event, overlay, { allowGeometryFallback: true })
       if (position !== undefined && Number.isInteger(from) && Number.isInteger(to)) {
         return this.normalizeRenderedClickPosition(clamp(position, from, to))
       }
