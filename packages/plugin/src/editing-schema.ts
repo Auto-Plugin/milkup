@@ -10,7 +10,8 @@ export interface PluginEditingSelection {
   readonly head: number
 }
 export interface PluginEditingCaptureRequest {
-  readonly extent: 'selection' | 'lines'
+  /** Insertion captures only the selected text and skips surrounding syntax and context. */
+  readonly extent: 'selection' | 'lines' | 'insertion'
   readonly beforeLines?: number
   readonly afterLines?: number
 }
@@ -160,13 +161,13 @@ export function copyPluginEditingCaptureRequest(value: unknown): PluginEditingCa
   if (
     !editingRecord(value) ||
     !editingKeys(value, ['extent'], ['beforeLines', 'afterLines']) ||
-    !['selection', 'lines'].includes(value.extent as string)
+    !['selection', 'lines', 'insertion'].includes(value.extent as string)
   )
     fail()
   for (const key of ['beforeLines', 'afterLines'])
     if (value[key] !== undefined) integer(value[key], 128)
   if (
-    value.extent === 'selection' &&
+    value.extent !== 'lines' &&
     (value.beforeLines !== undefined || value.afterLines !== undefined)
   )
     fail()

@@ -220,27 +220,37 @@ export function createPluginResourcesBroker(
       if (!intents.has(id)) throw new PluginResourcesError('invalid-token')
       if (busy.has(id)) throw new PluginResourcesError('busy')
       busy.add(id)
-      let issued: string | undefined
+      let issued: string[] = []
       try {
         return await run(options, async (signal) => {
           const result = copyPluginResourcesSource(await config.adapter.choose(id, { signal }))
           if (result) {
-            issued = result.id
+            issued = [result.id, ...(result.additionalIds ?? [])]
             if (signal.aborted || disposed) {
-              await cleanup(result.id)
               throw new PluginResourcesError('aborted')
             }
-            if (sources.has(result.id) || retired.has(result.id))
+            if (
+              issued.some(
+                (key) =>
+                  sources.has(key) ||
+                  intents.has(key) ||
+                  retired.has(key) ||
+                  assets.has(key) ||
+                  grants.has(key),
+              )
+            )
               throw new PluginResourcesError('invalid-token')
-            sources.add(result.id)
+            if (sources.size + assets.size + issued.length > 16)
+              throw new PluginResourcesError('busy')
+            for (const key of issued) sources.add(key)
           }
           retire(id)
           return result
         })
       } catch (error) {
-        if (issued) {
-          retire(issued)
-          void cleanup(issued)
+        for (const key of issued) {
+          retire(key)
+          void cleanup(key)
         }
         throw error
       } finally {

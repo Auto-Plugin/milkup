@@ -412,26 +412,42 @@ focus moving into plugin UI alone does not move the editor selection.
 `UiNode.documentEditable` reflects the current read-only/busy/save/composition
 gate so a plugin can retry a bounded capture when editing becomes available.
 
-`host.resources` additionally requires `images:import`; it never grants arbitrary
-filesystem, network or clipboard access. A genuine command click/keydown can call
-`prepareDocument()`. A declared `contributes.pasteHandlers: [{ kind: 'image',
-command: 'your.imagePaste' }]` instead receives `{ grantId }` from the trusted
-paste route and calls `prepareDocument({ pasteId: grantId })`. The host binds that
-single-use grant to the original document and selection. Synthetic events and
-invented IDs cannot authorize import. Conflicting image paste contributions are
-shadowed after the first active, valid handler.
+Image import requires `images:import` in addition to editing permissions. A trusted
+command click or keydown can call `host.resources.prepareDocument()`. An image
+paste handler receives `{ grantId }` for a trusted paste or file drop. It calls
+`prepareDocument({ pasteId: grantId })`. The one-use grant is bound to the
+original document, selection and plugin instance. Only the first active valid
+image handler receives these grants.
 
-Preparation returns `{ status: 'cancelled' }` or `{ status: 'ready', id }`; an
-unnamed document first passes through ordinary Save As. Only then capture the
-editing selection. Call `choose(intentId)` for an opaque image source, then
-`stage({ sourceId, snapshotId, strategy: 'assets' | 'document-assets' })`. The host
-derives either `assets/` or `<document>.assets/`; the plugin cannot choose a path.
-Only PNG, JPEG and WebP are supported, bounded to 16 MiB, dimensions 16,384 and
-40 million pixels. A staged asset has an opaque `id` and relative `reference`.
-Insert the Markdown reference using `editing.apply(..., assetIds: [asset.id])`.
-The host atomically validates/adopts the files with the edit. Accepted images
-belong to the document and remain after plugin disable or undo. `abort(id)`
-cleans unaccepted grants; it never deletes an accepted asset.
+For a relative destination the desktop offers Save As on an untitled document.
+A user pasting into a draft can also choose to embed the image or authorize an
+upload. For a path-independent import pass `destination` as `base64`, `folder`
+or `upload` to `prepareDocument` and use the same `strategy` for staging.
+A folder grant is issued by the native picker. Network uploads require host
+confirmation. Neither the folder path nor upload credentials enter the Worker.
+
+After `{status: 'ready', id}` capture `editing.capture({extent: 'insertion'})`.
+It captures only the selected text and its position, including a caret next to
+a long data URI. Call `choose(id)`. A null result or `{status: 'cancelled'}`
+ends the operation. Stage `[source.id, ...(source.additionalIds ?? [])]` in order.
+Each `stage({sourceId, snapshotId, strategy})` returns an asset. Relative strategies
+are `document`, `assets`, `document-assets` and `custom`. Only `custom` takes
+`directory`, a slash-separated folder below the document, at most 12 levels.
+
+Use each `asset.reference` verbatim as a Markdown image destination in **one**
+replacement. Pass the ordered `assetIds` in the same `editing.apply` call with
+a collapsed selection at the end of the replacement. Private `milkup-asset:`
+references are ephemeral. The desktop expands them before committing the edit
+and maps the caret to the resulting text. Never store or re-use these tokens.
+The host validates and adopts all files with that edit. Abort all unaccepted
+handles and release the snapshot on error or cancellation. Undo retains accepted
+images. An already sent upload cannot be recalled.
+
+The desktop accepts PNG, JPEG, WebP, GIF, BMP and static SVG, up to 8 files and
+64 MiB per batch. Raster files are limited to 16 MiB, 16,384 pixels per side and
+40 million pixels. SVG is limited to 2 MiB, 8,192 per side and 16 million pixels.
+SVG previews are rendered to PNG by the host. Inline imports are limited to
+1,500,000 original bytes per batch.
 
 Every editing/resource method accepts a final `{ signal?: AbortSignal }`.
 Disable, revocation and disposal cancel pending work and clean unaccepted grants;

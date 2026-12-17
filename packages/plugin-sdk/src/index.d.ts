@@ -64,7 +64,8 @@ export interface SdkEditingSelection {
   readonly head: number
 }
 export interface SdkEditingCaptureRequest {
-  readonly extent: 'selection' | 'lines'
+  /** Insertion captures only the selected text and skips surrounding syntax and context. */
+  readonly extent: 'selection' | 'lines' | 'insertion'
   readonly beforeLines?: number
   readonly afterLines?: number
 }
@@ -153,14 +154,22 @@ export interface SdkPluginEditingHost {
 export interface SdkResourcesOperationOptions {
   readonly signal?: AbortSignal
 }
+export type SdkResourcesDestination = 'base64' | 'upload' | 'folder'
+export type SdkResourcesStrategy =
+  'document' | 'assets' | 'document-assets' | 'custom' | SdkResourcesDestination
 export interface SdkResourcesPrepareRequest {
   readonly pasteId?: string
+  /** Destinations independent of a saved document. The host owns all grants and credentials. */
+  readonly destination?: SdkResourcesDestination
 }
 export type SdkResourcesPrepareResult =
   { readonly status: 'ready'; readonly id: string } | { readonly status: 'cancelled' }
-export type SdkResourcesMimeType = 'image/png' | 'image/jpeg' | 'image/webp'
+export type SdkResourcesMimeType =
+  'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif' | 'image/bmp' | 'image/svg+xml'
 export interface SdkResourcesSource {
   readonly id: string
+  /** Additional single-use grants, in the original order. Stage all in one edit. */
+  readonly additionalIds?: readonly string[]
   readonly name: string
   readonly mimeType: SdkResourcesMimeType
   readonly sizeBytes: number
@@ -168,10 +177,13 @@ export interface SdkResourcesSource {
 export interface SdkResourcesStageRequest {
   readonly sourceId: string
   readonly snapshotId: string
-  readonly strategy: 'assets' | 'document-assets'
+  readonly strategy: SdkResourcesStrategy
+  readonly directory?: string
 }
 export interface SdkResourcesAsset {
   readonly id: string
+  /** Use verbatim as an image destination with this asset ID in the same edit.
+   * Host-only destinations are expanded at commit, without sending bytes or local paths to plugins. */
   readonly reference: string
   readonly mimeType: SdkResourcesMimeType
   readonly width: number

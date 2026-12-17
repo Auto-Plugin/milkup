@@ -5,7 +5,12 @@ import {
   copyPluginEditingApplyRequest,
   type PluginEditingSnapshot,
 } from './editing-broker'
-import { createPluginResourcesBroker } from './resources-broker'
+import {
+  createPluginResourcesBroker,
+  copyPluginResourcesSource,
+  copyPluginResourcesStageRequest,
+  copyPluginResourcesAsset,
+} from './resources-broker'
 import { createRpcPluginEditingBroker, createPluginEditingRpcServer } from './editing-rpc'
 import { createRpcPluginResourcesBroker, createPluginResourcesRpcServer } from './resources-rpc'
 import { pair, deferred, flush } from './settings-test-helpers'
@@ -346,5 +351,97 @@ describe('editing/resources strict RPC', () => {
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     )
     server.dispose()
+  })
+})
+
+describe('image import batches', () => {
+  it('authorizes one grant per chosen file and commits them in a single edit', async () => {
+    const t = setup()
+    const snapshot = await t.editing.capture({ extent: 'insertion' })
+    const first = await t.resource.choose()
+    t.resource.choose.mockResolvedValue({ ...first, additionalIds: ['s2', 's3'] } as typeof first)
+    t.resources.grantPaste('p1')
+    await t.resources.prepareDocument({ pasteId: 'p1', destination: 'base64' })
+    const selected = await t.resources.choose('intent-1')
+    expect(selected?.additionalIds).toEqual(['s2', 's3'])
+    expect(Object.isFrozen(selected?.additionalIds)).toBe(true)
+    const ids: string[] = []
+    for (const sourceId of [selected!.id, ...selected!.additionalIds!]) {
+      const id = 'a-' + sourceId
+      t.resource.stage.mockResolvedValue({
+        id,
+        reference: 'milkup-asset:' + id,
+        mimeType: 'image/png',
+        sizeBytes: 1,
+        width: 1,
+        height: 1,
+      })
+      const asset = await t.resources.stage({
+        sourceId,
+        strategy: 'base64',
+        snapshotId: snapshot.id,
+      })
+      ids.push(asset.id)
+      await expect(
+        t.resources.stage({ sourceId, strategy: 'base64', snapshotId: snapshot.id }),
+      ).rejects.toMatchObject({ code: 'invalid-token' })
+    }
+    await t.editing.apply({
+      snapshotId: snapshot.id,
+      changes: [
+        { from: 0, to: 0, insert: ids.map((id) => '![](milkup-asset:' + id + ')').join('\n') },
+      ],
+      assetIds: ids,
+    })
+    t.resources.dispose()
+    for (const id of ids) expect(t.resource.abort).not.toHaveBeenCalledWith(id)
+  })
+  it('rejects duplicate grants, invalid resource markers, and non-relative custom paths', () => {
+    const source = { id: 's', name: 'one.gif', mimeType: 'image/gif', sizeBytes: 10 }
+    for (const additionalIds of [
+      [],
+      ['s'],
+      ['x', 'x'],
+      Array.from({ length: 8 }, (_, i) => 'n' + i),
+    ]) {
+      expect(() => copyPluginResourcesSource({ ...source, additionalIds })).toThrow()
+    }
+    for (const directory of [
+      '../secret',
+      '/images',
+      'one/..',
+      'a//b',
+      'C:/images',
+      'a\\b',
+      'a/.',
+      'images:other',
+    ]) {
+      expect(() =>
+        copyPluginResourcesStageRequest({
+          sourceId: 's',
+          snapshotId: 'm',
+          strategy: 'custom',
+          directory,
+        }),
+      ).toThrow()
+    }
+    expect(
+      copyPluginResourcesStageRequest({
+        sourceId: 's',
+        snapshotId: 'm',
+        strategy: 'custom',
+        directory: '图片/笔记 (2)',
+      }).strategy,
+    ).toBe('custom')
+    expect(() =>
+      copyPluginResourcesAsset({
+        id: 'a',
+        reference: 'milkup-asset:b',
+        mimeType: 'image/bmp',
+        sizeBytes: 24,
+        width: 1,
+        height: 2,
+      }),
+    ).toThrow()
   })
 })

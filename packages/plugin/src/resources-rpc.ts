@@ -264,10 +264,16 @@ export function createPluginResourcesRpcServer(
         transactions.delete(payload.id as string)
       }
       if (method !== 'abort' && record(value) && typeof value.id === 'string') {
-        if (controller.signal.aborted || disposed)
-          await broker.abort(value.id).catch(() => undefined)
-        else {
-          transactions.add(value.id)
+        const issued = [
+          value.id,
+          ...(method === 'choose' && Array.isArray(value.additionalIds) ? value.additionalIds : []),
+        ]
+        for (const id of issued) {
+          if (controller.signal.aborted || disposed) {
+            await broker.abort(id).catch(() => undefined)
+            continue
+          }
+          transactions.add(id)
           if (transactions.size > 128) {
             const oldest = transactions.values().next().value!
             transactions.delete(oldest)
