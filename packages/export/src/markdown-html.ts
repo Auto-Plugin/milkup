@@ -3,7 +3,11 @@ import type { SourceRange, SyntaxNode } from '@milkup/markdown'
 import { embeddedImage, imageAlt, inlineTitle } from './inline-attributes'
 
 export type ExportUrlKind = 'link' | 'image'
-export type ExportUrlResolver = (url: string, kind: ExportUrlKind) => string
+export type ExportUrlResolver = (
+  url: string,
+  kind: ExportUrlKind,
+  imageRange?: SourceRange,
+) => string
 
 export interface RenderMarkdownHtmlOptions {
   readonly title?: string
@@ -219,6 +223,8 @@ function renderInlineNodes(
 }
 
 function renderInlineNode(source: string, node: SyntaxNode, context: RenderContext): string {
+  if ((node.type === 'link' || node.type === 'image') && node.status !== 'valid')
+    return escapeHtml(source.slice(node.from, node.to))
   switch (node.type) {
     case 'text':
       return escapeHtml(joinRanges(source, node.contentRanges) || source.slice(node.from, node.to))
@@ -265,8 +271,12 @@ function renderImage(source: string, node: SyntaxNode, context: RenderContext): 
     typeof node.data?.label === 'string'
       ? node.data.label
       : joinRanges(source, [node.contentRanges?.[0]].filter(isRange))
-  const src = safeLegacyUrl(context.resolveUrl?.(destination, 'image') ?? destination, 'image')
+  const src = safeLegacyUrl(
+    context.resolveUrl?.(destination, 'image', { from: node.from, to: node.to }) ?? destination,
+    'image',
+  )
 
+  if (!src) return `<span>${escapeHtml(imageAlt(alt) || '图片')}</span>`
   return `<img src="${escapeHtmlAttribute(src)}" alt="${escapeHtmlAttribute(imageAlt(alt))}"${inlineTitle(node, escapeHtmlAttribute)}>`
 }
 
