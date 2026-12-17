@@ -2640,7 +2640,7 @@ globalThis.addEventListener(
     if (event.isComposing || event.keyCode === 229) return
     if (
       event.target instanceof HTMLElement &&
-      event.target.closest('.plugin-ui-modal, dialog.image-upload')
+      event.target.closest('.plugin-ui-modal, dialog.image-upload, dialog.milkup-image-dialog')
     )
       return
     const activeEditor = sourceView ?? view
@@ -3057,7 +3057,8 @@ for (const [selector, grant] of [
 // Let the editor own image file drops, without navigating the WebView for other files.
 for (const eventName of ['dragover', 'drop']) {
   window.addEventListener(eventName, (event) => {
-    if ((event as DragEvent).dataTransfer?.types.includes('Files')) event.preventDefault()
+    const types = (event as DragEvent).dataTransfer?.types
+    if (types?.includes('Files') || types?.includes('text/uri-list')) event.preventDefault()
   })
 }
 
@@ -3068,22 +3069,81 @@ function desktopImagePaste(
   const handler = desktopPluginManager.resolveImagePasteHandler()
   if (!handler) throw new Error('请先启用并授权图片插件。')
   const pasteId = resourceService.grantPaste(files, context.event, handler.pluginId)
-  context.signal.addEventListener(
-    'abort',
-    () => {
-      void resourceService.abort(pasteId)
-    },
-    { once: true },
-  )
+  dispatchImageGrant(handler, pasteId, context)
+}
+function dispatchImageGrant(
+  handler: { pluginId: string; command: string },
+  pasteId: string,
+  context?: { signal: AbortSignal; event: Event },
+): void {
+  const cancel = () => void resourceService.abort(pasteId)
+  context?.signal.addEventListener('abort', cancel, { once: true })
   try {
     desktopPluginManager.grantImagePaste(handler.pluginId, pasteId)
-    runDesktopAction(handler.command, { grantId: pasteId }, context.event, () => {
-      void resourceService.abort(pasteId)
-    })
+    void runDesktopAction(handler.command, { grantId: pasteId }, context?.event, cancel)
   } catch (error) {
-    void resourceService.abort(pasteId)
+    cancel()
     throw error
   }
+}
+function showImageDropError() {
+  importantNotice = true
+  notice = '没有插入图片。请将支持的本地图片拖到可编辑的正文，或在文件菜单中选择“插入图片”。'
+  renderSession()
+}
+async function desktopNativeImageDrop(payload: { id: string; x: number; y: number }) {
+  if (!payload || typeof payload.id !== 'string' || !/^image-drop-[a-f0-9]{64}$/.test(payload.id))
+    return
+  const { id, x, y } = payload
+  const editor = sourceView ?? view
+  const handler = desktopPluginManager.resolveImagePasteHandler()
+  const active = () =>
+    editor &&
+    editor === (sourceView ?? view) &&
+    !editorFocusBlocked() &&
+    !menuOpen &&
+    !document.querySelector('dialog[open], .plugin-ui-modal') &&
+    Number.isFinite(x) &&
+    Number.isFinite(y)
+  try {
+    const from = active() ? editor?.imageDropPositionAt(x, y) : undefined
+    if (!editor || !handler || from === undefined) {
+      await resourceService.releaseDrop(id)
+      showImageDropError()
+      return
+    }
+    const pasteId = await resourceService.grantNativeDrop(id, handler.pluginId, () => {
+      if (!active() || editor.imageDropPositionAt(x, y) !== from) return false
+      const placed = editor.placeImageDrop(x, y)
+      return placed?.head === from && placed.anchor === from
+    })
+    dispatchImageGrant(handler, pasteId)
+  } catch {
+    await resourceService.releaseDrop(id)
+    showImageDropError()
+  }
+}
+if (platform === 'linux' && isTauriRuntime()) {
+  void import('@tauri-apps/api/webviewWindow')
+    .then(async ({ getCurrentWebviewWindow }) => {
+      const target = getCurrentWebviewWindow()
+      const stop = await target.listen<{ id: string; x: number; y: number }>(
+        'milkup-image-drop',
+        (event) => {
+          void desktopNativeImageDrop(event.payload)
+        },
+      )
+      const stopError = await target.listen('milkup-image-drop-error', showImageDropError)
+      globalThis.addEventListener(
+        'unload',
+        () => {
+          stop()
+          stopError()
+        },
+        { once: true },
+      )
+    })
+    .catch(showImageDropError)
 }
 function desktopEmptyPaste(context: {
   readonly event: ClipboardEvent
@@ -3095,23 +3155,8 @@ function desktopEmptyPaste(context: {
     signal: context.signal,
     pluginId: handler.pluginId,
   })
-  context.signal.addEventListener(
-    'abort',
-    () => {
-      void resourceService.abort(pasteId)
-    },
-    { once: true },
-  )
-  try {
-    desktopPluginManager.grantImagePaste(handler.pluginId, pasteId)
-    runDesktopAction(handler.command, { grantId: pasteId }, context.event, () => {
-      void resourceService.abort(pasteId)
-    })
-    return true
-  } catch (error) {
-    void resourceService.abort(pasteId)
-    throw error
-  }
+  dispatchImageGrant(handler, pasteId, context)
+  return true
 }
 function desktopImageResolver(
   ...[url, context]: Parameters<import('@milkup/view-dom').ImageResolver>

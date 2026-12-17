@@ -52,6 +52,7 @@ interface Pending {
 }
 interface Intent extends Pending {
   readonly files?: readonly File[]
+  readonly nativeDrop?: string
   readonly destination?: PluginResourcesDestination
   readonly draftChoice?: boolean
 }
@@ -82,6 +83,7 @@ interface Paste {
   readonly owner: symbol
   readonly document: DesktopResourceDocument
   readonly files?: readonly File[]
+  readonly nativeDrop?: string
   readonly pending?: Promise<readonly File[] | undefined>
   readonly cancel?: () => void
   readonly created: number
@@ -259,6 +261,18 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
     if (Date.now() - record.created > timeout) failure('invalid-token')
     check(record.document, options)
   }
+  const releaseDrop = async (id: string) => {
+    await transport('resources_release_drop', { id }).catch(report)
+  }
+  function admitPaste() {
+    for (const [id, paste] of pastes) {
+      if (Date.now() - paste.created > timeout) {
+        pastes.delete(id)
+        paste.cancel?.()
+      }
+    }
+    if (pastes.size >= 8) failure('busy')
+  }
   async function abortOwned(id: string, owner?: symbol): Promise<void> {
     const paste = pastes.get(id)
     if (paste) {
@@ -270,6 +284,7 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
     const intent = intents.get(id)
     if (intent && (owner === undefined || intent.owner === owner)) {
       intents.delete(id)
+      if (intent.nativeDrop) await releaseDrop(intent.nativeDrop)
       return
     }
     const source = sources.get(id)
@@ -307,60 +322,73 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
         active(options)
         const before = current()
         if (before.editable === false) failure('readonly')
-        let files: readonly File[] | undefined
-        if (request?.pasteId) {
-          const paste = pastes.get(request.pasteId)
-          if (paste && paste.owner !== owner) failure('invalid-token')
-          pastes.delete(request.pasteId)
+        let nativeDrop: string | undefined
+        try {
+          let files: readonly File[] | undefined
+          if (request?.pasteId) {
+            const paste = pastes.get(request.pasteId)
+            if (paste && paste.owner !== owner) failure('invalid-token')
+            pastes.delete(request.pasteId)
+            if (
+              !paste ||
+              Date.now() - paste.created > timeout ||
+              !sameDocument(paste.document, before)
+            ) {
+              paste?.cancel?.()
+              failure('invalid-token')
+            }
+            const cancel = () => paste.cancel?.()
+            pendingPasteCancels.add(cancel)
+            options?.signal?.addEventListener('abort', cancel, { once: true })
+            try {
+              nativeDrop = paste.nativeDrop
+              if (!nativeDrop) files = paste.files ?? (await paste.pending)
+            } finally {
+              options?.signal?.removeEventListener('abort', cancel)
+              pendingPasteCancels.delete(cancel)
+            }
+            alive()
+            check(paste.document, options)
+            if (!nativeDrop && !files?.length) return { status: 'cancelled' }
+          }
+          let destination = request?.destination
           if (
-            !paste ||
-            Date.now() - paste.created > timeout ||
-            !sameDocument(paste.document, before)
+            (files || nativeDrop) &&
+            !before.path &&
+            !destination &&
+            config.chooseDraftDestination
           ) {
-            paste?.cancel?.()
-            failure('invalid-token')
+            const choice = await config.chooseDraftDestination(options?.signal)
+            alive()
+            check(before, options)
+            if (choice === 'cancelled') return { status: 'cancelled' }
+            if (choice !== 'save') destination = choice
           }
-          const cancel = () => paste.cancel?.()
-          pendingPasteCancels.add(cancel)
-          options?.signal?.addEventListener('abort', cancel, { once: true })
-          try {
-            files = paste.files ?? (await paste.pending)
-          } finally {
-            options?.signal?.removeEventListener('abort', cancel)
-            pendingPasteCancels.delete(cancel)
-          }
+          const saved = destination || (await config.ensureDocumentSaved())
           alive()
-          check(paste.document, options)
-          if (!files?.length) return { status: 'cancelled' }
+          if (!saved) return { status: 'cancelled' }
+          active(options)
+          const document = current()
+          if (
+            (!destination && !document.path) ||
+            !sameDocument(before, document, !!destination || Boolean(before.path))
+          )
+            failure('stale')
+          if (intents.size >= 16) failure('busy')
+          const id = `image-intent-${crypto.randomUUID()}`
+          intents.set(id, {
+            owner,
+            document,
+            created: Date.now(),
+            ...(files ? { files } : {}),
+            ...(nativeDrop ? { nativeDrop } : {}),
+            ...(destination ? { destination, draftChoice: !request?.destination } : {}),
+          })
+          nativeDrop = undefined
+          return { status: 'ready', id }
+        } finally {
+          if (nativeDrop) await releaseDrop(nativeDrop)
         }
-        let destination = request?.destination
-        if (files && !before.path && !destination && config.chooseDraftDestination) {
-          const choice = await config.chooseDraftDestination(options?.signal)
-          alive()
-          check(before, options)
-          if (choice === 'cancelled') return { status: 'cancelled' }
-          if (choice !== 'save') destination = choice
-        }
-        const saved = destination || (await config.ensureDocumentSaved())
-        alive()
-        if (!saved) return { status: 'cancelled' }
-        active(options)
-        const document = current()
-        if (
-          (!destination && !document.path) ||
-          !sameDocument(before, document, !!destination || Boolean(before.path))
-        )
-          failure('stale')
-        if (intents.size >= 16) failure('busy')
-        const id = `image-intent-${crypto.randomUUID()}`
-        intents.set(id, {
-          owner,
-          document,
-          created: Date.now(),
-          ...(files ? { files } : {}),
-          ...(destination ? { destination, draftChoice: !request?.destination } : {}),
-        })
-        return { status: 'ready', id }
       },
       async choose(id, options) {
         alive()
@@ -387,7 +415,12 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
               check(intent.document, options)
             }
           } else {
-            const chosen = await transport<PluginResourcesSource[]>('resources_choose_image', args)
+            const chosen = intent.nativeDrop
+              ? await transport<PluginResourcesSource[]>('resources_choose_drop', {
+                  ...args,
+                  id: intent.nativeDrop,
+                })
+              : await transport<PluginResourcesSource[]>('resources_choose_image', args)
             if (!Array.isArray(chosen)) failure('invalid-input')
             native.push(...chosen)
           }
@@ -543,6 +576,46 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
   }
   return Object.freeze({
     adapterForPlugin,
+    releaseDrop,
+    /** GTK never sends paths to the WebView. Consume the native drop before
+     * changing the selection, and bind its replacement token to this instance. */
+    async grantNativeDrop(id: string, pluginId: string, place: () => boolean): Promise<string> {
+      const before = current()
+      const owner = pasteOwner(pluginId)
+      check(before)
+      admitPaste()
+      const nativeDrop = await transport<string>('resources_claim_drop', {
+        id,
+        documentId: before.documentId,
+      })
+      try {
+        check(before)
+        if (pluginOwners.get(pluginId) !== owner) failure('aborted')
+        admitPaste()
+        if (!place()) failure('stale')
+        const document = current()
+        if (
+          document.editable === false ||
+          document.documentId !== before.documentId ||
+          document.version !== before.version ||
+          document.saveLocationGeneration !== before.saveLocationGeneration ||
+          pluginOwners.get(pluginId) !== owner
+        )
+          failure('stale')
+        const pasteId = 'image-paste-' + crypto.randomUUID()
+        pastes.set(pasteId, {
+          owner,
+          document,
+          nativeDrop,
+          created: Date.now(),
+          cancel: () => void releaseDrop(nativeDrop),
+        })
+        return pasteId
+      } catch (error) {
+        await releaseDrop(nativeDrop)
+        throw error
+      }
+    },
     grantPaste(files: readonly File[], event: Event, pluginId: string): string {
       if (!nativePaste(event, files)) failure('gesture-required')
       const owner = pasteOwner(pluginId)
@@ -552,12 +625,7 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
         if (!importMimeTypes.has(file.type)) failure('unsupported')
         if (file.size < 1 || file.size > maxBytes) failure('too-large')
       }
-      for (const [id, paste] of pastes)
-        if (Date.now() - paste.created > timeout) {
-          pastes.delete(id)
-          paste.cancel?.()
-        }
-      if (pastes.size >= 8) failure('busy')
+      admitPaste()
       const id = `image-paste-${crypto.randomUUID()}`
       pastes.set(id, { owner, files: [...files], document: current(), created: Date.now() })
       return id
@@ -571,12 +639,7 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
       const document = current()
       check(document, options)
       if (typeof navigator === 'undefined' || !navigator.clipboard?.read) failure('unsupported')
-      for (const [id, paste] of pastes)
-        if (Date.now() - paste.created > timeout) {
-          pastes.delete(id)
-          paste.cancel?.()
-        }
-      if (pastes.size >= 8) failure('busy')
+      admitPaste()
       const controller = new AbortController()
       const cancel = () => controller.abort()
       options.signal.addEventListener('abort', cancel, { once: true })

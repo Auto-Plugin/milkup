@@ -269,3 +269,94 @@ describe('desktop host-owned resource transactions', () => {
     expect(f.calls).not.toHaveBeenCalled()
   })
 })
+
+describe('host-issued GTK drop grants', () => {
+  function native() {
+    const f = fixture()
+    const place = vi.fn(() => {
+      f.change({ selectionRevision: 3 })
+      return true
+    })
+    const ticket = 'image-drop-current'
+    f.calls.mockResolvedValueOnce(ticket as never)
+    return {
+      ...f,
+      place,
+      ticket,
+      grant: () => f.service.grantNativeDrop('image-drop-offer', 'test.images', place),
+    }
+  }
+  it('claims the native token before placing the caret, then imports the files once at the new revision', async () => {
+    const f = native()
+    const pasteId = await f.grant()
+    expect(f.calls).toHaveBeenCalledWith('resources_claim_drop', {
+      id: 'image-drop-offer',
+      documentId: 'doc',
+    })
+    expect(f.place).toHaveBeenCalledOnce()
+    expect(f.calls.mock.invocationCallOrder[0]).toBeLessThan(f.place.mock.invocationCallOrder[0]!)
+    const intent = await f.owner.adapter.prepareDocument({ pasteId })
+    if (intent.status !== 'ready') throw Error('unready')
+    f.calls.mockResolvedValueOnce([
+      { id: 'drop-source-1', name: 'original.png', mimeType: 'image/png', sizeBytes: 25 },
+    ] as never)
+    const actual = await f.owner.adapter.choose(intent.id)
+    expect(actual?.name).toBe('original.png')
+    expect(f.calls).toHaveBeenCalledWith('resources_choose_drop', {
+      id: f.ticket,
+      documentId: 'doc',
+      detached: false,
+    })
+    expect(f.calls.mock.calls.map(([name]) => name)).not.toContain('resources_choose_image')
+    await expect(f.owner.adapter.prepareDocument({ pasteId })).rejects.toMatchObject({
+      code: 'invalid-token',
+    })
+    f.owner.dispose()
+  })
+  it('does not move the caret on a forged, missing or expired offer', async () => {
+    const f = fixture()
+    f.calls.mockRejectedValueOnce(new Error('expired'))
+    const place = vi.fn(() => true)
+    await expect(f.service.grantNativeDrop('untrusted', 'test.images', place)).rejects.toThrow()
+    expect(place).not.toHaveBeenCalled()
+    expect(f.ensureDocumentSaved).not.toHaveBeenCalled()
+  })
+  it.each(['selection', 'document', 'disposed'] as const)(
+    'rejects a late drop after %s and releases its file handles',
+    async (kind) => {
+      const f = native()
+      const result = f.grant()
+      if (kind === 'disposed') f.owner.dispose()
+      else if (kind === 'document') f.change({ documentId: 'another' })
+      else f.change({ selectionRevision: 3 })
+      await expect(result).rejects.toThrow()
+      expect(f.place).not.toHaveBeenCalled()
+      expect(f.calls).toHaveBeenCalledWith('resources_release_drop', { id: f.ticket })
+    },
+  )
+  it.each(['cancel', 'intent', 'disable', 'missed'] as const)(
+    'cleans native handles on %s',
+    async (op) => {
+      const f = native()
+      if (op === 'missed') {
+        f.place.mockReturnValueOnce(false)
+        await expect(f.grant()).rejects.toMatchObject({ code: 'stale' })
+      } else {
+        const pasteId = await f.grant()
+        if (op === 'disable') f.owner.dispose()
+        else if (op === 'intent') {
+          const result = await f.owner.adapter.prepareDocument({ pasteId })
+          if (result.status !== 'ready') throw Error('unready')
+          await f.owner.adapter.abort(result.id)
+        } else {
+          f.ensureDocumentSaved.mockResolvedValueOnce(false)
+          expect(await f.owner.adapter.prepareDocument({ pasteId })).toEqual({
+            status: 'cancelled',
+          })
+        }
+      }
+      expect(f.calls).toHaveBeenCalledWith('resources_release_drop', { id: f.ticket })
+      expect(f.calls.mock.calls.map(([name]) => name)).not.toContain('resources_choose_drop')
+    },
+  )
+})

@@ -44,6 +44,8 @@ mod wry_startup_timing_contracts;
 use plugin_sidecar::{SidecarEvent, SidecarRegistry, SidecarStarted};
 mod recovery;
 mod recovery_storage;
+#[cfg(target_os = "linux")]
+mod image_drop;
 mod resources;
 mod updates;
 #[cfg(windows)]
@@ -1095,11 +1097,22 @@ pub fn run() {
         .manage(updates::UpdateService::default())
         .manage(official_releases::OfficialReleases::default())
         .manage(workspace::WorkspaceRegistry::default())
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("document-navigation")
+                .on_navigation(|view, url| view.label() != "main" || url.scheme() != "file")
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             startup_timing::mark("setup-enter");
             resources::restore_image_folders(app.handle());
+            #[cfg(target_os = "linux")]
+            {
+                let main = app.get_webview_window("main").ok_or("Main WebView missing")?;
+                let target = main.clone();
+                main.with_webview(move |view| image_drop::attach(&view.inner(), target))?;
+            }
             #[cfg(windows)]
             {
                 let registry = app
@@ -1191,6 +1204,12 @@ pub fn run() {
             reload_markdown_file,
             save_markdown_file,
             resources::resources_read_document_chunk,
+            #[cfg(target_os = "linux")]
+            resources::dropped::resources_claim_drop,
+            #[cfg(target_os = "linux")]
+            resources::dropped::resources_choose_drop,
+            #[cfg(target_os = "linux")]
+            resources::dropped::resources_release_drop,
             resources::resources_choose_image,
             resources::folders::resources_choose_image_folder,
             resources::folders::resources_forget_image_folders,

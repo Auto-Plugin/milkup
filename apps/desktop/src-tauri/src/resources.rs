@@ -17,6 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod dropped;
+#[cfg(target_os = "linux")]
+pub(crate) use dropped::{discard_drop, issue_drop};
 pub(crate) mod folders;
 pub(crate) use folders::restore_image_folders;
 use folders::{authorized_directory, authorized_file, FolderGrant};
@@ -795,24 +799,68 @@ pub(crate) async fn resources_choose_image(
             let _ = send.send(files);
         });
     let files = receive.await.map_err(error)?.unwrap_or_default();
-    if files.len() > 8 {
+    let paths = files
+        .into_iter()
+        .map(|file| file.into_path().map_err(error))
+        .collect::<Result<Vec<_>>>()?;
+    let opened = open_images(paths)?;
+    grant_images(document_id, expected, opened)
+}
+
+// The desktop accepts native file handles, never a path supplied by a plugin.
+// Open before any asynchronous prompt and keep the file identity pinned.
+struct OpenedImage {
+    file: File,
+    name: String,
+    size: u64,
+}
+fn open_images(paths: Vec<PathBuf>) -> Result<Vec<OpenedImage>> {
+    if paths.len() > 8 {
         return Err("Choose at most 8 images".into());
     }
+    let mut total = 0u64;
+    let mut opened = Vec::new();
+    for path in paths {
+        if !path.is_absolute() {
+            return Err("Local image required".into());
+        }
+        let parent = Directory::open(path.parent().ok_or("Missing image directory")?)?;
+        let name = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or("Invalid image name")?
+            .to_owned();
+        let file = parent.child(&name, false)?;
+        let metadata = file.metadata().map_err(error)?;
+        let size = metadata.len();
+        if !metadata.is_file() || size == 0 || size > MAX_IMAGE_BYTES as u64 {
+            return Err("Invalid image file size".into());
+        }
+        total += size;
+        if total > MAX_BATCH_BYTES as u64 {
+            return Err("Image batch exceeds 64 MiB".into());
+        }
+        opened.push(OpenedImage { file, name, size });
+    }
+    Ok(opened)
+}
+fn grant_images(
+    document_id: String,
+    expected: Option<Arc<Document>>,
+    files: Vec<OpenedImage>,
+) -> Result<Vec<ResourceSource>> {
     let mut grants = Vec::new();
     let result = (|| {
-        for file in files {
-            let path = file.into_path().map_err(error)?;
-            let parent = Directory::open(path.parent().ok_or("Missing image directory")?)?;
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or("Invalid image name")?;
-            let data = read_bounded(parent.child(name, false)?)?;
+        for input in files {
+            let data = read_bounded(input.file)?;
+            if data.len() as u64 != input.size {
+                return Err("Image changed before import".into());
+            }
             grants.push(grant_source(
                 document_id.clone(),
                 expected.clone(),
                 ClipboardImage {
-                    name: name.into(),
+                    name: input.name,
                     data,
                 },
             )?);
