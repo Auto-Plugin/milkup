@@ -46,6 +46,8 @@ mod recovery;
 mod recovery_storage;
 #[cfg(target_os = "linux")]
 mod image_drop;
+#[cfg(any(target_os = "linux", test))]
+mod linux_rendering;
 mod resources;
 mod updates;
 #[cfg(windows)]
@@ -1111,7 +1113,11 @@ pub fn run() {
             {
                 let main = app.get_webview_window("main").ok_or("Main WebView missing")?;
                 let target = main.clone();
-                main.with_webview(move |view| image_drop::attach(&view.inner(), target))?;
+                main.with_webview(move |view| {
+                    let editor = view.inner();
+                    linux_rendering::configure_editor(&editor);
+                    image_drop::attach(&editor, target);
+                })?;
             }
             #[cfg(windows)]
             {
