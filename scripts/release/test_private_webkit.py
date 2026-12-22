@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import struct
 import sys
 import tarfile
 import tempfile
@@ -17,6 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import private_webkit as pkg
+import prepare_webkit_runtime as runtime
 
 
 class ContractTest(unittest.TestCase):
@@ -37,7 +39,10 @@ class ContractTest(unittest.TestCase):
         pkg.write(root / "install.json", {"source": pkg.UPSTREAM, "sdk": digest,
                   "target": pkg.digest(root / "target-inputs.json"),
                   "completedUtc": "2030-01-01T00:02:00+00:00", **(install or {})})
-        return {"sdkProfile": "a"*64, "install.json": pkg.digest(root / "install.json")}
+        return {"sdkProfile": "a"*64, "install.json": pkg.digest(root / "install.json"),
+                "runtimeSHA256": "6"*64,
+                "packaging": {"verified": "2030-01-01T00:00:00+00:00",
+                              "validBefore": "2030-01-02T00:00:00+00:00"}}
 
     def test_stale_inputs(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pkg, "datetime", wraps=datetime) as clock:
@@ -49,6 +54,64 @@ class ContractTest(unittest.TestCase):
                 clock.now.return_value = datetime(2030, 1, day, tzinfo=timezone.utc)
                 with self.assertRaisesRegex(ValueError, "stale"):
                     pkg.fresh(root, pins)
+
+    def test_build_and_packaging_have_independent_signed_windows(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pkg, "datetime", wraps=datetime) as clock:
+            root = Path(tmp)
+            pins = self.engine_receipts(root)
+            pins["packaging"] = {"verified": "2030-01-04T00:00:00+00:00",
+                                 "validBefore": "2030-01-05T00:00:00+00:00"}
+            clock.now.return_value = datetime(2030, 1, 4, 12, tzinfo=timezone.utc)
+            self.assertEqual(pkg.fresh(root, pins)["source"], pkg.UPSTREAM)
+            for day in (3, 5):
+                clock.now.return_value = datetime(2030, 1, day, tzinfo=timezone.utc)
+                with self.assertRaisesRegex(ValueError, "stale packaging"):
+                    pkg.fresh(root, pins)
+            clock.now.return_value = datetime(2030, 1, 4, 12, tzinfo=timezone.utc)
+            for day in (2, 3):
+                case = root / str(day)
+                case.mkdir()
+                altered = self.engine_receipts(case, install={"completedUtc": f"2030-01-0{day}T00:00:00+00:00"})
+                altered["packaging"] = pins["packaging"]
+                with self.assertRaisesRegex(ValueError, "stale or out-of-order engine"):
+                    pkg.fresh(case, altered)
+
+    def test_app_pins_bind_new_source_without_relabelling_the_engine(self):
+        worker = {"sourceSha": "1"*40, "sdkProfile": "a"*64}
+        files = {k: "c"*64 for k in ("install.json", "install_manifest.txt", "progress.json", "artifacts.json")}
+        with mock.patch.object(pkg, "runtime_release", return_value=(
+                {"runtimeSHA256": "d"*64}, {"files": files}, worker)):
+            a = pkg.application_pins(None, "2"*40, {"receipt": "e"*64})
+            b = pkg.application_pins(None, "3"*40, {"receipt": "e"*64})
+        self.assertEqual(worker["sourceSha"], "1"*40)
+        self.assertEqual(a["sourceSha"], "2"*40)
+        self.assertEqual(b, {**a, "sourceSha": "3"*40})
+        self.assertNotEqual(pkg.probe_identity(a["sourceSha"], a["install.json"], "f"*64),
+                            pkg.probe_identity(b["sourceSha"], b["install.json"], "f"*64))
+
+    def test_strip_cannot_change_loaded_bytes_or_segment_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "library"
+            data = bytearray(512)
+            data[:7] = b"\x7fELF\x02\x01\x01"
+            struct.pack_into("<H", data, 18, 62)
+            struct.pack_into("<Q", data, 32, 64)
+            struct.pack_into("<HH", data, 54, 56, 1)
+            struct.pack_into("<IIQQQQQQ", data, 64, 1, 5, 0, 0, 0, 256, 256, 4096)
+            path.write_bytes(data)
+            original = runtime.load_digest(path)
+            for i in (40, 60, 62, 356):
+                data[i] ^= 1
+            path.write_bytes(data)
+            self.assertEqual(runtime.load_digest(path), original)
+            for i in (24, 68, 120, 255):
+                changed = bytearray(data)
+                changed[i] ^= 1
+                path.write_bytes(changed)
+                self.assertNotEqual(runtime.load_digest(path), original)
+            path.write_bytes(data[:200])
+            with self.assertRaisesRegex(ValueError, "invalid load"):
+                runtime.load_digest(path)
 
     def test_mismatched_worker_receipts_with_consistent_hashes(self):
         cases = [
@@ -290,6 +353,22 @@ class BindingTest(unittest.TestCase):
                         "installSHA256": sha("install"), "roles": self.roles,
                         "depends": ("fixture, bubblewrap, xdg-dbus-proxy, libgles2, "
                                     "gstreamer1.0-plugins-base, gstreamer1.0-plugins-good")}
+        worker = {"sourceSha": "c"*40, "sdkProfile": sha("sdk"), "install.json": sha("compiled"),
+                  "progress.json": sha("progress"), "install_manifest.txt": sha("list"),
+                  "artifacts.json": sha("artifacts")}
+        runtime_rows = {k: v for k, v in self.rows.items() if k.startswith(pkg.PREFIX + "/")}
+        self.receipt.update(engineBuild=worker,
+                            packaging=dict(receipt=sha("sdk"), recheck=sha("live"), profile=sha("profile"),
+                                           verified="2026-01-01T00:00:00Z", validBefore="2026-01-02T00:00:00Z"),
+                            deployment=dict(workerPinsSHA256=sha(json.dumps(worker, indent=2, sort_keys=True)),
+                                            stripSHA256=sha("strip"), compiledInstallSHA256=sha("compiled"),
+                                            runtimeTreeSHA256=pkg.tree_digest(runtime_rows)))
+        self.receipt["runtimeRelease"] = {
+            "files": {"install.json": self.receipt["installSHA256"],
+                      "runtime-files.json": hashlib.sha256(pkg.canonical_json(runtime_rows)).hexdigest()},
+            "workerPinsSHA256": self.receipt["deployment"]["workerPinsSHA256"],
+            "stripSHA256": sha("strip"), "source": pkg.UPSTREAM, "joint": pkg.JOINT}
+        self.receipt["runtimeSHA256"] = hashlib.sha256(pkg.canonical_json(self.receipt["runtimeRelease"])).hexdigest()
 
     def seal(self):
         def save(path, obj):
@@ -334,6 +413,15 @@ class BindingTest(unittest.TestCase):
                 pkg.verify(self.root, self.commit, "0" * 64)
 
     def test_resealed_mismatches_are_rejected_before_package_inspection(self):
+        with mock.patch.dict(self.receipt["runtimeRelease"]["files"], {"install.json": "8"*64}):
+            with self.assertRaisesRegex(ValueError, "wrong runtime release"):
+                pkg.verify(self.root, self.commit, self.seal())
+        with mock.patch.dict(self.receipt["engineBuild"], sourceSha=self.commit):
+            with self.assertRaisesRegex(ValueError, "wrong engine provenance"):
+                pkg.verify(self.root, self.commit, self.seal())
+        with mock.patch.dict(self.rows, {pkg.PREFIX + "/unrelated": {"sha256": "f"*64}}):
+            with self.assertRaisesRegex(ValueError, "unexpected runtime tree"):
+                pkg.verify(self.root, self.commit, self.seal())
         for key in ("appELFSHA256", "installSHA256", "engineProbeELF", "webProcessELF"):
             with self.subTest(key=key), mock.patch.dict(self.identity, {key: self.identity["webKitDSO"]}):
                 with self.assertRaisesRegex(ValueError, "unbound identity"):

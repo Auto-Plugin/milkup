@@ -6,14 +6,14 @@
 
 - 原 `linux-deb` 仍使用系统 WebKitGTK。schema 1 校验器拒绝把它标成私有引擎或填写安装验收已通过。
 - `scripts/release/private_webkit.py build` 调用同一个干净提交的 Tauri 构建入口，开启 `private-webkit`。构建期仅重定位临时 pkg-config 副本，检查 JSC、WebKitGTK、Web 扩展的 2.54.4 版本、私有库目录、头文件目录和链接别名。插件与输出的两个 C 守卫都从该环境取参数。中间文件 `shell/unassembled.deb` 不能安装或交付。
-- 最终单个 `milkup` deb 在 `/usr/bin/milkup-desktop` 保留原入口，完整 CMake 树位于 `/opt/milkup/runtime/webkitgtk-2.54.4`。应用使用固定的 DT_RPATH。UI 与重新执行的输出、插件辅助进程在分派前检查安装标记、受保护路径、实际加载库的设备号、inode 和可执行映射。启动不设置全局加载路径，不写系统 WebKit 目录。检查在 ELF 装载后执行，不防御预加载代码的构造函数。
+- 最终单个 `milkup` deb 在 `/usr/bin/milkup-desktop` 保留原入口，保留全部 CMake 安装路径并分离 ELF 调试信息，运行时位于 `/opt/milkup/runtime/webkitgtk-2.54.4`。应用使用固定的 DT_RPATH。UI 与重新执行的输出、插件辅助进程在分派前检查安装标记、受保护路径、实际加载库的设备号、inode 和可执行映射。启动不设置全局加载路径，不写系统 WebKit 目录。检查在 ELF 装载后执行，不防御预加载代码的构造函数。
 - 打包时逐 ELF 检查路径并用目标发行版的 `dpkg-shlibdeps` 重新求依赖。另显式要求沙箱使用的 `bubblewrap`、`xdg-dbus-proxy`，以及 libepoxy 运行时加载 `libGLESv2.so.2` 所需的 `libgles2`。包内两种私有 SONAME 不再依赖同名系统引擎。完整解包复核成员、属主、权限、哈希与链接，最后使用原 `bind-nine.py` 对同一 deb、应用 ELF、联合编译结果及独立探针做绑定。schema 3 的 `manifest.json`、`payload.json`、`bound/` 和 `original-pdf-checks/` 是本地候选取证材料。不要将其当成签名或正式渠道元数据。
 - 维护版 GTK 媒体后端使用 GStreamer。包中显式依赖 Ubuntu 的 `gstreamer1.0-plugins-base` 和 `gstreamer1.0-plugins-good`，使运行时可发现对应的媒体元素。
-- 安装标记绑定编译期的 `install.json` 摘要。启动不逐字节哈希大库。包和安装核对阶段必须做完整内容校验。安装中断、运行中升级、当前版本内替换或撤销、旧进程重新派发助手的行为仍需验证。
+- 安装标记绑定发布副本的 `install.json` 摘要，其中保留原编译回执摘要。启动不逐字节哈希大库。包和安装核对阶段必须做完整内容校验。安装中断、运行中升级、当前版本内替换或撤销、旧进程重新派发助手的行为仍需验证。
 
 ## 复核输入
 
-见 [SDK 刷新工具](../scripts/release/linux-webkit-inputs/README.md)。后续合并或修正产生新提交时，用实际构建提交重新生成目标。不得把此前目标的证据改名复用。使用新生成的联合输入核对源码与原九项判定文件，其中 `$receipt_sha` 来自独立保留的准备回执。下列第二条校验在 Linux 离线复验完成后执行。
+见 [SDK 刷新工具](../scripts/release/linux-webkit-inputs/README.md)。应用提交、引擎构建和打包依赖分别记录。每个新应用提交都需要重新编译应用及探针，重新生成包、安装回读和所有原生验收。引擎的原始构建提交和编译器始终保留在引擎交接记录中。当前打包 SDK 需要在有效期内。下面的 `$commit` 指该 SDK 自身的准备目标，`$receipt_sha` 来自独立保留的准备回执。下列第二条校验在 Linux 离线复验完成后执行。
 
 ```powershell
 $old = 'D:\me\milkup-linux-native-7081fd08\installed-output-trace-0ac185ab\stock-rebuild\pdf-build-2544-ubuntu'
@@ -28,7 +28,9 @@ python3 -I -B /inputs/packet/entry.py inputs --work /evidence/actual --cache /in
 python3 -I -B /diag/recheck-inputs.py
 ```
 
-## 真正构建和验证
+## 生成固定版本的私有运行时
+
+应用层改动可直接使用已核验的运行时目录，跳至[组装单包](#组装单包)。引擎源码、联合补丁、ABI、配置、工具链或发布基线变化时，先审核差异，再按本节生成新运行时。任何来自不同 SDK 的编译结果都应保留各自的原始身份。
 
 整库需要独占时段。主机实测至少有 15 GiB 可用物理内存和 80 GiB 工作盘空闲空间。使用专用无网卡、非容器的 Ubuntu 26.04 amd64 客机，UID 1000，可信 bwrap，客机可用内存至少 8 GiB。工作盘初始至少 24 GiB，运行时保留 12 GiB，导出前保留 13 GiB。按[资源控制规则](../scripts/release/linux-webkit-inputs/README.md#本地构建资源)最多同时编译两项，内存不足降至一项。签名时效和日志上限始终生效。
 
@@ -38,13 +40,30 @@ python3 -I -B /diag/recheck-inputs.py
 timeout "${remaining}s" python3 -I -B /media/candidate/run-verified.py --native --work /scratch/joint-work --out /scratch/joint-proof
 ```
 
-取回 `joint-proof` 中的 `artifacts.json`、`progress.json`、`joint-runtime.tar.gz`、`compile-proof.zip`，另取 `joint-work/execution/build/install_manifest.txt`。先按下文“同代原生 PDF 探针”编译 `probe`，再将它与这些文件一同交接。这些文件共同组成下方的 `$inputs`。独立记录 `$pins` JSON，键为 `sourceSha`（完整应用提交）、`sdkProfile`（核验后的 SDK 配置 SHA-256），以及 `artifacts.json`、`progress.json`、`install_manifest.txt`、`probe`、`install.json` 五个文件的 SHA-256。最后一项取自真正的 `joint-work/evidence/install.json`。独立保留此 JSON 本身的 SHA-256 作为 `$pins_sha`。不接受历史对象、单独的 QA 引擎包或会话环境注入。
+保留只读的原始工作器目录 `$run`，包括构建介质回执、准入、关机、串口与原始 `result.tar`。保留其原 SDK 目录 `$worker_sdk`、WebKit 源码、签名、公钥和原始未剥离归档。先独立核对工作器回传与原始签名，按实际构建更新 [运行时锁](../release/webkitgtk-2.54.4.json) 中的各项输入摘要。工具只在无外网的 Ubuntu 环境使用临时副本，按输出审核后固定 `runtimeSHA256`。发布副本可在使用相同锁定工具的环境中重复生成。
 
-在同代 Ubuntu 打包环境准备锁定的 pnpm 和 Cargo 依赖、GTK 及其他系统开发包、binutils、dpkg-dev 和 pkg-config。用普通用户、干净检出、新外部输出目录，未设置加载器覆盖。下方 `$engine` 指新输入中的 `stock/pdf-build-2544-ubuntu`，`$original` 指前述已固定摘要的 `original-pdf-checks`。
+```sh
+python3 -I -B scripts/release/prepare_webkit_runtime.py --run "$run" --sdk "$worker_sdk" --out "$inputs"
+```
+
+原始编译记录中的 SDK 核验、源码准备和完成时间必须有序且早于原截止，工作器回传也必须在该窗口内完成。编译证明 ZIP 保持原始字节。工具对 9 个 ELF 执行 `strip --strip-unneeded`，校验程序头、所有 PT_LOAD 字节和加载路径，只允许 ELF 头中的节表偏移、节数和节名表索引改变。其余成员逐项核对。安装回执中的 `deployment` 记录原回执、工具、工作器与运行时文件清单摘要。完整原件可供调试和复核。审核新锁时也要检查打包目标的库版本和实际插件、沙箱、输入法、导出行为。
+
+## 组装单包
+
+普通用户在 Ubuntu 26.04 amd64 干净检出中执行。准备锁定的 pnpm、Cargo、GTK 开发包、binutils、dpkg-dev、pkg-config 和 GnuPG。使用全新的检出外目录和默认加载路径。只读的 `$inputs` 是上节的发布副本。`$sdk` 是本次复验过的打包依赖目录，其中保留独立的 Linux 重验结果。分别从可信准备回执和离线重验交接中取得 `$sdk_sha`、`$recheck_sha`，后者绑定 `linux-replay/live-recheck.json`。`$original` 是冻结的 `original-pdf-checks`。
 
 ```sh
 sha=$(git rev-parse HEAD)
-python3 -I -B scripts/release/private_webkit.py build --sha "$sha" --engine "$engine" --original-checks "$original" --inputs "$inputs" --pins "$pins" --pins-sha "$pins_sha" --out "$out"
+engine="$sdk/candidate/inputs/stock/pdf-build-2544-ubuntu"
+python3 -I -B scripts/release/private_webkit.py bind-runtime --sha "$sha" --inputs "$inputs" \
+  --packaging-sdk "$sdk" --sdk-sha "$sdk_sha" --recheck-sha "$recheck_sha" --out "$engine_pins"
+```
+
+保留命令输出的 `pinsSHA256` 作为 `$engine_pins_sha`。按[同代原生 PDF 探针](#同代原生-pdf-探针)编译探针后执行以下两步。每次组包都会检查仓库锁、上游签名、补丁、原始编译凭证与当前打包时限，重算所有安装路径、文件、链接和依赖，最终输出一个包含私有运行时的 deb。
+
+```sh
+python3 -I -B scripts/release/private_webkit.py build --sha "$sha" --engine "$engine" --original-checks "$original" \
+  --packaging-sdk "$sdk" --inputs "$inputs" --pins "$pins" --pins-sha "$pins_sha" --probe-file "$probe" --out "$out"
 python3 -I -B scripts/release/private_webkit.py verify --sha "$sha" --directory "$out/deliverable" --manifest-sha "$manifest_sha"
 ```
 
@@ -94,20 +113,17 @@ python3 -B "$d/bound/evaluate.py" "$session" --build "$d/bound/identity.json" --
 
 ## 同代原生 PDF 探针
 
-`build-probe` 只编译三个引擎对照共用的 GTK 探针。需先取得真实 2.54.4 联合整库产物、同次安装清单和仍在签名窗口内的编译证明。保留宿主可用内存 15 GiB、工作卷空闲 80 GiB、独占时段和既有客机要求。禁止用旧的系统库探针或不同次构建的 WebKit/JSC 填补空缺。下面两步都从受信任的同一份干净 Linux 检出运行，包含本实现和实际打包的应用源码。集成后使用新的完整提交。
-
-1. 从联合构建的独立交接取得 `engine_pins` 文件和它的 SHA-256。六个字段为 `sourceSha`、`sdkProfile`、`install.json`、`install_manifest.txt`、`artifacts.json`、`progress.json`。其中 `sourceSha` 是 40 位目标提交，其余是各自的 SHA-256。此处输入目录已有前述联合整库文件，尚无探针。不要从待检查的文件反推受信任的摘要。
-2. 在同代 Ubuntu 26.04 amd64 普通用户打包环境中，使用系统 C 编译器、GTK 3 开发文件和 pkg-config。输出目录位于检出外、尚不存在，使用仅含字母、数字、连字符、下划线、点和斜杠的绝对路径。入口在私有 SDK 的头文件和两个实际库上编译，固定两个 DT_NEEDED 和私有 DT_RPATH，不运行探针。
+`build-probe` 编译三个引擎对照共用的 GTK 探针。探针使用发布副本中的 WebKitGTK 4.1 接口头文件及两个私有库，链接固定的 DT_NEEDED 和私有 DT_RPATH。检查要求完整应用提交、探针源文件及发布安装标记一致。探针随本轮交接，不放入用户 deb。
 
 ```sh
-sha=$(git rev-parse HEAD)
 python3 -I -B scripts/release/private_webkit.py build-probe \
-  --sha "$sha" --engine "$engine" --original-checks "$original" \
+  --sha "$sha" --engine "$engine" --original-checks "$original" --packaging-sdk "$sdk" \
   --inputs "$inputs" --pins "$engine_pins" --pins-sha "$engine_pins_sha" --out "$probe_out"
+pins="$probe_out/package-pins.json"
+probe="$probe_out/probe-output/probe"
 ```
 
-3. 独立保留输出中的 `probeSHA256`、`probeBuildSHA256`、`probe-compile.log` 和 `probe-output/probe-build.json`。记录包括编译器、C 文件、生成头、私有头文件、链接参数和同次运行库身份。该记录没有签名权，也不会修改原始六项输入或给自己授信。
-4. 在后续打包交接目录将同次原始输入和 `probe-output/probe` 放在一起，探针名为 `probe`，保留执行权限。只读输入目录也可用下文 `--probe-file` 直接引用该文件。由独立交接在原六项之上另加 `probe` 字段，保存这个七项 JSON 及其独立摘要。使用前述正式 `build` 命令和新的外部输出目录。正式包入口仍要求完整探针摘要，并要求 ELF 内的目标提交、install.json 摘要和探针源码摘要与本次一致。探针单独交给取证客机，不放入用户 deb，不改变已冻结的 binding 格式。
+保留命令输出的 `packagePinsSHA256` 作为 `$pins_sha`，并保留 `probeSHA256`、`probeBuildSHA256`、`probe-compile.log` 和 `probe-output/probe-build.json`。打包工具会重新核对探针内容和编译时标识。不要从待验文件自行推导信任值。
 
 ### 三个引擎对照的协同入口
 
@@ -131,15 +147,15 @@ python3 -I -B scripts/release/private-webkit-probe/capture.py \
 
 ## 从已经完成的阶段继续
 
-这里的入口不会恢复中断的 Ninja 任务、签名核验或单项打印。仍需取得针对最终合入提交的有效输入，在原整库准入内完成同一次联合构建。不能把旧签名移到新提交、重新写一份 live-recheck 来延长窗口，也不能用不同提交的系统包或未封存的零散文件创建断点。
+这里的入口不会恢复中断的 Ninja 任务、签名核验或单项打印。先核对已批准的运行时及本次应用的打包输入。不能把旧签名移到新提交、重新写一份 live-recheck 来延长窗口，也不能用不同提交的系统包或未封存的零散文件创建断点。
 
 ### 应用壳完成后交给组包机
 
-`build-probe` 完成后，使用独立保留的七项 pins 文件及其摘要。若联合产物目录是只读的，`--probe-file` 可直接指向已经交接的 `probe-output/probe`。探针仍需与七项 pins、目标源码及安装身份完全一致。下列命令在受信任的同一提交运行。
+`build-probe` 完成后，使用独立保留的应用 pins 文件及其摘要。若联合产物目录是只读的，`--probe-file` 可直接指向已经交接的 `probe-output/probe`。探针仍需与应用 pins、目标源码及安装身份完全一致。下列命令在受信任的同一提交运行。
 
 ```sh
 python3 -I -B scripts/release/private_webkit.py build \
-  --sha "$sha" --engine "$engine" --original-checks "$original" --inputs "$inputs" \
+  --sha "$sha" --engine "$engine" --original-checks "$original" --packaging-sdk "$sdk" --inputs "$inputs" \
   --pins "$pins" --pins-sha "$pins_sha" --probe-file "$probe" \
   --out "$stage" --stop-after-shell
 ```
@@ -148,12 +164,12 @@ python3 -I -B scripts/release/private_webkit.py build \
 
 ```sh
 python3 -I -B scripts/release/private_webkit.py build \
-  --sha "$sha" --engine "$engine" --original-checks "$original" --inputs "$inputs" \
+  --sha "$sha" --engine "$engine" --original-checks "$original" --packaging-sdk "$sdk" --inputs "$inputs" \
   --pins "$pins" --pins-sha "$pins_sha" --probe-file "$probe" --out "$new_output" \
   --resume-shell "$shell_checkpoint" --checkpoint-sha "$shell_checkpoint_sha"
 ```
 
-`$new_output` 必须是检出外的新目录。恢复只跳过 Node/Tauri 应用编译。接收原料、生成或恢复断点和输出候选时，从同一 install.json 摘要重新绑定 SDK、源码、上游签名者和截止时间。SDK 核验时间、源码时间、安装完成时间和当前时间必须依次不减，当前时间严格早于原截止。不要从收到的断点目录自行计算信任值。断点的独立摘要、七项输入或联合产物有一项不符就停止，不自动退回到其他包或系统引擎。
+`$new_output` 必须是检出外的新目录。恢复只跳过 Node/Tauri 应用编译。接收原料、生成或恢复断点和输出候选时，分别重新核对固定引擎和本次打包 SDK。当前时间须在该断点绑定的打包窗口内。不同版本的运行时或新打包窗口不能接续此断点。不要从收到的断点目录自行计算信任值。断点的独立摘要、打包输入或联合产物有一项不符就停止，不自动退回到其他包或系统引擎。
 
 组包前先复制并核实唯一中间壳，再按原入口重新求依赖、生成 deb、执行原九项绑定并写入新的 schema 3 清单。候选仍为未签名、未发布和未安装状态。之后必须取得针对新字节的正式签名，在合规的可丢弃桌面按同一候选安装。不得从摘要、断点或编译回执推断发布签名已经存在。
 

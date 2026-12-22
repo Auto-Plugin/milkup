@@ -40,6 +40,7 @@ UPSTREAM = "de57254e61b024d60f2a17455c7bcee50722a118f2b623afa0ad42ad1d2c0b6d"
 UPSTREAM_SIGNER = "5AA3BC334FD7E3369E7C77B291C559DBE4C9123B"
 JOINT = "71af304aca6f2097821190d865fc5ad09fe912f6d9579fc9c6a2bcbd3b6d3cb4"
 ARCHIVE = "webkitgtk-2544-ime-pdf-private-install.zip"
+RUNTIME_LOCK = ROOT / "release/webkitgtk-2.54.4.json"
 PINS = {
     ARCHIVE: JOINT,
     "series/manifest.json": "c01bfd0921e1cfa0fd5e6cf3a61abb5e3b1cc9207b508576575ffa6219e2eb9c",
@@ -72,7 +73,11 @@ def read(path):
 
 def write(path, value):
     with path.open("xb") as stream:
-        stream.write((json.dumps(value, sort_keys=True, indent=2) + "\n").encode())
+        stream.write(canonical_json(value))
+
+
+def canonical_json(value):
+    return (json.dumps(value, sort_keys=True, indent=2) + "\n").encode()
 
 
 def digest(path, algorithm="sha256"):
@@ -180,29 +185,65 @@ def receipt_time(value):
     return stamp
 
 
-def fresh(proof, pins):
-    # Reopen the same pinned chain at each packaging boundary. A newly written
-    # live recheck must not extend the lifetime of an earlier installation.
+def verify_upstream(engine):
+    base = engine / "upstream"
+    archive = base / "webkitgtk-2.54.4.tar.xz"
+    signature = base / (archive.name + ".asc")
+    key = base / "aperez-ubuntu.asc"
+    check(archive, UPSTREAM)
+    check(signature, "908f8d515852d58572d61508a4fdaaef0e8653d84204dfa2cf574a6174f61c15")
+    check(key, "2d7efd335c9d7abf4a5c698d9b06619bab9976812660664f8bc449f70ce823c6")
+    with tempfile.TemporaryDirectory() as home:
+        ring = Path(home) / "upstream.gpg"
+        gpg = ["gpg", "--batch", "--no-options", "--homedir", home, "--no-auto-key-retrieve",
+               "--no-autostart", "--no-default-keyring"]
+        subprocess.run([*gpg, "--dearmor", "--output", ring, key], check=True, env=tools_env())
+        raw = subprocess.check_output([*gpg, "--keyring", ring, "--status-fd", "1", "--verify",
+                                       signature, archive], text=True, env=tools_env())
+    events = [line.split()[1:] for line in raw.splitlines() if line.startswith("[GNUPG:] ")]
+    need([e[-1] for e in events if e[0] == "VALIDSIG"] == [UPSTREAM_SIGNER]
+         and not {e[0] for e in events} & {"BADSIG", "ERRSIG", "EXPKEYSIG", "EXPSIG", "REVKEYSIG",
+                                           "SIGEXPIRED", "KEYEXPIRED", "FAILURE", "NO_PUBKEY"},
+         "unverified WebKit source")
+
+
+def tree_digest(rows):
+    return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def deployment(compiled, parent, rows, lock):
+    """Describe the installable copy while preserving the original compile record and times."""
+    files = {}
+    for key, role in compiled["files"].items():
+        name = PREFIX + "/" + safe(role["relative"])
+        files[key] = {**role, "sha256": rows[name]["sha256"]}
+    return {**compiled, "files": files,
+            "deployment": {"compiledInstallSHA256": parent, "stripSHA256": lock["stripSHA256"],
+                           "workerPinsSHA256": lock["workerPinsSHA256"], "runtimeTreeSHA256": tree_digest(rows)}}
+
+
+def compiled_install(proof, pins):
+    """Check the original worker timeline against its own signed metadata."""
     install = checked_json(proof / "install.json", pins["install.json"])
     live = checked_json(proof / "live-recheck.json", install["sdk"])
     target = checked_json(proof / "target-inputs.json", install["target"])
     need(live["profile"] == pins["sdkProfile"] and target["sdkRecheck"] == install["sdk"]
          and target["source"] == install["source"] == UPSTREAM and target["signedBy"] == UPSTREAM_SIGNER
          and target["deadline"] == live["earliestDeadline"], "mismatched engine receipts")
+    completed = receipt_time(install.get("completedUtc"))
     need(receipt_time(live.get("utc")) <= receipt_time(target.get("utc"))
-         <= receipt_time(install.get("completedUtc")) <= datetime.now(timezone.utc)
-         < receipt_time(live.get("earliestDeadline")), "stale or out-of-order engine receipts")
+         <= completed <= datetime.now(timezone.utc) and completed < receipt_time(live.get("earliestDeadline")),
+         "stale or out-of-order engine receipts")
     return install
 
 
-def unpack_engine(inputs, proof, pins, order):
+def read_compile_proof(inputs, proof, pins, order):
     check(inputs / "install_manifest.txt", pins["install_manifest.txt"])
     artifacts = checked_json(inputs / "artifacts.json", pins["artifacts.json"])
     need(set(artifacts) == {"joint-runtime.tar.gz", "compile-proof.zip"}, "incomplete artifacts")
-    for name, record in artifacts.items():
-        path = inputs / name
-        need(0 < path.stat().st_size == record["bytes"] <= GIB, "artifact size")
-        check(path, record["sha256"])
+    record = artifacts["compile-proof.zip"]
+    need(0 < (inputs / "compile-proof.zip").stat().st_size == record["bytes"] <= GIB, "artifact size")
+    check(inputs / "compile-proof.zip", record["sha256"])
     proof.mkdir()
     with zipfile.ZipFile(inputs / "compile-proof.zip") as archive:
         need(set(archive.namelist()) == PROOF and len(archive.infolist()) == len(PROOF)
@@ -210,7 +251,7 @@ def unpack_engine(inputs, proof, pins, order):
         for item in archive.infolist():
             need(0 < item.file_size <= 32 * 1024**2, "invalid proof member")
             (proof / item.filename).write_bytes(archive.read(item))
-    install = fresh(proof, pins)
+    install = compiled_install(proof, pins)
     joint = read(proof / "joint-source.json")
     need(install["variant"] == "joint" and install["prefix"] == "/" + PREFIX
          and install["source"] == UPSTREAM and joint["zip"] == JOINT and joint["order"] == order
@@ -225,6 +266,134 @@ def unpack_engine(inputs, proof, pins, order):
          "incomplete CMake trace")
     check(proof / "actual-cmake-stream-summary.json", trace["sha256"])
     return install
+
+
+def runtime_release(inputs):
+    """Only a reviewed engine release may outlive its original build window."""
+    lock = read(RUNTIME_LOCK)
+    need(lock["format"] == "milkup-webkitgtk-release-v1"
+         and re.fullmatch("[0-9a-f]{64}", lock["runtimeSHA256"] or ""), "unreviewed runtime")
+    release = checked_json(inputs / "runtime.json", lock["runtimeSHA256"])
+    files = release["files"]
+    need(release["format"] == lock["format"] and release["workerPinsSHA256"] == lock["workerPinsSHA256"]
+         and release["stripSHA256"] == lock["stripSHA256"] and release["source"] == UPSTREAM
+         and release["joint"] == JOINT and len(release["elf"]) == 9 and set(files) == {
+             "worker-pins.json", "progress.json", "install_manifest.txt", "artifacts.json",
+             "compile-proof.zip", "runtime-files.json", "install.json", "release-runtime.tar.gz"},
+         "unexpected runtime generation")
+    for name, sha in files.items():
+        check(inputs / name, sha)
+    worker = checked_json(inputs / "worker-pins.json", lock["workerPinsSHA256"])
+    progress = checked_json(inputs / "progress.json", worker["progress.json"])
+    need(progress["targetApplication"] == commit(worker["sourceSha"]) and progress["joint"] == JOINT
+         and progress["exitCode"] == 0 and progress["failure"] is None
+         and progress["stages"]["install.json"]["sha256"] == worker["install.json"],
+         "unbound engine build")
+    return lock, release, worker
+
+
+def package_admission(sdk, receipt_sha, replay_sha):
+    """Verify the independent, current package SDK. Never replace the engine's build SDK."""
+    receipt = checked_json(sdk / "receipt.json", receipt_sha)
+    manifest = checked_json(sdk / "candidate/input-manifest.json", receipt["candidate"]["manifest"])
+    live = checked_json(sdk / "linux-replay/live-recheck.json", replay_sha)
+    need(receipt["targetApplication"] == manifest["targetApplication"]
+         and receipt["upstream"]["sha256"] == manifest["source"] == UPSTREAM
+         and receipt["upstream"]["signer"] == UPSTREAM_SIGNER and receipt["upstream"]["version"] == "2.54.4"
+         and manifest["joint"] == receipt["joint"] == JOINT
+         and manifest["profile"] == live["profile"] == receipt["candidate"]["profile"]
+         and receipt["validBefore"] == live["earliestDeadline"] == manifest["deadline"]
+         and live["signedSDKIdentities"] == 839 and live["supplementalCompilerPayloads"] == 6
+         and receipt_time(receipt["checked"]) <= receipt_time(live["utc"])
+         <= datetime.now(timezone.utc) < receipt_time(receipt["validBefore"]), "stale or inconsistent packaging SDK")
+    check(sdk / "candidate/inputs/packet/profile.json", manifest["profile"])
+    for name, sha in receipt["checks"].items():
+        check(sdk / safe(name), sha)
+    sys.path.insert(0, str(ROOT / "scripts/release/linux-webkit-inputs"))
+    try:
+        from compare_replay import compare
+        need(compare(sdk, receipt_sha, manifest["targetApplication"])["currentlyFresh"], "expired Linux replay")
+    finally:
+        sys.path.pop(0)
+    return {"receipt": receipt_sha, "recheck": replay_sha, "profile": live["profile"],
+            "verified": live["utc"], "validBefore": live["earliestDeadline"]}
+
+
+def application_pins(inputs, sha, packaging):
+    lock, release, worker = runtime_release(inputs)
+    return {"sourceSha": commit(sha), "sdkProfile": worker["sdkProfile"],
+            "runtimeSHA256": lock["runtimeSHA256"], "packaging": packaging,
+            **{name: release["files"][name] for name in
+               ("install.json", "install_manifest.txt", "progress.json", "artifacts.json")}}
+
+
+def fresh(proof, pins):
+    install = compiled_install(proof, pins)
+    admission = pins["packaging"]
+    need(receipt_time(admission["verified"]) <= datetime.now(timezone.utc) < receipt_time(admission["validBefore"]),
+         "stale packaging receipt")
+    return install
+
+
+def verify_engine_identity(receipt, rows):
+    """Check an installed package without needing the build cache or a live network."""
+    deployment_info = receipt["deployment"]
+    worker = receipt["engineBuild"]
+    commit(worker["sourceSha"])
+    need(set(worker) == {"sourceSha", "sdkProfile", "install.json", "install_manifest.txt",
+                         "artifacts.json", "progress.json"} and all(
+             re.fullmatch("[a-f0-9]{64}", value) for key, value in worker.items() if key != "sourceSha"),
+         "invalid build pins")
+    # Worker exports canonical JSON with no trailing newline.
+    encoded = json.dumps(worker, indent=2, sort_keys=True).encode("ascii")
+    need(hashlib.sha256(encoded).hexdigest() == deployment_info["workerPinsSHA256"]
+         and worker["install.json"] == deployment_info["compiledInstallSHA256"]
+         and re.fullmatch("[a-f0-9]{64}", receipt["runtimeSHA256"])
+         and re.fullmatch("[a-f0-9]{64}", deployment_info["stripSHA256"]),
+         "wrong engine provenance")
+    runtime = {k: v for k, v in rows.items() if k.startswith(PREFIX + "/")}
+    need(tree_digest(runtime) == deployment_info["runtimeTreeSHA256"], "unexpected runtime tree")
+    release = receipt["runtimeRelease"]
+    need(hashlib.sha256(canonical_json(release)).hexdigest() == receipt["runtimeSHA256"]
+         and release["files"]["install.json"] == receipt["installSHA256"]
+         and release["files"]["runtime-files.json"] == hashlib.sha256(canonical_json(runtime)).hexdigest()
+         and release["workerPinsSHA256"] == deployment_info["workerPinsSHA256"]
+         and release["stripSHA256"] == deployment_info["stripSHA256"]
+         and release["source"] == UPSTREAM and release["joint"] == JOINT, "wrong runtime release")
+    packaging = receipt["packaging"]
+    need(all(re.fullmatch("[a-f0-9]{64}", packaging[k]) for k in ("receipt", "recheck", "profile"))
+         and receipt_time(packaging["verified"]) < receipt_time(packaging["validBefore"]),
+         "invalid package admission")
+
+
+def unpack_engine(inputs, proof, pins, order):
+    lock, release, worker = runtime_release(inputs)
+    compiled = read_compile_proof(inputs, proof, worker, order)
+    rows = checked_json(inputs / "runtime-files.json", release["files"]["runtime-files.json"])
+    install = checked_json(inputs / "install.json", pins["install.json"])
+    for name, item in release["elf"].items():
+        need(rows[name]["sha256"] == item["release"] and rows[name]["bytes"] == item["after"]
+             and item["after"] <= item["before"] and re.fullmatch("[a-f0-9]{64}", item["loadSHA256"]),
+             "unbound stripped ELF")
+    for role in compiled["files"].values():
+        name = PREFIX + "/" + safe(role["relative"])
+        original = release["elf"][name]["original"] if name in release["elf"] else rows[name]["sha256"]
+        need(role["sha256"] == original, "different compiled role")
+    need(install == deployment(compiled, worker["install.json"], rows, lock)
+         and release["engineBuildDeadline"] == read(proof / "live-recheck.json")["earliestDeadline"],
+         "deployment differs from compiled engine")
+    # Keep both records. The unmodified PDF binder consumes the installation
+    # record for exactly the bytes which will be linked, probed and packaged.
+    (proof / "install.json").rename(proof / "compiled-install.json")
+    write(proof / "install.json", install)
+    return fresh(proof, pins)
+
+
+def stage_release(inputs, root, install):
+    extract_runtime(inputs / "release-runtime.tar.gz", inputs / "install_manifest.txt", root)
+    need(tree_digest(inventory(root)) == install["deployment"]["runtimeTreeSHA256"],
+         "runtime files differ from approved deployment")
+    return roles(root, install)
 
 
 def extract_runtime(archive, manifest, root):
@@ -422,7 +591,7 @@ def assemble(shell, sdk, install, install_sha, version, base, out):
     control.write_text(original)
     (root / "DEBIAN/md5sums").write_text("".join(
         f"{digest(root / name, 'md5')}  {name}\n" for name, r in rows.items() if "sha256" in r))
-    subprocess.run(["dpkg-deb", "--root-owner-group", "-Zgzip", "-z6", "--build", root, out],
+    subprocess.run(["dpkg-deb", "--root-owner-group", "--threads-max=1", "-Zxz", "-z6", "--build", root, out],
                    env={**tools_env(), "SOURCE_DATE_EPOCH": "0"}, check=True)
     need(0 < out.stat().st_size <= 512 * 1024**2, "candidate size")
     verify_payload(out, rows, version, deps)
@@ -543,6 +712,7 @@ def verify(directory, sha, manifest_sha, installed=False):
     rows = checked_json(directory / "payload.json", receipt["payloadSHA256"])
     check_roles(rows, receipt["roles"])
     check_binding(directory, receipt, rows)
+    verify_engine_identity(receipt, rows)
     need(set(RUNTIME_DEPENDENCIES).issubset(dep.strip() for dep in receipt["depends"].split(",")),
          "missing WebKit runtime dependency")
     verify_payload(deb, rows, version, receipt["depends"])
@@ -684,28 +854,24 @@ def compile_probe(args, sdk, base, files, pins, fixtures):
 
 
 def build_probe(args):
-    # The engine and its six externally pinned inputs already exist. Produce
-    # only the probe for the later, separately pinned seven-field package step.
+    # The engine is reusable, the probe embeds this application's commit.
     pins, binder, proof, install = joint_inputs(args, with_probe=False)
     fixtures = read(binder / "nine-original/contract.json")["fixtureTemplates"]
     need(re.fullmatch(r"/[A-Za-z0-9_/+.\-]+", str(args.out)), "simple probe scratch path required")
     with tempfile.TemporaryDirectory(dir=args.out) as tmp:
         base = Path(tmp)
         sdk = base / "sdk"
-        extract_runtime(args.inputs / "joint-runtime.tar.gz", args.inputs / "install_manifest.txt", sdk)
-        files = roles(sdk, install)
+        files = stage_release(args.inputs, sdk, install)
         record = compile_probe(args, sdk, base, files, pins, fixtures)
-        check(args.inputs / "artifacts.json", pins["artifacts.json"])
-        for name, artifact in read(args.inputs / "artifacts.json").items():
-            check(args.inputs / safe(name), artifact["sha256"])
-        for name in ("progress.json", "install_manifest.txt"):
-            check(args.inputs / name, pins[name])
-        fresh(proof, pins)
+        recheck_build_inputs(args, proof, pins)
         pending = args.out / "pending"
         (base / "probe").rename(pending / "probe")
         write(pending / "probe-build.json", record)
     pending.rename(args.out / "probe-output")
+    package_pins = args.out / "package-pins.json"
+    write(package_pins, {**pins, "probe": record["probeSHA256"]})
     return {"probeSHA256": record["probeSHA256"], "nativePdfTested": False,
+            "packagePinsSHA256": digest(package_pins),
             "probeBuildSHA256": digest(args.out / "probe-output/probe-build.json")}
 
 
@@ -715,21 +881,12 @@ def joint_inputs(args, *, with_probe):
     release = platform.freedesktop_os_release()
     need(release["ID"] == "ubuntu" and release["VERSION_ID"] == "26.04", "Ubuntu 26.04 required")
     need(not any(k.startswith("LD_") and v for k, v in os.environ.items()), "loader override")
-    commit(args.sha)
+    clean_checkout(commit(args.sha))
     pins = checked_json(args.pins, args.pins_sha)
-    required = {"sourceSha", "sdkProfile", "install.json", "install_manifest.txt",
-                "artifacts.json", "progress.json"}
+    expected = pinned_generation(args, pins)
     if with_probe:
-        required.add("probe")
-    need(set(pins) == required and pins["sourceSha"] == args.sha
-         and all(re.fullmatch("[0-9a-f]{64}", v) for k, v in pins.items() if k != "sourceSha"), "pins")
-    if with_probe:
-        check(args.probe_file, pins["probe"])
-    progress = checked_json(args.inputs / "progress.json", pins["progress.json"])
-    need(progress["targetApplication"] == args.sha and progress["joint"] == JOINT
-         and progress["exitCode"] == 0 and progress["failure"] is None
-         and progress["stages"]["install.json"]["sha256"] == pins["install.json"],
-         "engine worker target mismatch")
+        expected["probe"] = digest(args.probe_file)
+    need(expected == pins, "different application, runtime, probe or package SDK")
     need(ROOT not in args.out.resolve().parents, "output must be outside checkout")
     os.umask(0o022)
     args.out.mkdir(mode=0o700)
@@ -738,32 +895,41 @@ def joint_inputs(args, *, with_probe):
     proof = args.out / "proof"
     binder = args.out / "binder"
     order = independent_source(args.engine, binder)
+    verify_upstream(args.engine)
+    check(args.engine / "configure.sh", read(RUNTIME_LOCK)["configurationSHA256"])
+    for name, sha in order[9:]:
+        check(ROOT / "scripts/release/linux-webkit-inputs/patches" / name, sha)
     frozen_checks(binder, args.original_checks, pending / "original-pdf-checks")
     install = unpack_engine(args.inputs, proof, pins, order)
     return pins, binder, proof, install
 
 
+def pinned_generation(args, pins):
+    packaging = pins["packaging"]
+    admission = package_admission(args.packaging_sdk, packaging["receipt"], packaging["recheck"])
+    return application_pins(args.inputs, args.sha, admission)
+
+
 def recheck_build_inputs(args, proof, pins):
-    # A checkpoint may skip the Tauri invocation only. Reopen the signed
-    # installation chain at each boundary, never extend its original deadline.
+    # A checkpoint may skip only the Tauri invocation. Check both independent
+    # chains again, including the exact packaging window used by the probe.
     check(args.pins, args.pins_sha)
-    check(args.probe_file, pins["probe"])
-    for name in ("progress.json", "install_manifest.txt"):
-        check(args.inputs / name, pins[name])
-    artifacts = checked_json(args.inputs / "artifacts.json", pins["artifacts.json"])
-    for name in ("joint-runtime.tar.gz", "compile-proof.zip"):
-        check(args.inputs / name, artifacts[name]["sha256"])
+    expected = pinned_generation(args, pins)
+    if "probe" in pins:
+        expected["probe"] = digest(args.probe_file)
+    need(pins == expected, "changed package inputs")
     fresh(proof, pins)
 
 
 def shell_binding(args, pins, proof):
     install = fresh(proof, pins)
     target = checked_json(proof / "target-inputs.json", install["target"])
-    return {"format": "milkup-linux-private-shell-v1", "sourceSha": args.sha,
+    return {"format": "milkup-linux-private-shell-v2", "sourceSha": args.sha,
             "pinsSHA256": args.pins_sha, "installSHA256": pins["install.json"],
             "probeSHA256": pins["probe"], "sdkProfile": pins["sdkProfile"],
             "joint": JOINT, "sourceArchive": UPSTREAM, "sdkReceipt": install["sdk"],
-            "targetReceipt": install["target"], "deadline": target["deadline"],
+            "targetReceipt": install["target"], "engineBuildDeadline": target["deadline"],
+            "packaging": pins["packaging"], "runtimeSHA256": pins["runtimeSHA256"],
             "architecture": "x86_64", "signed": False, "installable": False}
 
 
@@ -833,8 +999,7 @@ def build(args):
     with tempfile.TemporaryDirectory(dir=args.out) as tmp:
         base = Path(tmp)
         sdk = base / "sdk"
-        extract_runtime(args.inputs / "joint-runtime.tar.gz", args.inputs / "install_manifest.txt", sdk)
-        roles(sdk, install)
+        stage_release(args.inputs, sdk, install)
         if args.resume_shell is None:
             env = private_build_env(sdk, base / "pkgconfig", pins["install.json"])
             subprocess.run(["node", "scripts/release/build-candidate.mjs", "linux-private-shell", shell,
@@ -865,7 +1030,10 @@ def build(args):
                "installer": {"name": deb.name, "bytes": deb.stat().st_size, "sha256": package_sha},
                "roles": files, "depends": deps, "installSHA256": pins["install.json"],
                "payloadSHA256": digest(pending / "payload.json"), "binding": binding,
-               "sourceArchive": UPSTREAM, "joint": JOINT, "pinsSHA256": args.pins_sha}
+               "sourceArchive": UPSTREAM, "joint": JOINT, "pinsSHA256": args.pins_sha,
+               "runtimeSHA256": pins["runtimeSHA256"], "engineBuild": read(args.inputs / "worker-pins.json"),
+               "runtimeRelease": checked_json(args.inputs / "runtime.json", pins["runtimeSHA256"]),
+               "packaging": pins["packaging"], "deployment": install["deployment"]}
     write(pending / "manifest.json", receipt)
     manifest = digest(pending / "manifest.json")
     verify(pending, args.sha, manifest)
@@ -882,12 +1050,17 @@ def main():
     source = commands.add_parser("check-source")
     source.add_argument("--engine", type=Path, required=True)
     source.add_argument("--original-checks", type=Path, required=True)
+    pin = commands.add_parser("bind-runtime", help="Bind a reviewed runtime to a new application checkout")
+    for key in ("inputs", "packaging-sdk", "out"):
+        pin.add_argument("--" + key, type=Path, required=True)
+    for key in ("sha", "sdk-sha", "recheck-sha"):
+        pin.add_argument("--" + key, required=True)
     def absolute_path(value):
         return Path(value).absolute()
 
     for command in ("build-probe", "build"):
         package = commands.add_parser(command)
-        for key in ("inputs", "engine", "out", "pins", "original-checks"):
+        for key in ("inputs", "engine", "out", "pins", "original-checks", "packaging-sdk"):
             package.add_argument("--" + key, type=absolute_path, required=True)
         package.add_argument("--pins-sha", required=True)
         package.add_argument("--sha", required=True)
@@ -910,6 +1083,13 @@ def main():
         result = {"upstream": UPSTREAM, "joint": JOINT, "stages": order, "binder": PINS["bind-nine.py"],
                   "normalizedAdmissionSHA256": ADMISSION_SHA256,
                   "checks": checks, "scope": "source identities only", "nativePdfTested": False}
+    elif args.command == "bind-runtime":
+        clean_checkout(commit(args.sha))
+        packaging = package_admission(args.packaging_sdk, args.sdk_sha, args.recheck_sha)
+        pins = application_pins(args.inputs, args.sha, packaging)
+        write(args.out, pins)
+        result = {"sourceSha": args.sha, "pinsSHA256": digest(args.out),
+                  "runtimeSHA256": pins["runtimeSHA256"], "packaging": packaging}
     elif args.command == "build-probe":
         result = build_probe(args)
     elif args.command == "build":
