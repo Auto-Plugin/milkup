@@ -321,10 +321,16 @@ def package_admission(sdk, receipt_sha, replay_sha):
 
 def application_pins(inputs, sha, packaging):
     lock, release, worker = runtime_release(inputs)
+    return release_pins(sha, lock["runtimeSHA256"], release, worker, packaging)
+
+
+def release_pins(sha, runtime_sha, release, worker, packaging):
+    names = ("install.json", "install_manifest.txt", "progress.json", "artifacts.json")
+    need(all(re.fullmatch("[a-f0-9]{64}", release["files"].get(n, "")) for n in names),
+         "missing or invalid runtime file pins")
     return {"sourceSha": commit(sha), "sdkProfile": worker["sdkProfile"],
-            "runtimeSHA256": lock["runtimeSHA256"], "packaging": packaging,
-            **{name: release["files"][name] for name in
-               ("install.json", "install_manifest.txt", "progress.json", "artifacts.json")}}
+            "runtimeSHA256": runtime_sha, "packaging": packaging,
+            **{name: release["files"][name] for name in names}}
 
 
 def fresh(proof, pins):
@@ -690,6 +696,11 @@ def check_binding(directory, receipt, rows):
              and len(set(value)) > 1 and value == contract.get(key), f"unbound identity {key}")
     for role, field in (("webkit", "webKitDSO"), ("jsc", "javaScriptCoreDSO"), ("web", "webProcessELF")):
         need(receipt["roles"][role]["sha256"] == identity[field], "different bound ELF")
+    expected_pins = release_pins(receipt["sourceSha"], receipt["runtimeSHA256"], receipt["runtimeRelease"],
+                                 receipt["engineBuild"], receipt["packaging"])
+    expected_pins["probe"] = identity["engineProbeELF"]
+    need(hashlib.sha256(canonical_json(expected_pins)).hexdigest() == receipt["pinsSHA256"],
+         "application pins do not match receipt")
 
 
 def verify(directory, sha, manifest_sha, installed=False):
@@ -711,8 +722,8 @@ def verify(directory, sha, manifest_sha, installed=False):
     check(deb, package["sha256"])
     rows = checked_json(directory / "payload.json", receipt["payloadSHA256"])
     check_roles(rows, receipt["roles"])
-    check_binding(directory, receipt, rows)
     verify_engine_identity(receipt, rows)
+    check_binding(directory, receipt, rows)
     need(set(RUNTIME_DEPENDENCIES).issubset(dep.strip() for dep in receipt["depends"].split(",")),
          "missing WebKit runtime dependency")
     verify_payload(deb, rows, version, receipt["depends"])

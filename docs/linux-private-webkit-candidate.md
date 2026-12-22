@@ -18,7 +18,7 @@
 ```powershell
 $old = 'D:\me\milkup-linux-native-7081fd08\installed-output-trace-0ac185ab\stock-rebuild\pdf-build-2544-ubuntu'
 python -I -B scripts/release/private_webkit.py check-source --engine "$out\candidate\inputs\stock\pdf-build-2544-ubuntu" --original-checks "$old\original-pdf-checks"
-python -I -B scripts/release/linux-webkit-inputs/compare_replay.py $out --commit (git rev-parse HEAD) --receipt-sha $receipt_sha
+python -I -B scripts/release/linux-webkit-inputs/compare_replay.py $out --commit $commit --receipt-sha $receipt_sha
 ```
 
 `compare_replay.py` 只复核保留的记录，过期后会显示 `currentlyFresh=false`。真正构建入口继续实时验签和检查截止时间。重新做 Linux 签名核对时，沿用前一交接的只读 Ubuntu 26.04 SDK 工具环境，以 UID 1000 断网运行。将新候选的 `inputs` 只读映射到 `/inputs`，其 `stock`、`packet` 和 `stock-source` 分别只读映射到 `/diag`、`/diag/profile`、`/diag/stock-input`，新的 `linux-replay` 目录及下属空目录 `scratch` 分别用于 `/evidence` 和 `/work/tmp`。保留两条命令的完整合并输出到 `linux-replay/actual-auth.log` 并要求各自退出 0。

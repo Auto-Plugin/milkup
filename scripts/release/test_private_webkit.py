@@ -365,10 +365,17 @@ class BindingTest(unittest.TestCase):
                                             runtimeTreeSHA256=pkg.tree_digest(runtime_rows)))
         self.receipt["runtimeRelease"] = {
             "files": {"install.json": self.receipt["installSHA256"],
+                      "install_manifest.txt": sha("list"), "progress.json": sha("progress"),
+                      "artifacts.json": sha("artifacts"),
                       "runtime-files.json": hashlib.sha256(pkg.canonical_json(runtime_rows)).hexdigest()},
             "workerPinsSHA256": self.receipt["deployment"]["workerPinsSHA256"],
             "stripSHA256": sha("strip"), "source": pkg.UPSTREAM, "joint": pkg.JOINT}
         self.receipt["runtimeSHA256"] = hashlib.sha256(pkg.canonical_json(self.receipt["runtimeRelease"])).hexdigest()
+        pins = {"sourceSha": self.commit, "sdkProfile": sha("sdk"), "probe": sha("probe"),
+                "runtimeSHA256": self.receipt["runtimeSHA256"], "packaging": self.receipt["packaging"],
+                "install.json": sha("install"), "install_manifest.txt": sha("list"),
+                "progress.json": sha("progress"), "artifacts.json": sha("artifacts")}
+        self.receipt["pinsSHA256"] = hashlib.sha256(pkg.canonical_json(pins)).hexdigest()
 
     def seal(self):
         def save(path, obj):
@@ -411,6 +418,20 @@ class BindingTest(unittest.TestCase):
                                      "installedBytesChecked": True, "nativePdfTested": False})
             with self.assertRaisesRegex(ValueError, "manifest.json"):
                 pkg.verify(self.root, self.commit, "0" * 64)
+
+    def test_application_pins_bind_packaging_and_probe_even_when_manifest_is_resealed(self):
+        for field in ("receipt", "recheck", "profile"):
+            with self.subTest(field=field), mock.patch.dict(self.receipt["packaging"], {field: "7"*64}):
+                with self.assertRaisesRegex(ValueError, "application pins"):
+                    pkg.verify(self.root, self.commit, self.seal())
+        with mock.patch.dict(self.receipt, pinsSHA256="9"*64):
+            with self.assertRaisesRegex(ValueError, "application pins"):
+                pkg.verify(self.root, self.commit, self.seal())
+        replacement = hashlib.sha256(b"other probe").hexdigest()
+        with mock.patch.dict(self.identity, engineProbeELF=replacement), \
+                mock.patch.dict(self.contract, engineProbeELF=replacement):
+            with self.assertRaisesRegex(ValueError, "application pins"):
+                pkg.verify(self.root, self.commit, self.seal())
 
     def test_resealed_mismatches_are_rejected_before_package_inspection(self):
         with mock.patch.dict(self.receipt["runtimeRelease"]["files"], {"install.json": "8"*64}):
