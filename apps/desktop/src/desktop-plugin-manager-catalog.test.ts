@@ -334,6 +334,9 @@ describe('reviewed desktop editor packages on first install', () => {
     const before = catalog.snapshot.entries[0]
     const next = await start()
     expect(next.loaded).toEqual([outline])
+    expect(next.manager.state().records.find((record) => record.manifest.id === images)?.enabled).toBe(
+      false,
+    )
     expect(catalog.snapshot.entries.find((entry) => entry.id === images)).toEqual(before)
   })
 

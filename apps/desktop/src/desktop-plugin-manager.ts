@@ -748,7 +748,10 @@ export class DesktopPluginManager {
           if (editorDefault && this.installFailures.some((failure) => failure.sourcePath === path))
             continue
           await this.installManifestPath(path)
-          if (!existing && editorDefault)
+          // Only the distribution's bundled copy receives the reviewed first-install
+          // default. A manually selected archive can match the same manifest, but it
+          // must remain pending until the user explicitly enables it.
+          if (!existing && editorDefault && path.startsWith('bundled:'))
             freshEditorPackages.push(this.requireCatalogEntry(archive.manifest.id))
           if (!existing && archive.manifest.id === this.privateMermaid?.reviewed.pluginId)
             await this.runPluginLifecycle(archive.manifest.id, () =>
