@@ -1,6 +1,6 @@
 import { PluginWorkspaceError, type PluginWorkspaceEntry } from '@milkup/plugin'
 import type { ImagePreviewOptions, ResolvedImageResource } from '@milkup/view-dom'
-import { validInlineImage, type InlineImage } from './inline-image'
+import { decodeImageResponse } from './inline-image'
 import type { WorkspaceInvoke } from './plugin-workspace-service'
 
 export interface WorkspaceImageOptions {
@@ -15,10 +15,11 @@ interface ImageFile {
   readonly name: string
 }
 
-function previewResource(image: InlineImage): ResolvedImageResource {
-  if (!validInlineImage(image)) throw new PluginWorkspaceError('unavailable')
+function previewResource(value: unknown): ResolvedImageResource {
+  const image = decodeImageResponse(value)
+  if (!image) throw new PluginWorkspaceError('unavailable')
   const { mimeType, width, height } = image
-  const url = URL.createObjectURL(new Blob([Uint8Array.from(image.data)], { type: mimeType }))
+  const url = URL.createObjectURL(new Blob([image.data], { type: mimeType }))
   return { url, mimeType, width, height, dispose: () => URL.revokeObjectURL(url) }
 }
 
@@ -63,7 +64,7 @@ export function createWorkspaceImages(invoke: WorkspaceInvoke, options: Workspac
     const show = async (index: number): Promise<boolean> => {
       active()
       const item = items[index]!
-      const image = await invoke<InlineImage>('workspace_read_image', {
+      const image = await invoke<unknown>('workspace_read_image', {
         scopeId,
         anchorId: anchor.id,
         fileId: item.id,

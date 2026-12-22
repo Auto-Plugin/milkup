@@ -1,3 +1,4 @@
+import { imageResponse } from './test/image-response'
 import { createPluginWorkspaceBroker } from '@milkup/plugin'
 import type { ImagePreviewOptions } from '@milkup/view-dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -11,7 +12,7 @@ const file = (id: string, relativePath: string) => ({
   kind: 'file' as const,
 })
 const root = { id: 'root-1', key: 'folder-key', label: '笔记' }
-const picture = { mimeType: 'image/png', width: 8, height: 4, data: [1, 2, 3] }
+const picture = imageResponse({ width: 8, height: 4 })
 const click = { gesture: 'trusted' }
 const tick = async () => {
   for (let i = 0; i < 12; i++) await Promise.resolve()
@@ -171,8 +172,8 @@ it('discards a late bitmap after cancellation and never allocates a URL', async 
 it('fails closed on undecoded SVG, bad metadata, inaccessible files and rejected previews', async () => {
   const f = await setup()
   f.read
-    .mockResolvedValueOnce({ ...picture, mimeType: 'image/svg+xml' })
-    .mockResolvedValueOnce({ ...picture, width: 50000 })
+    .mockResolvedValueOnce(imageResponse({ mimeType: 'image/svg+xml' }))
+    .mockResolvedValueOnce(imageResponse({ width: 50000 }))
     .mockRejectedValueOnce(new Error('/private/notes/secret.jpg'))
   for (let i = 0; i < 3; i++) {
     await expect(f.broker.requestOpen('one', click)).rejects.toMatchObject({

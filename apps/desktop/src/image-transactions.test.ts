@@ -1,3 +1,4 @@
+import { imageResponse } from './test/image-response'
 import { describe, expect, it, vi } from 'vitest'
 import { EditorState, MemoryDocumentSource, MemoryTextDocument, Selection } from '@milkup/core'
 import { createDesktopEditingService } from './editing-service'
@@ -67,8 +68,7 @@ function desktop() {
       if (command === 'resources_stage_image') return { id: 'tx' + index, assets: [asset] }
       return asset
     }
-    if (command === 'resources_fetch_image')
-      return { data: [1, 2, 3], width: 1, height: 1, mimeType: 'image/png' }
+    if (command === 'resources_fetch_image') return imageResponse()
     return true
   })
   const resources = createDesktopResourceService({

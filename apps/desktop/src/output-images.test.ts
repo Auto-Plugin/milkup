@@ -1,10 +1,11 @@
+import { imageResponse } from './test/image-response'
 import { MemoryDocumentSource } from '@milkup/core'
 import { describe, expect, it, vi } from 'vitest'
 import { LargeDocumentSource } from './large-document-source'
 import { createDesktopLargeTextFileService } from './large-file-service'
 import { createDesktopOutputService } from './output-service'
 
-const image = (mimeType = 'image/png') => ({ mimeType, width: 1, height: 1, data: [1, 2, 3] })
+const image = (mimeType = 'image/png') => imageResponse({ mimeType })
 const request = { scope: 'document', resources: 'embed', format: 'html' } as const
 
 function fixture(
@@ -187,10 +188,11 @@ describe('desktop image output through the native resource boundary', () => {
   })
   it('rejects malformed host image metadata and payloads before embedding', async () => {
     const invalid = [
-      { ...image(), width: 16385 },
-      { ...image(), width: 8000, height: 6000 },
+      imageResponse({ width: 16385 }),
+      imageResponse({ width: 8000, height: 6000 }),
       image('image/svg+xml'),
-      { ...image(), data: [257] },
+      image().slice(0, -1),
+      { data: [1, 2, 3], width: 1, height: 1, mimeType: 'image/png' },
     ]
     const f = fixture(invalid.map((_, i) => `![](${i}.png)`).join('\n'), {
       resolve: (url) => invalid[Number.parseInt(url, 10)],
@@ -202,7 +204,7 @@ describe('desktop image output through the native resource boundary', () => {
   })
   it('counts repeated Base64 bytes before scheduling another resource or output job', async () => {
     const f = fixture('![](a.png) '.repeat(24) + '![](b.png)', {
-      resolve: () => ({ ...image(), data: Array(1024 * 1024).fill(0) }),
+      resolve: () => imageResponse({ data: new Uint8Array(1024 * 1024) }),
     })
     await expect(f.output()).rejects.toMatchObject({ code: 'too-large' })
     expect(f.reads).toHaveLength(1)
@@ -216,7 +218,7 @@ describe('desktop image output through the native resource boundary', () => {
       const text = `![图😀](${url})`
       const f = fixture(text, {
         ...(windowed ? { windowed: 'valid' } : {}),
-        resolve: () => ({ ...image(), data: Array(binary.length).fill(120) }),
+        resolve: () => imageResponse({ data: new Uint8Array(binary.length).fill(120) }),
       })
       const { html, snapshot } = await f.output()
       expect(html).toContain(`<img src="${url}" alt="图😀">`)

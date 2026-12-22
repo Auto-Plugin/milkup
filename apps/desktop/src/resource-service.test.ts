@@ -1,3 +1,4 @@
+import { imageResponse } from './test/image-response'
 import { describe, expect, it, vi } from 'vitest'
 import type { PluginEditingSnapshot } from '@milkup/plugin'
 import {
@@ -31,8 +32,7 @@ function fixture() {
           },
         ],
       }
-    if (command === 'resources_resolve_image')
-      return { data: [1, 2, 3], mimeType: 'image/png', width: 3, height: 2 }
+    if (command === 'resources_resolve_image') return imageResponse({ width: 3, height: 2 })
     return true
   })
   const ensureDocumentSaved = vi.fn(async () => true)
@@ -245,6 +245,38 @@ describe('desktop host-owned resource transactions', () => {
       expect(await f.service.resolveImage('doc', url)).toBeUndefined()
     expect(f.calls).not.toHaveBeenCalled()
     expect(isManagedResourceReference('%E4%B8%AD.assets/a%20b.png')).toBe(true)
+  })
+  it('publishes only the payload and relinquishes it after disposal', async () => {
+    const f = fixture()
+    const frame = imageResponse({ data: Uint8Array.of(0, 128, 255) })
+    f.calls.mockResolvedValueOnce(frame)
+    const image = await f.service.resolveImage('doc', 'assets/image.png')
+    expect(image?.clipboardBytes()?.buffer).toBe(frame)
+    expect(image?.clipboardBytes()).toEqual(Uint8Array.of(0, 128, 255))
+    image?.dispose()
+    expect(image?.clipboardBytes()).toBeUndefined()
+  })
+  it('rejects malformed replies and discards a late image on abort before making any Blob URL', async () => {
+    const f = fixture()
+    const create = vi.spyOn(URL, 'createObjectURL')
+    try {
+      const controller = new AbortController()
+      f.calls.mockResolvedValueOnce(imageResponse().slice(1))
+      await expect(f.service.resolveImage('doc', 'assets/invalid.png')).rejects.toMatchObject({
+        code: 'invalid-input',
+      })
+      const pending = deferred<ArrayBuffer>()
+      f.calls.mockImplementationOnce(() => pending.promise)
+      const result = f.service.resolveImage('doc', 'assets/cancelled.png', {
+        signal: controller.signal,
+      })
+      controller.abort()
+      pending.resolve(imageResponse())
+      expect(await result).toBeUndefined()
+      expect(create).not.toHaveBeenCalled()
+    } finally {
+      create.mockRestore()
+    }
   })
   it('revokes its object URL on abort and disposal is idempotent', async () => {
     const f = fixture()

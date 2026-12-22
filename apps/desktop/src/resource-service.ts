@@ -10,6 +10,7 @@ import {
   type PluginResourcesOperationOptions,
   type PluginResourcesSource,
 } from '@milkup/plugin'
+import { decodeImageResponse, maxImageBytes } from './inline-image'
 import type { ImageUploadConfig, DraftImageChoice } from './image-upload'
 
 export interface DesktopResourceDocument {
@@ -88,16 +89,15 @@ interface Paste {
   readonly cancel?: () => void
   readonly created: number
 }
-const maxBytes = 16 * 1024 * 1024
 const timeout = 120_000
-const allowedMimeTypes = new Set([
+const importMimeTypes = new Set([
   'image/png',
   'image/jpeg',
   'image/webp',
   'image/gif',
   'image/bmp',
+  'image/svg+xml',
 ])
-const importMimeTypes = new Set([...allowedMimeTypes, 'image/svg+xml'])
 const maxInlineBytes = 1_500_000
 const maxBatchBytes = 64 * 1024 * 1024
 const usedPasteEvents = new WeakSet<Event>()
@@ -198,7 +198,7 @@ export async function readClipboardImagesWithinLease(
       if (signal.aborted) failure('aborted')
       if (blob.type !== mime) failure('invalid-input')
       total += blob.size
-      if (blob.size < 1 || blob.size > maxBytes || total > maxBatchBytes) failure('too-large')
+      if (blob.size < 1 || blob.size > maxImageBytes || total > maxBatchBytes) failure('too-large')
       const extension =
         mime === 'image/jpeg'
           ? 'jpg'
@@ -623,7 +623,7 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
         failure('too-large')
       for (const file of files) {
         if (!importMimeTypes.has(file.type)) failure('unsupported')
-        if (file.size < 1 || file.size > maxBytes) failure('too-large')
+        if (file.size < 1 || file.size > maxImageBytes) failure('too-large')
       }
       admitPaste()
       const id = `image-paste-${crypto.randomUUID()}`
@@ -805,31 +805,15 @@ export function createDesktopResourceService(config: DesktopResourceServiceConfi
         !(config.allowFileImages && isFileImageReference(relativeURL))
       )
         return undefined
-      const result = await transport<{
-        data: number[]
-        mimeType: string
-        width: number
-        height: number
-      }>(
+      const response = await transport<unknown>(
         remote ? 'resources_fetch_image' : 'resources_resolve_image',
         remote ? { url: relativeURL } : { documentId, relativeUrl: relativeURL },
       )
       if (options?.signal?.aborted || (remote && !config.allowRemoteImage?.(relativeURL)))
         return undefined
-      if (
-        !allowedMimeTypes.has(result.mimeType) ||
-        result.data.length < 1 ||
-        result.data.length > maxBytes ||
-        !Number.isSafeInteger(result.width) ||
-        !Number.isSafeInteger(result.height) ||
-        result.width < 1 ||
-        result.height < 1 ||
-        result.width > 16384 ||
-        result.height > 16384 ||
-        result.width * result.height > 40_000_000
-      )
-        failure('invalid-input')
-      const bytes = Uint8Array.from(result.data)
+      const result = decodeImageResponse(response)
+      if (!result) failure('invalid-input')
+      const bytes = result.data
       const url = URL.createObjectURL(new Blob([bytes], { type: result.mimeType }))
       let disposed = false
       const dispose = () => {
@@ -891,7 +875,7 @@ export function isFileImageReference(url: string): boolean {
 
 function inlineImage(url: string) {
   return (
-    url.length <= Math.ceil(maxBytes / 3) * 4 + 32 &&
+    url.length <= Math.ceil(maxImageBytes / 3) * 4 + 32 &&
     /^data:image\/(?:png|jpeg|webp|gif|bmp|svg\+xml);base64,[a-z0-9+/]+={0,2}$/iu.test(url)
   )
 }

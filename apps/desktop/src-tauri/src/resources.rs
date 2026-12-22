@@ -24,6 +24,7 @@ pub(crate) use dropped::{discard_drop, issue_drop};
 pub(crate) mod folders;
 pub(crate) use folders::restore_image_folders;
 use folders::{authorized_directory, authorized_file, FolderGrant};
+mod image_response;
 pub(crate) mod network;
 mod vector;
 use tauri_plugin_dialog::DialogExt;
@@ -31,6 +32,7 @@ use tauri_plugin_dialog::DialogExt;
 type Result<T> = std::result::Result<T, String>;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IMAGE_EDGE: u32 = 16384;
 const MAX_PIXELS: u64 = 40_000_000;
 const MAX_IMAGES: usize = 16;
 const MAX_TRANSACTIONS: usize = 32;
@@ -82,10 +84,9 @@ pub(crate) struct Relocation {
     pub id: String,
     pub replacements: HashMap<String, String>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub(crate) struct ResolvedImage {
     pub data: Vec<u8>,
-    #[serde(flatten)]
     pub image: ImageMetadata,
 }
 #[derive(Deserialize)]
@@ -425,8 +426,8 @@ fn validate_image(bytes: &[u8]) -> Result<(ImageMetadata, &'static str)> {
         _ => return Err("Only PNG, JPEG, WebP, GIF and BMP images are supported".into()),
     };
     let mut limits = Limits::default();
-    limits.max_image_width = Some(16384);
-    limits.max_image_height = Some(16384);
+    limits.max_image_width = Some(MAX_IMAGE_EDGE);
+    limits.max_image_height = Some(MAX_IMAGE_EDGE);
     limits.max_alloc = Some(256 * 1024 * 1024);
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits.clone());
@@ -1390,24 +1391,26 @@ mod tests {
         assert!(read_document_chunk(&store, &fixture.id, 1, actual.len() + 1).is_err());
     }
     #[test]
-    fn first_save_without_resources_needs_only_a_chosen_target_and_serializes_flat_images() {
+    fn first_save_without_resources_needs_only_a_chosen_target() {
         let fixture = Fixture::new();
         let target = adopt_save_target(&fixture.root.join("first.md")).unwrap();
         let relocation =
             resources_prepare_relocation("new-unsaved-document".into(), target.id, vec![]).unwrap();
         resources_abort(relocation.id).unwrap();
-        let image = ResolvedImage {
-            data: vec![1],
-            image: ImageMetadata {
-                mime_type: "image/png",
-                width: 2,
-                height: 3,
-            },
+    }
+    #[test]
+    fn inline_svg_crosses_ipc_as_rasterized_png() {
+        use tauri::ipc::{InvokeResponseBody, IpcResponse};
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="14"/>"#;
+        let url = format!("data:image/svg+xml;base64,{}", STANDARD.encode(svg));
+        let image = resources_resolve_image("draft".into(), url).unwrap();
+        let InvokeResponseBody::Raw(bytes) = image.body().unwrap() else {
+            panic!("expected a binary Tauri response")
         };
-        let value = serde_json::to_value(image).unwrap();
-        assert_eq!(value["mimeType"], "image/png");
-        assert_eq!(value["width"], 2);
-        assert!(value.get("image").is_none());
+        let (png, trailer) = bytes.split_at(bytes.len() - 16);
+        assert_eq!(image::guess_format(png).unwrap(), ImageFormat::Png);
+        assert_eq!(&trailer[..12], &[77, 73, 1, 1, 20, 0, 0, 0, 14, 0, 0, 0]);
+        assert_eq!(&trailer[12..], &(png.len() as u32).to_le_bytes());
     }
     struct Fixture {
         root: PathBuf,

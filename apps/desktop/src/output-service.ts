@@ -19,7 +19,7 @@ import {
   type PluginOutputOperationOptions,
 } from '@milkup/plugin'
 import type { DesktopDocumentPresentationOptions } from './document-presentation-service'
-import { inlineImageDataUrl, type InlineImage } from './inline-image'
+import { decodeImageResponse, inlineImageDataUrl, type InlineImage } from './inline-image'
 import { LargeDocumentSource } from './large-document-source'
 import { collectOutputPresentations, type OutputPresentationOptions } from './output-presentations'
 import {
@@ -71,13 +71,12 @@ async function resolveOutputImage(
   if (isRemoteImageReference(url)) {
     if (/^https:\/\/\//i.test(url) || options.allowRemoteImage?.(url) !== true) return
     const result = await options.invoke('resources_fetch_image', { url })
-    return options.allowRemoteImage(url) === true ? (result as InlineImage) : undefined
+    return options.allowRemoteImage(url) === true ? decodeImageResponse(result) : undefined
   }
   if (!isManagedResourceReference(url) && !isFileImageReference(url)) return
-  return (await options.invoke('resources_resolve_image', {
-    documentId,
-    relativeUrl: url,
-  })) as InlineImage
+  return decodeImageResponse(
+    await options.invoke('resources_resolve_image', { documentId, relativeUrl: url }),
+  )
 }
 
 async function collectOutputImages(
