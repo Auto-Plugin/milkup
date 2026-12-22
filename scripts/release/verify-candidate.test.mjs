@@ -146,8 +146,8 @@ test('offline schema 1 cannot omit or reuse a previous runtime receipt', async (
   await assert.rejects(check({ ...missing, runtime: undefined }))
   const previous = {
     ...member,
-    bytes: 294666976,
-    sha256: 'e5b687c6ac28691e4d367f2f697e702f387cac7d41c3eacb28a81af1661ad81b',
+    bytes: 295406344,
+    sha256: '00e9d4b9a1fc262393234092f4aa5ec565479caed2801d2df01634a7429674eb',
   }
   await assert.rejects(check({ ...receipt, offlineRuntime: previous }))
 })
