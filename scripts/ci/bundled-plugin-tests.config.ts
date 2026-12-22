@@ -11,5 +11,5 @@ export default defineConfig({
       ),
     },
   },
-  test: { include: ['plugins/outline/src/**/*.test.ts'] },
+  test: { include: ['plugins/{outline,images}/src/**/*.test.ts'] },
 })
