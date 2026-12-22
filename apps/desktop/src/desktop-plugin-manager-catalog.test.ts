@@ -334,10 +334,29 @@ describe('reviewed desktop editor packages on first install', () => {
     const before = catalog.snapshot.entries[0]
     const next = await start()
     expect(next.loaded).toEqual([outline])
-    expect(next.manager.state().records.find((record) => record.manifest.id === images)?.enabled).toBe(
-      false,
-    )
+    expect(next.manager.state().records.find((r) => r.manifest.id === images)?.enabled).toBe(false)
     expect(catalog.snapshot.entries.find((entry) => entry.id === images)).toEqual(before)
+  })
+
+  it.each([images, outline])('requires explicit activation after replacing the bundled %s', async (id) => {
+    const { start, packages, catalog } = fixture()
+    const { manager, loaded } = await start()
+    const entry = () => catalog.snapshot.entries.find((item) => item.id === id)!
+    const bundled = entry().active!
+    expect(entry().enabled).toBe(true)
+    await manager.disable(id)
+    await manager.remove(id)
+    const path = `/downloads/${id}.milkup-plugin`
+    packages.set(path, packages.get(bundled.sourcePath)!)
+    await manager.installManifestPath(path)
+    expect(entry().enabled).toBe(false)
+    expect(entry().pending?.generation.approvedFingerprint).toBeNull()
+    expect(loaded.filter((name) => name === id)).toHaveLength(1)
+    await manager.enableFromUserIntent(id)
+    expect(entry().enabled).toBe(true)
+    expect(entry().active?.sourcePath).toBe(path)
+    expect(entry().active?.id).not.toBe(bundled.id)
+    expect(loaded.filter((name) => name === id)).toHaveLength(2)
   })
 
   it('preserves an installation failure that occurred before a native receipt was saved', async () => {

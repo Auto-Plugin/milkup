@@ -2270,12 +2270,12 @@ void desktopPluginManager.ready.then(
   async () => {
     startupCatalogComplete = true
     markStartupStage('plugin-catalog-ready')
+    renderPluginManager()
     applicationUpdatesReady = true
     renderApplicationUpdateStatus()
     try {
       await initialDocumentOpenPromise
       pluginUiReady = true
-      renderPluginManager()
       refreshPluginContributionsInViews('catalog-ready')
       await desktopPluginUi.sync(session.documentId)
     } catch (error) {
@@ -2287,6 +2287,7 @@ void desktopPluginManager.ready.then(
   (error: unknown) => {
     startupCatalogComplete = true
     markStartupStage('plugin-catalog-failed')
+    renderPluginManager()
     applicationUpdatesMigrationError = `签名安装渠道暂不可用：插件初始化失败。请重启后重试。${getErrorMessage(error)}`
     importantNotice = true
     notice = applicationUpdatesMigrationError
@@ -5052,6 +5053,13 @@ function renderApplicationUpdateStatus(): void {
 }
 
 function renderPluginManager(): void {
+  // A partial list hides active bundled plugins and makes a manual install
+  // look like a first install. Leave the other menu sections available.
+  const nav = appRoot.querySelector<HTMLButtonElement>('[data-menu-section="plugins"]')!
+  nav.disabled = !startupCatalogComplete
+  nav.setAttribute('aria-busy', String(!startupCatalogComplete))
+  if (!startupCatalogComplete) return
+
   const target = appRoot.querySelector<HTMLElement>('[data-plugin-manager]')
 
   if (!target) {
