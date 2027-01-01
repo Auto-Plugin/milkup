@@ -20,6 +20,7 @@ import {
 import { createDefaultMarkdownFileName } from "./defaultMarkdownFileName";
 import { createThemeEditorWindow } from "./index";
 import { isMarkdownFilePath, normalizeMarkdownFilePath, readMarkdownFile } from "./markdownFile";
+import { attachLineNumbers, LINE_NUMBER_STYLE } from "./pdfLineNumbers";
 import {
   cancelDragFollow,
   clearWindowDragPreview,
@@ -1016,20 +1017,15 @@ export function registerIpcHandleHandlers() {
           code {
             page-break-inside: avoid;
           }
-          .ͼo .cm-line{
-            display: flex!important;
-            flex-wrap: wrap;
-          }
-          .milkup-code-block .cm-editor span{
-            word-break: break-word;
+          .electron-export-container .cm-line {
             white-space: break-spaces;
-            display: inline-block;
-            max-width: 100%;
+            overflow-wrap: anywhere;
           }
-          .ͼo .cm-content[contenteditable=true]{
-            width: 0px;
+          .electron-export-container .cm-content {
+            width: 0;
             flex: 1;
           }
+          ${LINE_NUMBER_STYLE}
         </style>
       `;
       const cssKey = await sender.insertCSS(preventCutOffStyle);
@@ -1042,6 +1038,7 @@ export function registerIpcHandleHandlers() {
   
             // 克隆节点
             const clone = target.cloneNode(true);
+            (${attachLineNumbers.toString()})(clone);
   
             // 创建临时容器
             const container = document.createElement('div');
